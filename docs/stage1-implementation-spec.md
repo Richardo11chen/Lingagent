@@ -1,0 +1,116 @@
+# Stage 1 实现细则与后续阶段备忘
+
+> **文档定位**：[../ARCHITECTURE_DESIGN.md](../ARCHITECTURE_DESIGN.md) 是项目的**唯一架构契约**；本文档补充记录 Stage 1（`core/` 与 `tools/`）已拍板的工程与行为细节及 Stage 4 备忘，防止后续多轮开发与代码审查偏离约定。
+
+---
+
+## 1. 工程管理与协作约定
+
+- **依赖与虚拟环境**：使用 `uv` 管理本地开发环境（`pyproject.toml` 采用 `hatchling` 构建后端，同时兼容标准 `pip` 安装）。
+- **跨平台编码与换行**：仓库根目录配置 `.gitattributes`（源码统一 UTF-8 无 BOM + LF 换行，`.bat/.cmd/.ps1` 保持 CRLF），避免 Windows / Linux 双人协作产生整文件换行抖动。
+
+---
+
+## 2. 稳定内核细则（`core/`）
+
+### 2.1 `core/types.py`
+- **异常继承层次**：
+  - 统一基类 `LingAgentError(Exception)`；
+  - 取消信号异常 `CancelledError(LingAgentError)`（供 `CancelToken` 中断传播，`ToolRegistry.dispatch()` 严禁吞掉）；
+  - 协议异常基类 `ProviderError(LingAgentError)`，5 种协议异常（`RateLimitError`、`ContextOverflowError`、`AuthError`、`InvalidTranscriptError`、`ProviderRequestError`）均继承自 `ProviderError`；其中 `ProviderRequestError.status` 为 `int | None`（超时/断连等无 HTTP 响应的传输错误传 `None`）。
+- **`ToolCall` 结构与序列化**：
+  ```python
+  @dataclass
+  class ToolCall:
+      id: str
+      name: str
+      arguments: dict[str, Any]
+      raw_arguments: str | None = None
+      parse_error: str | None = None   # 仅内存标记，to_dict() 不输出
+  ```
+  - `raw_arguments` 保留模型原始参数字符串；`parse_error` 仅用于内存错误标记，`to_dict()` 必须严格输出标准 OpenAI Chat `tool_calls` 字典，绝不泄露 `parse_error`。
+- **`Message.from_dict()` 严格反序列化**：
+  - 显式校验 `role` 必须属于 `{"system", "user", "assistant", "tool"}`、`content` 必须为 `str | None`（禁止静默 `str()` 强转）、`tool_call_id` 为 `str | None`，非法时统一抛 `ValueError`；
+  - `tool_calls: []` 归一化为 `None`，保证 `Message.from_dict(msg.to_dict()) == msg` 且不向外发送空 `tool_calls` 数组。
+- **`Usage` 预留字段**：包含 `cached_tokens: int = 0`，用于 Stage 3 `run_summary.json` 计算 `cache_hit_ratio`。
+
+### 2.2 `core/io.py`
+- **`PathPolicy` 两端解析与嵌套目录读写保护**：
+  - `__post_init__` 对 `workdir` 及所有白名单/受保护路径统一执行 `resolve()`，避免直接构造 `PathPolicy(...)` 时遗漏解析；
+  - **写校验优先级**（`PathPolicy.check_write()`）：
+    1. 先精确匹配 `allowed_write_files`（如 `expose_transcript_path=True` 时的 `session_dir / "transcript.json"`）→ 直接放行；
+    2. 再拦截 `protected_write_roots`（如 `output_dir` 与 `session_dir`）→ 拒绝写入；
+    3. 最后校验 `allowed_write_roots`（默认 `[workdir]`）→ 在根目录下放行，否则抛 `PathAccessError`。
+  - **读校验保护**（`PathPolicy.check_read()`）：当 `expose_transcript_path=False` 且 `session_dir != workdir` 时，将 `session_dir` 加入 `protected_read_roots`；先拦截 `protected_read_roots`，再校验 `allowed_read_roots`。
+  - *目的*：即使调用方将 `output_dir`（如 `workdir/log/outputs`）或 `session_dir`（如 `workdir/.state`）配置在 `workdir` 内部，也能确保 `output_dir` 只读且 `expose_transcript_path=False` 时模型无法读写 `session_dir` 内部文件；同时当 `output_dir == workdir` 或 `session_dir == workdir` 时不误封正常 `workdir` 访问。
+
+---
+
+## 3. 内置工具实现细则（`tools/fs.py` & `tools/bash.py`）
+
+### 3.1 `read_file`
+- **参数与预算**：`path: str`、`offset: int = 1`（1-based 起始行）、`limit: int = 200`（单次上限 `200` 行或 `256 KB`）。
+- **二进制拦截**：打开读取前先嗅探前 `8 KB` 是否包含 `\x00`，若包含则明确报错拒读。
+- **流式窗口采样（防 OOM）**：
+  - 逐行流式遍历文件，仅将落在 `[offset, offset + limit)` 且未超出 `256 KB` 预算的行存入结果列表；
+  - 遍历循环中检查 `ctx.cancel`（若取消则及时中止）。
+  - **大文件禁止全扫描计数**：遇到大文件（如数百 MB 日志）时，**不要**为了统计“文件共 Z 行”而把窗口后面的内容全扫完——只需在窗口结束后**多窥探 1 行**判断 `has_more`（或仅在文件大小 `<= 5 MB` 时才统计总行数），避免读 1 GB 日志的前 200 行却扫完整文件。
+- **可行动截断与异常提示**：
+  - 正常截断：`[Showing lines X-Y (more lines available). Pass offset=Y+1 to continue reading.]`
+  - 首行超预算（吸收自 Pi `firstLineExceedsLimit`）：当 `offset` 指定的单行本身即超过 `256 KB`（如 minified JS / 单行大 JSON）时，明确报出该行大小，并提示改用 `bash` 切片处理，防止模型原地反复重试 `read_file`。
+- **刻意不引入**：多模态图片缩放读取（依赖额外图片库，当前核心仅 `httpx` + 文本消息，留到 Stage 4 多模态再按需引入）。
+
+### 3.2 `write_file`
+- **极简 Schema**：仅 `path: str`、`content: str`（在 `prompts/assisted.md` 中约定仅用于新建文件或整文件重写）。
+- **自动建父目录**：经 `PathPolicy.check_write()` 校验通过后，自动执行 `target.parent.mkdir(parents=True, exist_ok=True)`，省去额外一轮 `bash mkdir -p`。
+- **原子落盘 + 精简返回**：统一调用 `core/io.py` 的 `atomic_write_bytes()`（保留既有文件权限 + Windows 瞬时文件锁重试），返回精简摘要：`Wrote {n} bytes to {rel_posix_path}`。
+
+### 3.3 `edit_file`
+- **参数名**：`path: str`、`old_text: str`、`new_text: str`。
+- **格式保真流水线**：
+  1. 走 `PathPolicy.check_write()` 校验；
+  2. 嗅探前 `8 KB` 是否含 `\x00`，是则拒改二进制；
+  3. 剥离并保存 UTF-8 BOM（`\xef\xbb\xbf`）；
+  4. 严格 `utf-8` 解码（遇到 GBK 等非 UTF-8 编码拒绝猜测，明确报错提示改用 `bash` 处理）；
+  5. 记录原文件主换行符（`\r\n` / `\n`），统一转为 `\n` 做**精确唯一匹配**（`count == 1`）；
+  6. 还原原换行符与 BOM 后通过 `atomic_write_bytes()` 原子写回。
+- **No-op 保护**：`old_text` 为空或替换前后内容无变化（`new_text == old_text`）时直接报错，防止模型静默空转。
+- **精简成功反馈**：仅返回成功替换的起止行号与变更行数摘要，不把整文件内容吐回上下文。
+- **分场景精准自愈报错（克制点：仅 1～2 句结构化短文本，不写长篇大论）**：
+
+| 失败场景 | 返回给模型的自愈提示 |
+|---|---|
+| 未找到（`count == 0`） | 告知未找到精确匹配，提示先 `read_file` 核对最新内容；若将 `old_text` 首行做 `strip()` 后能在文件中定位到相近行号，顺手附一句 `Nearest line with similar content: line {N} (check indentation/whitespace)`，引导局部 `read_file(offset=..., limit=...)`。 |
+| 匹配多处（`count > 1`） | 报出匹配次数与具体行号列表（如 `Found 3 matches at lines 18, 64, 102`），提示补充更多前后上下文行使其唯一。 |
+| 无实际改动 / 空目标 | 明确报 `old_text must be non-empty` 或 `new_text is identical to old_text (no change)`。 |
+| 二进制 / 非 UTF-8 | 明确报检测到二进制或非 UTF-8 编码，不猜测编码，提示改用 `bash` 处理。 |
+| 批量 `edits[]` 区间重叠（若后续扩展批量编辑） | 明确指出是 `edits[i]` 与 `edits[j]` 区间重叠，提示合并为一个 edit。 |
+
+### 3.4 `bash`
+- **参数与超时**：`command: str`、可选 `timeout_s: int`（默认 `120` 秒，允许上限 `600` 秒）。
+- **克制的退出码语义**：只要 `exit_code != 0`，统一追加 `Command exited with code {exit_code}` 并标记 `is_error=True`，**绝不对 `grep` 返回 1 等做启发式特判**。
+- **整棵进程树清理**：
+  - Windows：`CREATE_NEW_PROCESS_GROUP` 启动，超时或取消时调用 `taskkill /PID {pid} /T /F` 杀整棵进程树；
+  - POSIX：`start_new_session=True` 启动，超时或取消时调用 `os.killpg(pid, SIGKILL)`；
+  - 统一每 `0.2s` 轮询 `proc.poll()` 检查超时与 `CancelToken`。
+- **直写落盘零 OOM + 居中截断**：子进程 `stdin=DEVNULL`，`stdout/stderr` 直接重定向写入 `ctx.next_output_path()`，结束后仅从磁盘读取首尾各最多 `2 MB` 并填入 `ToolResult.output_file`，再由 `ToolRegistry.dispatch()` 统一做 `truncate_middle()` 且不再二次落盘。
+- **动态描述与密钥脱敏**：按当前 OS 动态生成工具 `description`（含后台进程边界约束）；启动子进程前剔除 `api_key_env` 与常见 `*_API_KEY`；Windows 强制定位真实 Git Bash 并使用 `bash -c`（禁用 `-lc` 且防止命中 WSL `System32\bash.exe`）。
+
+---
+
+## 4. 统一中间件与参数校验细则（`tools/registry.py`）
+
+- **纯标准库极简参数校验**（不引入 `jsonschema`）：
+  1. 校验必填项是否缺失；
+  2. 校验基础类型（`str` / `int` / `float` / `bool` / `list` / `dict`），注意在校验 `int` / `float` 时**显式排除 `bool`**（因为 Python 中 `isinstance(True, int)` 为 `True`）；
+  3. **严格拒绝未声明的多余参数**：收到 Schema 未定义的参数名时直接报错拒绝，防止中级模型编造参数名时静默失效。
+- **异常与钩子边界**：
+  - `ToolHook`（`before_tool` / `after_tool`）已覆盖生命周期拦截需求，不额外引入类似 Pi 的 `spawnHook`。
+  - `dispatch()` 捕获所有非取消异常转为错误文本还给模型；`CancelledError` 与 `KeyboardInterrupt` 必须正常向上传播。
+
+---
+
+## 5. 后续阶段备忘（Stage 4 暂不提前引入）
+
+- **`acceptingUpdates` 接收闸门模式**（吸收自 Pi）：Stage 1～3 为同步执行，无需引入；进入 **Stage 4** 实现流式输出与实时 TUI 进度推送时，建议在进度回调侧引入 `acceptingUpdates` 闸门，防止工具或流式调用结束后残留异步回调乱序吐事件。
+- **多模态读取**：`read_file` 的图片识别/缩放能力留待 Stage 4 多模态消息协议接入后再按需扩展。

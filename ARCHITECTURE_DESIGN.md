@@ -106,9 +106,9 @@ lingagent = "lingagent.cli.main:main"
 
 ### 1.2 核心数据类型与协议（`core/types.py` & `core/protocols.py`）
 - **`core/types.py`**（零内部依赖）：
-  - `ToolCall(id, name, arguments)`、`ToolResult(content, is_error=False, output_file: Path | None = None)`；
+  - `ToolCall(id, name, arguments, raw_arguments=None, parse_error=None)`（`parse_error` 仅作内存标记，`to_dict()` 不输出）、`ToolResult(content, is_error=False, output_file: Path | None = None)`、`ShellRunResult`；
   - `Message(role, content, tool_calls, tool_call_id, raw_extra)`，提供 `to_dict()` / `from_dict()` 1:1 映射 OpenAI Chat dict（`raw_extra` 约定含 `"_vendor"` 标签）；
-  - `LLMResponse`、`Usage`、`AgentEvent`、`HookDecision`；
+  - `LLMResponse`、`Usage`（含 `cached_tokens`）、`AgentEvent`、`HookDecision`；
   - `Profile` 声明式配置数据类：
     ```python
     @dataclass
@@ -124,8 +124,9 @@ lingagent = "lingagent.cli.main:main"
         tool_output_max_chars: int = 40_000
         allow_outside_workdir: bool = False
     ```
-  - **5 种统一协议异常**（供 Stage 2 起使用，提前定型在 `types.py`）：
-    `RateLimitError(retry_after, message)`、`ContextOverflowError(message)`、`AuthError(message)`、`InvalidTranscriptError(message)`、`ProviderRequestError(status, retryable, message)`。
+  - **统一异常体系**（供 Stage 1～3 使用，提前定型在 `types.py`）：
+    - 基类：`LingAgentError`、取消信号 `CancelledError(LingAgentError)`、协议异常基类 `ProviderError(LingAgentError)`；
+    - 5 种协议异常：`RateLimitError(retry_after, message)`、`ContextOverflowError(message)`、`AuthError(message)`、`InvalidTranscriptError(message)`、`ProviderRequestError(status: int | None, retryable, message)`（无 HTTP 响应的传输/超时错误 `status=None`）。
 - **`core/protocols.py`（Stage 1 协议子集）**：
   ```python
   class Tool(Protocol):
@@ -158,9 +159,9 @@ lingagent = "lingagent.cli.main:main"
 - **路径归一化 `resolve_path()`**：
   - Windows 下自动将 Git Bash / MSYS2 路径 `^/([a-zA-Z])(/.*)?$`（如 `/d/project/a.py`）转为 `D:\project\a.py`；
   - 返回给模型的路径提示统一采用相对 POSIX 风格（`src/a.py`）。
-- **极简读写双白名单（~20 行）**：
-  - 两端先 `Path.resolve()` 再用 Python 3.12 标准库 `is_relative_to()` 校验，同时拦截 `../../` 与指向外部的软链接；
-  - **`allowed_read_roots`**：默认 `[workdir, output_dir]`（`expose_transcript_path=True` 时追加 `session_dir`）→ 允许 `read_file` 查看 `log/outputs/` 截断日志，但不可改；
+- **极简读写双白名单（`PathPolicy` & `PathAccessError`）**：
+  - `PathPolicy` 构造时在 `__post_init__` 对所有 root 与文件条目统一执行 `Path.resolve()`，校验时再对目标路径执行 `Path.resolve()` 与 Python 3.12 标准库 `is_relative_to()`，两端解析后同时拦截 `../../` 与指向外部的软链接；
+  - **`allowed_read_roots`**：默认 `[workdir, output_dir]`（`expose_transcript_path=True` 时追加 `session_dir`；`expose_transcript_path=False` 时即使 `session_dir` 嵌套在 `workdir` 内也拦截读取）→ 允许 `read_file` 查看 `log/outputs/` 截断日志，但不可改；
   - **`allowed_write_roots`**：默认 `[workdir]`；
   - **`allowed_write_files`**：当 `expose_transcript_path=True` 时**仅精准放行 `session_dir / "transcript.json"` 单文件**，严防误改 `.state/transcript.last_good.json`；
   - `Profile.allow_outside_workdir=True` 时跳过白名单检查；

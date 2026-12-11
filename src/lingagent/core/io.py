@@ -1,0 +1,225 @@
+"""Cross-platform atomic file writes, path normalization, and dual read/write whitelists."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import os
+from pathlib import Path
+import re
+import shutil
+import time
+import uuid
+
+from lingagent.core.types import LingAgentError
+
+_MSYS_PATH_RE = re.compile(r"^/([a-zA-Z])(/.*)?$")
+_WIN_REPLACE_RETRIES = 3
+_WIN_REPLACE_DELAY_S = 0.05
+
+
+class PathAccessError(LingAgentError, PermissionError):
+    """Raised when a path violates the configured read/write whitelist."""
+
+
+def atomic_write_bytes(target: Path, data: bytes) -> None:
+    """Atomically write bytes to target while preserving existing file mode."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.parent / f".{target.name}.{uuid.uuid4().hex[:8]}.tmp"
+    replaced = False
+    try:
+        with tmp.open("wb") as fh:
+            fh.write(data)
+            fh.flush()
+
+        if target.exists():
+            shutil.copymode(target, tmp)
+
+        max_attempts = 1 + _WIN_REPLACE_RETRIES if os.name == "nt" else 1
+        for attempt in range(max_attempts):
+            try:
+                os.replace(tmp, target)
+                replaced = True
+                break
+            except PermissionError:
+                if os.name != "nt" or attempt >= max_attempts - 1:
+                    raise
+                time.sleep(_WIN_REPLACE_DELAY_S)
+    finally:
+        if not replaced:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def normalize_msys_path(raw: str, *, is_windows: bool | None = None) -> str:
+    """Convert Git Bash / MSYS2 drive paths (/d/foo) to Windows paths (D:\\foo)."""
+    use_windows = os.name == "nt" if is_windows is None else is_windows
+    if not use_windows:
+        return raw
+    match = _MSYS_PATH_RE.match(raw)
+    if match is None:
+        return raw
+    drive = match.group(1).upper()
+    rest = match.group(2) or ""
+    if rest in ("", "/"):
+        return f"{drive}:\\"
+    return f"{drive}:{rest.replace('/', '\\')}"
+
+
+def resolve_path(
+    raw_path: str | Path,
+    workdir: Path,
+    *,
+    is_windows: bool | None = None,
+) -> Path:
+    """Normalize MSYS2 syntax, anchor relative paths to workdir, and resolve symlinks."""
+    raw = raw_path if isinstance(raw_path, str) else raw_path.as_posix()
+    normalized = normalize_msys_path(raw, is_windows=is_windows)
+    candidate = Path(normalized)
+    if not candidate.is_absolute():
+        candidate = workdir / candidate
+    return candidate.resolve(strict=False)
+
+
+def to_display_path(path: Path, workdir: Path) -> str:
+    """Return a relative POSIX path if under workdir, otherwise an absolute POSIX path."""
+    resolved_path = path.resolve(strict=False)
+    resolved_workdir = workdir.resolve(strict=False)
+    try:
+        return resolved_path.relative_to(resolved_workdir).as_posix()
+    except ValueError:
+        return resolved_path.as_posix()
+
+
+@dataclass(frozen=True)
+class PathPolicy:
+    """Minimal read/write whitelist guard against accidental out-of-workspace edits."""
+
+    workdir: Path
+    allowed_read_roots: tuple[Path, ...]
+    allowed_write_roots: tuple[Path, ...]
+    allowed_write_files: frozenset[Path] = frozenset()
+    protected_write_roots: tuple[Path, ...] = ()
+    protected_read_roots: tuple[Path, ...] = ()
+    allow_outside_workdir: bool = False
+
+    def __post_init__(self) -> None:
+        resolved_workdir = self.workdir.resolve(strict=False)
+        object.__setattr__(self, "workdir", resolved_workdir)
+        object.__setattr__(
+            self,
+            "allowed_read_roots",
+            tuple(resolve_path(p, resolved_workdir) for p in self.allowed_read_roots),
+        )
+        object.__setattr__(
+            self,
+            "allowed_write_roots",
+            tuple(resolve_path(p, resolved_workdir) for p in self.allowed_write_roots),
+        )
+        object.__setattr__(
+            self,
+            "allowed_write_files",
+            frozenset(resolve_path(p, resolved_workdir) for p in self.allowed_write_files),
+        )
+        object.__setattr__(
+            self,
+            "protected_write_roots",
+            tuple(resolve_path(p, resolved_workdir) for p in self.protected_write_roots),
+        )
+        object.__setattr__(
+            self,
+            "protected_read_roots",
+            tuple(resolve_path(p, resolved_workdir) for p in self.protected_read_roots),
+        )
+
+    @classmethod
+    def from_dirs(
+        cls,
+        workdir: Path,
+        *,
+        output_dir: Path | None = None,
+        session_dir: Path | None = None,
+        expose_transcript_path: bool = False,
+        allow_outside_workdir: bool = False,
+    ) -> PathPolicy:
+        """Build standard dual read/write policy for a session workspace."""
+        resolved_workdir = workdir.resolve(strict=False)
+        read_roots: list[Path] = [resolved_workdir]
+        write_roots: list[Path] = [resolved_workdir]
+        write_files: set[Path] = set()
+        protected_write_roots: list[Path] = []
+        protected_read_roots: list[Path] = []
+
+        if output_dir is not None:
+            resolved_output = resolve_path(output_dir, resolved_workdir)
+            if resolved_output not in read_roots:
+                read_roots.append(resolved_output)
+            if resolved_output != resolved_workdir:
+                protected_write_roots.append(resolved_output)
+
+        if session_dir is not None:
+            resolved_session = resolve_path(session_dir, resolved_workdir)
+            if resolved_session != resolved_workdir:
+                protected_write_roots.append(resolved_session)
+                if not expose_transcript_path:
+                    protected_read_roots.append(resolved_session)
+            if expose_transcript_path:
+                if resolved_session not in read_roots:
+                    read_roots.append(resolved_session)
+                write_files.add((resolved_session / "transcript.json").resolve(strict=False))
+
+        return cls(
+            workdir=resolved_workdir,
+            allowed_read_roots=tuple(read_roots),
+            allowed_write_roots=tuple(write_roots),
+            allowed_write_files=frozenset(write_files),
+            protected_write_roots=tuple(protected_write_roots),
+            protected_read_roots=tuple(protected_read_roots),
+            allow_outside_workdir=allow_outside_workdir,
+        )
+
+    def check_read(self, raw_path: str | Path) -> Path:
+        """Resolve raw_path and verify it is permitted for reading."""
+        resolved = resolve_path(raw_path, self.workdir)
+        if self.allow_outside_workdir:
+            return resolved
+        matching_allow = [
+            root for root in self.allowed_read_roots if resolved.is_relative_to(root)
+        ]
+        if not matching_allow:
+            raise PathAccessError(
+                f"Read access denied for '{raw_path}' (resolved to '{resolved}'): "
+                "outside allowed read roots."
+            )
+        matching_prot = [
+            root for root in self.protected_read_roots if resolved.is_relative_to(root)
+        ]
+        if matching_prot:
+            best_allow = max(matching_allow, key=lambda root: len(root.parts))
+            best_prot = max(matching_prot, key=lambda root: len(root.parts))
+            if not (best_allow.is_relative_to(best_prot) and best_allow != best_prot):
+                raise PathAccessError(
+                    f"Read access denied for '{raw_path}' (resolved to '{resolved}'): "
+                    "target is in a protected directory."
+                )
+        return resolved
+
+    def check_write(self, raw_path: str | Path) -> Path:
+        """Resolve raw_path and verify it is permitted for writing."""
+        resolved = resolve_path(raw_path, self.workdir)
+        if self.allow_outside_workdir:
+            return resolved
+        if resolved in self.allowed_write_files:
+            return resolved
+        if any(resolved.is_relative_to(root) for root in self.protected_write_roots):
+            raise PathAccessError(
+                f"Write access denied for '{raw_path}' (resolved to '{resolved}'): "
+                "target is in a protected read-only directory."
+            )
+        if any(resolved.is_relative_to(root) for root in self.allowed_write_roots):
+            return resolved
+        raise PathAccessError(
+            f"Write access denied for '{raw_path}' (resolved to '{resolved}'): "
+            "outside allowed write roots."
+        )
