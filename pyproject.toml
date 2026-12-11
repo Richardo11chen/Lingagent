@@ -1,0 +1,59 @@
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[project]
+name = "lingagent"
+version = "0.1.0"
+description = "Cross-platform Python 3.12+ Agent Harness with a stable core and orthogonal extension packages."
+readme = "ARCHITECTURE_DESIGN.md"
+requires-python = ">=3.12"
+dependencies = [
+    "httpx>=0.28",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "pyright>=1.1",
+    "ruff>=0.8",
+]
+tui = [
+    "rich>=13.7",
+    "prompt_toolkit>=3.0",
+]
+vertex = [
+    "google-auth>=2,<3",
+]
+litellm = [
+    "litellm>=1.60",
+]
+
+[project.scripts]
+lingagent = "lingagent.cli.main:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/lingagent"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+
+[tool.pyright]
+pythonVersion = "3.12"
+typeCheckingMode = "standard"
+include = ["src", "tests"]
+venvPath = "."
+venv = ".venv"
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["lingagent"]
+force-sort-within-sections = true

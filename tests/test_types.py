@@ -1,0 +1,361 @@
+"""Unit tests for lingagent.core.types and lingagent.core.protocols."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import threading
+from typing import Any
+
+import pytest
+
+from lingagent.core.protocols import ShellBackend, Tool, ToolDispatcher, ToolHook
+from lingagent.core.types import (
+    AgentEvent,
+    AuthError,
+    CancelledError,
+    ContextOverflowError,
+    HookDecision,
+    InvalidTranscriptError,
+    LingAgentError,
+    LLMResponse,
+    Message,
+    Profile,
+    ProviderError,
+    ProviderRequestError,
+    RateLimitError,
+    ShellRunResult,
+    ToolCall,
+    ToolResult,
+    Usage,
+)
+
+
+def test_tool_call_round_trip_and_raw_arguments() -> None:
+    raw_json = '{"path":  "a.py", "offset": 1}'
+    data = {
+        "id": "call_1",
+        "type": "function",
+        "function": {"name": "read_file", "arguments": raw_json},
+    }
+    tc = ToolCall.from_dict(data)
+    assert tc.id == "call_1"
+    assert tc.name == "read_file"
+    assert tc.arguments == {"path": "a.py", "offset": 1}
+    assert tc.raw_arguments == raw_json
+    assert tc.parse_error is None
+
+    serialized = tc.to_dict()
+    assert serialized == data
+    assert "parse_error" not in serialized
+
+    tc_dict = ToolCall.from_dict(
+        {
+            "id": "call_2",
+            "type": "function",
+            "function": {"name": "bash", "arguments": {"command": "echo hi"}},
+        }
+    )
+    assert tc_dict.arguments == {"command": "echo hi"}
+    assert tc_dict.raw_arguments is None
+    assert tc_dict.parse_error is None
+    assert json.loads(tc_dict.to_dict()["function"]["arguments"]) == {"command": "echo hi"}
+
+
+def test_tool_call_parse_errors_and_empty_arguments() -> None:
+    empty_tc = ToolCall.from_dict(
+        {
+            "id": "call_empty",
+            "type": "function",
+            "function": {"name": "ping", "arguments": "   "},
+        }
+    )
+    assert empty_tc.arguments == {}
+    assert empty_tc.raw_arguments == "   "
+    assert empty_tc.parse_error is None
+
+    bad_json = ToolCall.from_dict(
+        {
+            "id": "call_bad",
+            "type": "function",
+            "function": {"name": "edit_file", "arguments": "{broken"},
+        }
+    )
+    assert bad_json.arguments == {}
+    assert bad_json.raw_arguments == "{broken"
+    assert bad_json.parse_error is not None
+    assert "Invalid JSON" in bad_json.parse_error
+    dumped = bad_json.to_dict()
+    assert "parse_error" not in dumped
+    assert dumped["function"]["arguments"] == "{broken"
+
+    non_obj = ToolCall.from_dict(
+        {
+            "id": "call_list",
+            "type": "function",
+            "function": {"name": "read_file", "arguments": "[1, 2, 3]"},
+        }
+    )
+    assert non_obj.arguments == {}
+    assert non_obj.parse_error is not None
+    assert "JSON object" in non_obj.parse_error
+    assert "parse_error" not in non_obj.to_dict()
+
+    wrong_type = ToolCall.from_dict(
+        {
+            "id": "call_int",
+            "type": "function",
+            "function": {"name": "read_file", "arguments": 123},
+        }
+    )
+    assert wrong_type.arguments == {}
+    assert wrong_type.parse_error is not None
+    assert "Unexpected arguments type" in wrong_type.parse_error
+
+
+def test_message_openai_chat_round_trip() -> None:
+    sys_msg = Message(role="system", content="You are helpful.")
+    assert Message.from_dict(sys_msg.to_dict()) == sys_msg
+
+    user_msg = Message(role="user", content="Hi")
+    assert Message.from_dict(user_msg.to_dict()) == user_msg
+
+    assistant_text = Message(role="assistant", content="Working on it.")
+    assert Message.from_dict(assistant_text.to_dict()) == assistant_text
+
+    tc = ToolCall(
+        id="call_abc",
+        name="read_file",
+        arguments={"path": "README.md"},
+        raw_arguments='{"path": "README.md"}',
+    )
+    assistant_tool = Message(role="assistant", content=None, tool_calls=[tc])
+    wire = assistant_tool.to_dict()
+    assert wire == {
+        "role": "assistant",
+        "content": None,
+        "tool_calls": [
+            {
+                "id": "call_abc",
+                "type": "function",
+                "function": {"name": "read_file", "arguments": '{"path": "README.md"}'},
+            }
+        ],
+    }
+    assert Message.from_dict(wire) == assistant_tool
+
+    tool_msg = Message(role="tool", content="file contents", tool_call_id="call_abc")
+    tool_wire = tool_msg.to_dict()
+    assert tool_wire == {
+        "role": "tool",
+        "content": "file contents",
+        "tool_call_id": "call_abc",
+    }
+    assert Message.from_dict(tool_wire) == tool_msg
+
+    # Empty tool_calls list normalizes to None so round-trip stays identical
+    empty_tc_msg = Message.from_dict(
+        {"role": "assistant", "content": "hi", "tool_calls": []}
+    )
+    assert empty_tc_msg.tool_calls is None
+    assert "tool_calls" not in empty_tc_msg.to_dict()
+    assert Message.from_dict(empty_tc_msg.to_dict()) == empty_tc_msg
+
+
+def test_message_from_dict_validation() -> None:
+    with pytest.raises(ValueError, match="role"):
+        Message.from_dict({"content": "missing role"})
+
+    with pytest.raises(ValueError, match="role"):
+        Message.from_dict({"role": "hacker", "content": "bad role"})
+
+    with pytest.raises(ValueError, match="content"):
+        Message.from_dict(
+            {"role": "user", "content": [{"type": "text", "text": "multimodal"}]}
+        )
+
+    with pytest.raises(ValueError, match="content"):
+        Message.from_dict({"role": "user", "content": 123})
+
+    with pytest.raises(ValueError, match="tool_calls"):
+        Message.from_dict({"role": "assistant", "content": None, "tool_calls": "bad"})
+
+    with pytest.raises(ValueError, match="tool_calls"):
+        Message.from_dict({"role": "assistant", "content": None, "tool_calls": [1]})
+
+    with pytest.raises(ValueError, match="tool_call_id"):
+        Message.from_dict({"role": "tool", "content": "ok", "tool_call_id": 42})
+
+    with pytest.raises(ValueError, match="raw_extra"):
+        Message.from_dict({"role": "user", "content": "ok", "raw_extra": ["bad"]})
+
+
+def test_message_raw_extra_vendor_isolation() -> None:
+    msg = Message(
+        role="assistant",
+        content="answer",
+        raw_extra={
+            "_vendor": "deepseek",
+            "reasoning_content": "step-by-step",
+            "role": "should_not_override",
+        },
+    )
+
+    disk_dict = msg.to_dict()
+    assert "raw_extra" in disk_dict
+    assert disk_dict["raw_extra"]["_vendor"] == "deepseek"
+    assert disk_dict["raw_extra"]["reasoning_content"] == "step-by-step"
+
+    deepseek_wire = msg.to_dict(vendor="deepseek")
+    assert deepseek_wire["role"] == "assistant"
+    assert deepseek_wire["reasoning_content"] == "step-by-step"
+    assert "_vendor" not in deepseek_wire
+    assert "raw_extra" not in deepseek_wire
+
+    openai_wire = msg.to_dict(vendor="openai")
+    assert "reasoning_content" not in openai_wire
+    assert "_vendor" not in openai_wire
+    assert "raw_extra" not in openai_wire
+
+    parsed = Message.from_dict(
+        {
+            "role": "assistant",
+            "content": "ok",
+            "reasoning_content": "thought",
+            "raw_extra": {"_vendor": "deepseek"},
+        }
+    )
+    assert parsed.raw_extra == {"_vendor": "deepseek", "reasoning_content": "thought"}
+
+
+def test_other_models_and_profile_defaults() -> None:
+    usage = Usage(
+        prompt_tokens=10,
+        completion_tokens=5,
+        total_tokens=15,
+        cached_tokens=4,
+        cost_usd=0.01,
+    )
+    assert usage.cached_tokens == 4
+
+    resp = LLMResponse(
+        message=Message(role="assistant", content="done"),
+        usage=usage,
+        finish_reason="stop",
+        model="gpt-test",
+    )
+    assert resp.finish_reason == "stop"
+
+    ev = AgentEvent(type="turn_start", data={"turn": 1}, turn=1)
+    assert ev.timestamp > 0
+
+    decision = HookDecision()
+    assert decision.allow is True
+    assert decision.reason is None
+    assert decision.modified_args is None
+
+    res = ToolResult(content="ok")
+    assert res.is_error is False
+    assert res.output_file is None
+
+    shell_res = ShellRunResult(
+        exit_code=0,
+        output_file=Path("out.log"),
+        output_preview="ok",
+    )
+    assert shell_res.timed_out is False
+    assert shell_res.cancelled is False
+
+    profile = Profile(
+        name="assisted",
+        prompt_name="assisted.md",
+        enabled_tools=["read_file", "write_file", "edit_file", "bash"],
+    )
+    assert profile.context_strategy == "pass_through"
+    assert profile.expose_transcript_path is False
+    assert profile.enable_status_line is True
+    assert profile.max_turns == 100
+    assert profile.max_cost_usd is None
+    assert profile.tool_output_max_chars == 40_000
+    assert profile.allow_outside_workdir is False
+
+
+def test_exception_hierarchy() -> None:
+    cancel_err = CancelledError("cancelled")
+    assert isinstance(cancel_err, LingAgentError)
+    assert not isinstance(cancel_err, ProviderError)
+
+    rl = RateLimitError(retry_after=2.5, message="slow down")
+    co = ContextOverflowError("too long")
+    auth = AuthError("bad key")
+    inv = InvalidTranscriptError("orphan tool_call")
+    req = ProviderRequestError(status=503, retryable=True, message="unavailable")
+    transport_req = ProviderRequestError(status=None, retryable=True, message="timeout")
+
+    for err in (rl, co, auth, inv, req, transport_req):
+        assert isinstance(err, ProviderError)
+        assert isinstance(err, LingAgentError)
+
+    assert rl.retry_after == 2.5
+    assert rl.message == "slow down"
+    assert co.message == "too long"
+    assert auth.message == "bad key"
+    assert inv.message == "orphan tool_call"
+    assert req.status == 503
+    assert req.retryable is True
+    assert req.message == "unavailable"
+    assert transport_req.status is None
+    assert transport_req.retryable is True
+    assert transport_req.message == "timeout"
+
+
+def test_stage1_protocols_runtime_checkable() -> None:
+    class DummyTool:
+        name = "dummy"
+        description = "dummy tool"
+        parameters: dict[str, Any] = {"type": "object", "properties": {}}
+        max_output_chars: int | None = None
+
+        def execute(self, args: dict[str, Any], ctx: Any) -> ToolResult:
+            return ToolResult(content="ok")
+
+    class DummyHook:
+        def before_tool(self, name: str, args: dict[str, Any], ctx: Any) -> HookDecision:
+            return HookDecision()
+
+        def after_tool(
+            self, name: str, args: dict[str, Any], result: ToolResult, ctx: Any
+        ) -> None:
+            return None
+
+    class DummyDispatcher:
+        def specs(self, enabled: list[str]) -> list[dict[str, Any]]:
+            return []
+
+        def dispatch(self, name: str, args: dict[str, Any], ctx: Any) -> ToolResult:
+            return ToolResult(content="ok")
+
+    class DummyShell:
+        os_name = "linux"
+
+        def run(
+            self,
+            command: str,
+            *,
+            cwd: Path,
+            output_file: Path,
+            timeout_s: int,
+            cancel: threading.Event | None = None,
+            redact_env_keys: set[str] | None = None,
+        ) -> ShellRunResult:
+            return ShellRunResult(exit_code=0, output_file=output_file, output_preview="")
+
+    tool: Tool = DummyTool()
+    hook: ToolHook = DummyHook()
+    dispatcher: ToolDispatcher = DummyDispatcher()
+    shell: ShellBackend = DummyShell()
+
+    assert isinstance(tool, Tool)
+    assert isinstance(hook, ToolHook)
+    assert isinstance(dispatcher, ToolDispatcher)
+    assert isinstance(shell, ShellBackend)
