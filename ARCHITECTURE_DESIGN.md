@@ -1,5 +1,5 @@
 # `lingagent` 整体软件架构设计
-> **定位**：面向 Python 3.11+、原生跨 Windows / Linux、采用 **“稳定内核 + 按扩展轴分包 + 独立接入层”** 结构的 Agent Harness，同时服务 **当下中级模型（极简护栏 + 业界标准记忆）** 与 **未来前沿模型（极简自治释放上限）**。
+> **定位**：面向 Python 3.12+、原生跨 Windows / Linux、采用 **“稳定内核 + 按扩展轴分包 + 独立接入层”** 结构的 Agent Harness，同时服务 **当下中级模型（极简护栏 + 业界标准记忆）** 与 **未来前沿模型（极简自治释放上限）**。
 >
 
 ---
@@ -43,7 +43,7 @@ flowchart TB
 
 ```text
 lingagent/
-├── pyproject.toml                  # [S1] Python 3.11+, 核心 httpx + 可选依赖组
+├── pyproject.toml                  # [S1] Python 3.12+, 核心 httpx + 可选依赖组
 ├── ARCHITECTURE_DESIGN.md          # 本文档（唯一架构契约）
 ├── src/lingagent/
 │   ├── __init__.py                 # [S1] 唯一公共门面（__all__ 控制对外 API）
@@ -89,7 +89,7 @@ lingagent/
 [project]
 name = "lingagent"
 version = "0.1.0"
-requires-python = ">=3.11"
+requires-python = ">=3.12"
 dependencies = [
     "httpx>=0.28",                  # 核心唯一运行依赖（Stage 2 起用，含 MockTransport）
 ]
@@ -159,7 +159,7 @@ lingagent = "lingagent.cli.main:main"
   - Windows 下自动将 Git Bash / MSYS2 路径 `^/([a-zA-Z])(/.*)?$`（如 `/d/project/a.py`）转为 `D:\project\a.py`；
   - 返回给模型的路径提示统一采用相对 POSIX 风格（`src/a.py`）。
 - **极简读写双白名单（~20 行）**：
-  - 两端先 `Path.resolve()` 再用 Python 3.11 标准库 `is_relative_to()` 校验，同时拦截 `../../` 与指向外部的软链接；
+  - 两端先 `Path.resolve()` 再用 Python 3.12 标准库 `is_relative_to()` 校验，同时拦截 `../../` 与指向外部的软链接；
   - **`allowed_read_roots`**：默认 `[workdir, output_dir]`（`expose_transcript_path=True` 时追加 `session_dir`）→ 允许 `read_file` 查看 `log/outputs/` 截断日志，但不可改；
   - **`allowed_write_roots`**：默认 `[workdir]`；
   - **`allowed_write_files`**：当 `expose_transcript_path=True` 时**仅精准放行 `session_dir / "transcript.json"` 单文件**，严防误改 `.state/transcript.last_good.json`；
