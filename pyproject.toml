@@ -16,6 +16,7 @@ dependencies = [
 dev = [
     "pytest>=8.0",
     "pyright>=1.1",
+    "ruff>=0.8",
 ]
 tui = [
     "rich>=13.7",
@@ -44,3 +45,15 @@ typeCheckingMode = "standard"
 include = ["src", "tests"]
 venvPath = "."
 venv = ".venv"
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["lingagent"]
+force-sort-within-sections = true

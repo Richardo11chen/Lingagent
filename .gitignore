@@ -1,5 +1,6 @@
 # Local AI assistant instructions
 GEMINI.md
+.github/modernize/
 
 # Python
 __pycache__/
