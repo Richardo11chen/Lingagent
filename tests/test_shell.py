@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+import subprocess
 import threading
 
 import pytest
 
 from lingagent.core.protocols import ShellBackend
 from lingagent.core.types import ShellRunResult
+import lingagent.tools.shell as shell_mod
 from lingagent.tools.shell import (
     GitBashShellBackend,
     ShellBackendError,
@@ -66,7 +68,8 @@ def test_cwd_is_respected(backend: ShellBackend, tmp_path: Path) -> None:
 
 
 def test_timeout_kills_process_tree(backend: ShellBackend, tmp_path: Path) -> None:
-    result = _run(backend, "sleep 5", tmp_path, timeout_s=1)
+    # "; echo never" defeats bash's exec optimization so a real 2-level tree exists.
+    result = _run(backend, "sleep 5; echo never", tmp_path, timeout_s=1)
     assert result.timed_out
     assert result.exit_code != 0
     assert result.elapsed_s < 4
@@ -77,7 +80,7 @@ def test_cancel_kills_process_tree(backend: ShellBackend, tmp_path: Path) -> Non
     timer = threading.Timer(0.3, cancel.set)
     timer.start()
     try:
-        result = _run(backend, "sleep 5", tmp_path, timeout_s=30, cancel=cancel)
+        result = _run(backend, "sleep 5; echo never", tmp_path, timeout_s=30, cancel=cancel)
     finally:
         timer.cancel()
     assert result.cancelled
@@ -88,7 +91,7 @@ def test_cancel_kills_process_tree(backend: ShellBackend, tmp_path: Path) -> Non
 def test_pre_cancelled_never_launches(backend: ShellBackend, tmp_path: Path) -> None:
     cancel = threading.Event()
     cancel.set()
-    result = _run(backend, "sleep 5", tmp_path, cancel=cancel)
+    result = _run(backend, "sleep 5; echo never", tmp_path, cancel=cancel)
     assert result.cancelled
     assert result.exit_code is None
     assert result.elapsed_s < 1
@@ -156,3 +159,92 @@ def test_git_bash_discovered_on_windows() -> None:
     backend = create_shell_backend()
     assert isinstance(backend, GitBashShellBackend)
     assert backend.os_name == "windows"
+
+class FakeProc:
+    def __init__(self, wait_exc: BaseException | None = None) -> None:
+        self.pid = 4242
+        self.returncode = -9
+        self.killed = False
+        self.wait_exc = wait_exc
+        self.wait_calls = 0
+
+    def wait(self, timeout: float | None = None) -> int:
+        self.wait_calls += 1
+        if self.wait_exc is not None and self.wait_calls == 1:
+            raise self.wait_exc
+        return self.returncode
+
+    def kill(self) -> None:
+        self.killed = True
+
+
+def test_keyboard_interrupt_during_polling_kills_tree(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    proc = FakeProc(wait_exc=KeyboardInterrupt())
+    monkeypatch.setattr(shell_mod.subprocess, "Popen", lambda *a, **k: proc)
+    killed: list[object] = []
+    monkeypatch.setattr(shell_mod, "_kill_tree", lambda p: killed.append(p))
+    with pytest.raises(KeyboardInterrupt):
+        shell_mod._run_shell(
+            ["true"],
+            cwd=tmp_path,
+            output_file=tmp_path / "o.log",
+            timeout_s=5,
+            cancel=None,
+            env={},
+        )
+    assert killed == [proc]
+
+
+@pytest.mark.skipif(os.name != "nt", reason="taskkill fallback is Windows-specific")
+def test_taskkill_timeout_falls_back_to_kill(monkeypatch: pytest.MonkeyPatch) -> None:
+    proc = FakeProc()
+
+    def raise_timeout(*args: object, **kwargs: object) -> None:
+        raise subprocess.TimeoutExpired("taskkill", 5)
+
+    monkeypatch.setattr(shell_mod.subprocess, "run", raise_timeout)
+    shell_mod._kill_tree(proc)  # type: ignore[arg-type]
+    assert proc.killed
+
+
+@pytest.mark.skipif(os.name == "nt", reason="killpg fallback is POSIX-specific")
+def test_killpg_permission_error_falls_back_to_kill(monkeypatch: pytest.MonkeyPatch) -> None:
+    proc = FakeProc()
+
+    def deny(*args: object) -> None:
+        raise PermissionError()
+
+    monkeypatch.setattr(shell_mod.os, "killpg", deny)
+    shell_mod._kill_tree(proc)  # type: ignore[arg-type]
+    assert proc.killed
+
+
+def test_redaction_case_insensitive_on_windows(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("MY_PROVIDER_KEY", "x")
+    env = _build_env({"my_provider_key"}, windows=True)
+    assert "MY_PROVIDER_KEY" not in env
+    # POSIX env keys are case-sensitive: only exact names are redacted there.
+    posix_env = _build_env({"my_provider_key"}, windows=False)
+    assert "MY_PROVIDER_KEY" in posix_env
+    assert "PATH" in _build_env({"path"}, windows=False)
+
+
+def test_usr_bin_derivation_and_bash_path_validation(tmp_path: Path) -> None:
+    root = tmp_path / "Git"
+    for rel in ("bin", "usr/bin"):
+        bash = root / rel / "bash.exe"
+        bash.parent.mkdir(parents=True, exist_ok=True)
+        bash.write_bytes(b"fake")
+        backend = GitBashShellBackend(bash_path=bash)
+        assert backend._usr_bin == root / "usr" / "bin"
+
+    with pytest.raises(ShellBackendError, match="not a usable"):
+        GitBashShellBackend(bash_path=tmp_path / "missing.exe")
+
+    wsl = tmp_path / "System32" / "bash.exe"
+    wsl.parent.mkdir()
+    wsl.write_bytes(b"fake")
+    with pytest.raises(ShellBackendError, match="not a usable"):
+        GitBashShellBackend(bash_path=wsl)

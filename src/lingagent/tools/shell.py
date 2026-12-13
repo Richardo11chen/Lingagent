@@ -50,8 +50,10 @@ def _find_git_bash() -> Path:
     roots = [
         Path(os.environ.get("PROGRAMFILES", r"C:\Program Files")),
         Path(os.environ.get("PROGRAMFILES(X86)", r"C:\Program Files (x86)")),
-        Path(os.environ.get("LOCALAPPDATA", "")) / "Programs",
     ]
+    local_appdata = os.environ.get("LOCALAPPDATA")
+    if local_appdata:
+        roots.append(Path(local_appdata) / "Programs")
     for root in roots:
         candidate = root / "Git" / "bin" / "bash.exe"
         if candidate.is_file() and not _is_wsl_bash(candidate):
@@ -68,11 +70,14 @@ def _build_env(
 ) -> dict[str, str]:
     """Copy the environment, strip API keys, and inject MSYS/UTF-8 settings on Windows."""
     env = os.environ.copy()
+    redact_exact = redact_env_keys or set()
+    # Windows uppercases all environment keys; match redactions case-insensitively there.
+    redact_upper = {key.upper() for key in redact_exact} if windows else set()
     for key in list(env):
         upper = key.upper()
         if upper.endswith("_API_KEY") or upper == "API_KEY":
             del env[key]
-        elif redact_env_keys and key in redact_env_keys:
+        elif key in redact_exact or (windows and upper in redact_upper):
             del env[key]
     if windows:
         env["MSYS_NO_PATHCONV"] = "1"
@@ -85,9 +90,15 @@ def _build_env(
 
 def _kill_tree(proc: subprocess.Popen[bytes]) -> None:
     if os.name == "nt":
-        subprocess.run(
-            ["taskkill", "/PID", str(proc.pid), "/T", "/F"], capture_output=True, check=False
-        )
+        try:
+            subprocess.run(
+                ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                capture_output=True,
+                check=False,
+                timeout=5,
+            )
+        except (subprocess.TimeoutExpired, OSError):
+            proc.kill()
     else:
         try:
             os.killpg(proc.pid, signal.SIGKILL)
@@ -96,6 +107,15 @@ def _kill_tree(proc: subprocess.Popen[bytes]) -> None:
                 proc.kill()
             except ProcessLookupError:
                 pass
+
+
+def _wait_reaped(proc: subprocess.Popen[bytes]) -> None:
+    """Wait for a killed process with a hard cap; escalate to kill() if it hangs."""
+    try:
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait(timeout=5)
 
 
 def _read_preview(output_file: Path, total_bytes: int) -> str:
@@ -151,28 +171,35 @@ def _run_shell(
                 start_new_session=True,
             )
         deadline = start + timeout_s
-        while True:
-            try:
-                proc.wait(timeout=_POLL_INTERVAL_S)
-                break
-            except subprocess.TimeoutExpired:
-                if cancel is not None and cancel.is_set():
-                    cancelled = True
-                elif time.monotonic() >= deadline:
-                    timed_out = True
-                else:
-                    continue
-                _kill_tree(proc)
-                proc.wait()
-                break
+        try:
+            while True:
+                try:
+                    proc.wait(timeout=_POLL_INTERVAL_S)
+                    break
+                except subprocess.TimeoutExpired:
+                    if cancel is not None and cancel.is_set():
+                        cancelled = True
+                    elif time.monotonic() >= deadline:
+                        timed_out = True
+                    else:
+                        continue
+                    _kill_tree(proc)
+                    _wait_reaped(proc)
+                    break
+        except BaseException:
+            # KeyboardInterrupt during polling must not leak the child process tree.
+            _kill_tree(proc)
+            _wait_reaped(proc)
+            raise
+    total_bytes = output_file.stat().st_size
     return ShellRunResult(
         exit_code=proc.returncode,
         output_file=output_file,
-        output_preview=_read_preview(output_file, output_file.stat().st_size),
+        output_preview=_read_preview(output_file, total_bytes),
         timed_out=timed_out,
         cancelled=cancelled,
         elapsed_s=time.monotonic() - start,
-        total_bytes=output_file.stat().st_size,
+        total_bytes=total_bytes,
     )
 
 
@@ -182,8 +209,18 @@ class GitBashShellBackend:
     os_name = "windows"
 
     def __init__(self, bash_path: Path | None = None) -> None:
-        self._bash = bash_path if bash_path is not None else _find_git_bash()
-        self._usr_bin = self._bash.parent.parent / "usr" / "bin"
+        if bash_path is not None:
+            if not bash_path.is_file() or _is_wsl_bash(bash_path):
+                raise ShellBackendError(f"bash_path is not a usable Git Bash: {bash_path}")
+            self._bash = bash_path
+        else:
+            self._bash = _find_git_bash()
+        parent = self._bash.parent
+        # bash.exe may live in <root>/bin or <root>/usr/bin; derive usr/bin accordingly.
+        if parent.name.lower() == "bin" and parent.parent.name.lower() == "usr":
+            self._usr_bin = parent
+        else:
+            self._usr_bin = parent.parent / "usr" / "bin"
 
     def run(
         self,
