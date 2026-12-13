@@ -1,6 +1,6 @@
 # Stage 2 实现细则与设计备忘
 
-> **文档定位**：[../ARCHITECTURE_DESIGN.md](../ARCHITECTURE_DESIGN.md) 是项目的**唯一架构契约**；本文档记录 Stage 2（`core/agent.py`、`providers/`、`cli/`）的补充工程约束与设计备忘，防止后续多轮开发偏离约定。
+> **文档定位**：[../ARCHITECTURE.md](../ARCHITECTURE.md) 是项目的**唯一架构契约**；本文档记录 Stage 2（`core/agent.py`、`providers/`、`cli/`）的补充工程约束与设计备忘，防止后续多轮开发偏离约定。
 
 ---
 
@@ -19,9 +19,9 @@
 2. 若配置值过小（`< len(marker)`），`core/io.py:truncate_middle()` 会静默退化为 `content[:max_chars]`，丢失截断标记与 `full_path` 提示。
 3. 若配置值 `<= 0`，`tools/registry.py`（L143）会直接跳过截断逻辑，存在误填 `0` 撑爆上下文的风险。
 
-### 2.2 建议方案（实施前需先核对 `ARCHITECTURE_DESIGN.md`）
+### 2.2 建议方案（实施前需先核对 `ARCHITECTURE.md`）
 1. **定义统一最小值常量**：
-   - 在 `src/lingagent/core/types.py` 定义 `MIN_TOOL_OUTPUT_MAX_CHARS = 1_000`（已拍板），确保扣掉截断标记和较长 `full_path` 后仍能保留有效头尾正文；同步更新 `ARCHITECTURE_DESIGN.md` 与 `__all__`。
+   - 在 `src/lingagent/core/types.py` 定义 `MIN_TOOL_OUTPUT_MAX_CHARS = 1_000`（已拍板），确保扣掉截断标记和较长 `full_path` 后仍能保留有效头尾正文；同步更新 `ARCHITECTURE.md` 与 `__all__`。
 2. **在构造/注册期 Fail Fast 校验（不要放到 `truncate_middle()` 里抛错）**：
    - `Profile.__post_init__`（`core/types.py`）：校验 `tool_output_max_chars >= MIN_TOOL_OUTPUT_MAX_CHARS`，否则抛 `ValueError`（明确提示最小值与当前值）。
    - `ToolContext.__post_init__`（`tools/registry.py`）：同样校验 `tool_output_max_chars >= MIN_TOOL_OUTPUT_MAX_CHARS`。
@@ -34,5 +34,5 @@
    - `tests/test_registry.py` 中现有两处用例需同步调整：
      - `test_tool_max_output_chars_overrides_ctx`（L213，当前用 `max_output_chars=100`）；
      - `test_zero_max_chars_never_spills`（L231，当前测 `tool_output_max_chars = 0` 不落盘），应改为验证非法值（`0`、负数、小于最小值）在构造/注册期抛出 `ValueError`。
-   - 同步补充 `Profile` / `ToolContext` / `ToolRegistry` 的下限校验单测；同步更新 `ARCHITECTURE_DESIGN.md`、`src/lingagent/core/__init__.py` 与 `src/lingagent/__init__.py` 的 `__all__`。
+   - 同步补充 `Profile` / `ToolContext` / `ToolRegistry` 的下限校验单测；同步更新 `ARCHITECTURE.md`、`src/lingagent/core/__init__.py` 与 `src/lingagent/__init__.py` 的 `__all__`。
    - 在独立分支开发，交付前跑通 `ruff`、`pyright`、`pytest`。

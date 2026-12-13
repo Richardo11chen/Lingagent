@@ -43,8 +43,9 @@ flowchart TB
 
 ```text
 lingagent/
-├── pyproject.toml                  # [S1] Python 3.12+, 核心 httpx + 可选依赖组
-├── ARCHITECTURE_DESIGN.md          # 本文档（唯一架构契约）
+├── pyproject.toml                  # [S1] Python 3.12+, 核心 httpx + dependency-groups
+├── README.md                       # [S1] 项目与 PyPI 简明入口
+├── ARCHITECTURE.md                 # 本文档（唯一架构契约）
 ├── src/lingagent/
 │   ├── __init__.py                 # [S1] 唯一公共门面（__all__ 控制对外 API）
 │   ├── py.typed                    # [S1] PEP 561 完整类型标记（mypy/pyright）
@@ -94,14 +95,16 @@ dependencies = [
     "httpx>=0.28",                  # 核心唯一运行依赖（Stage 2 起用，含 MockTransport）
 ]
 
-[project.optional-dependencies]
-dev = ["pytest>=8.0", "pyright>=1.1"]
-tui = ["rich>=13.7", "prompt_toolkit>=3.0"]   # Stage 4 终端 UI 按需安装
-vertex = ["google-auth>=2,<3"]                # Stage 4 Google Vertex 按需安装
-litellm = ["litellm>=1.60"]                   # Stage 4 多模型网关按需安装
+[dependency-groups]
+dev = ["pytest>=8.0", "pyright>=1.1", "ruff>=0.8"]
 
-[project.scripts]
-lingagent = "lingagent.cli.main:main"
+# 下列入口与可选运行时依赖按对应 Stage 落地时再按需加回：
+# [project.scripts]                 # Stage 2 接入 cli/main.py 时添加
+# lingagent = "lingagent.cli.main:main"
+# [project.optional-dependencies]   # Stage 4 按需添加：
+# tui = ["rich>=13.7", "prompt_toolkit>=3.0"]
+# vertex = ["google-auth>=2,<3"]
+# litellm = ["litellm>=1.60"]
 ```
 
 ### 1.2 核心数据类型与协议（`core/types.py` & `core/protocols.py`）

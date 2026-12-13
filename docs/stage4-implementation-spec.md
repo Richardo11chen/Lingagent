@@ -1,6 +1,6 @@
 # Stage 4 实现细则与设计备忘
 
-> **文档定位**：[../ARCHITECTURE_DESIGN.md](../ARCHITECTURE_DESIGN.md) 是项目的**唯一架构契约**；本文档记录 Stage 4（`providers/`、`tools/`、`tui/`、`web/`）的新增能力规划与流式/多模态备忘，确保在不破坏 `core/` 的前提下按需扩展。
+> **文档定位**：[../ARCHITECTURE.md](../ARCHITECTURE.md) 是项目的**唯一架构契约**；本文档记录 Stage 4（`providers/`、`tools/`、`tui/`、`web/`）的新增能力规划与流式/多模态备忘，确保在不破坏 `core/` 的前提下按需扩展。
 
 ---
 

@@ -1,6 +1,6 @@
 # Stage 1 实现细则
 
-> **文档定位**：[../ARCHITECTURE_DESIGN.md](../ARCHITECTURE_DESIGN.md) 是项目的**唯一架构契约**；本文档仅记录 Stage 1（`core/` 与 `tools/`）已拍板的工程与行为细则，后续阶段备忘请参见 [Stage 2 细则](stage2-implementation-spec.md)、[Stage 3 细则](stage3-implementation-spec.md) 与 [Stage 4 细则](stage4-implementation-spec.md)。
+> **文档定位**：[../ARCHITECTURE.md](../ARCHITECTURE.md) 是项目的**唯一架构契约**；本文档仅记录 Stage 1（`core/` 与 `tools/`）已拍板的工程与行为细则，后续阶段备忘请参见 [Stage 2 细则](stage2-implementation-spec.md)、[Stage 3 细则](stage3-implementation-spec.md) 与 [Stage 4 细则](stage4-implementation-spec.md)。
 
 ---
 

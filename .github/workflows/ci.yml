@@ -41,7 +41,7 @@ jobs:
         run: uv python install ${{ matrix.python-version }}
 
       - name: Sync dev dependencies
-        run: uv sync --extra dev --frozen --python ${{ matrix.python-version }}
+        run: uv sync --frozen --python ${{ matrix.python-version }}
 
       - name: Lint (ruff)
         run: uv run ruff check .
