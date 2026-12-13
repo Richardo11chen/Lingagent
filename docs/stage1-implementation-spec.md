@@ -1,6 +1,6 @@
-# Stage 1 实现细则与后续阶段备忘
+# Stage 1 实现细则
 
-> **文档定位**：[../ARCHITECTURE_DESIGN.md](../ARCHITECTURE_DESIGN.md) 是项目的**唯一架构契约**；本文档补充记录 Stage 1（`core/` 与 `tools/`）已拍板的工程与行为细节及 Stage 4 备忘，防止后续多轮开发与代码审查偏离约定。
+> **文档定位**：[../ARCHITECTURE_DESIGN.md](../ARCHITECTURE_DESIGN.md) 是项目的**唯一架构契约**；本文档仅记录 Stage 1（`core/` 与 `tools/`）已拍板的工程与行为细则，后续阶段备忘请参见 [Stage 2 细则](stage2-implementation-spec.md)、[Stage 3 细则](stage3-implementation-spec.md) 与 [Stage 4 细则](stage4-implementation-spec.md)。
 
 ---
 
@@ -107,10 +107,3 @@
 - **异常与钩子边界**：
   - `ToolHook`（`before_tool` / `after_tool`）已覆盖生命周期拦截需求，不额外引入类似 Pi 的 `spawnHook`。
   - `dispatch()` 捕获所有非取消异常转为错误文本还给模型；`CancelledError` 与 `KeyboardInterrupt` 必须正常向上传播。
-
----
-
-## 5. 后续阶段备忘（Stage 4 暂不提前引入）
-
-- **`acceptingUpdates` 接收闸门模式**（吸收自 Pi）：Stage 1～3 为同步执行，无需引入；进入 **Stage 4** 实现流式输出与实时 TUI 进度推送时，建议在进度回调侧引入 `acceptingUpdates` 闸门，防止工具或流式调用结束后残留异步回调乱序吐事件。
-- **多模态读取**：`read_file` 的图片识别/缩放能力留待 Stage 4 多模态消息协议接入后再按需扩展。
