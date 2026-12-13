@@ -19,3 +19,4 @@
 
 - **`acceptingUpdates` 接收闸门模式**（吸收自 Pi）：Stage 1～3 为同步执行，无需引入；进入 Stage 4 实现流式输出与实时 TUI 进度推送时，建议在进度回调侧引入 `acceptingUpdates` 闸门，防止工具或流式调用结束后残留异步回调乱序吐事件。
 - **多模态读取**：`read_file` 的图片识别/缩放能力留待 Stage 4 多模态消息协议接入后再按需扩展。
+- **按需加回可选依赖分组**：落地 `tui/`、Vertex 或 LiteLLM 扩展时，在 `pyproject.toml` 同步加回 `[project.optional-dependencies]` 对应分组（`tui` / `vertex` / `litellm`）。

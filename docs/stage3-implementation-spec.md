@@ -19,3 +19,4 @@
 
 1. **纯函数抽取与三处复用（`context/`）**：将**“安全 Turn 边界识别”**与**“孤儿 `tool_call` 修补”**抽成独立纯函数，供 `compaction`、`/fork` 以及 [Stage 4](stage4-implementation-spec.md) 的 `/btw` 快照截取三处直接复用。
 2. **内部状态统一收口到 `session_dir/.state/`**：所有内部状态文件（`transcript.last_good.json`、未来 `/rewind` 检查点索引等）统一放进 `session_dir/.state/`。由于 `session_dir` 与 `workdir` 物理分离，且 [Stage 1](stage1-implementation-spec.md) `PathPolicy` 在 `expose_transcript_path=True` 时也仅单文件放行 `transcript.json`，`.state/` 目录对模型天然完全不可见（既不可读也不可写）。
+3. **PyPI 发布前门面同步**：`v0.3.0` 完结准备发布 PyPI 时，在 `pyproject.toml` 补齐 `[project.urls]` 并把 `README.md` 中的相对文档链接改为绝对 GitHub URL，避免 PyPI 页面 404。

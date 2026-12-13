@@ -7,6 +7,7 @@
 ## 1. 给 Stage 2 的前置轻量约束（不提前写功能，只防返工）
 
 - **无全局可变状态与同进程多实例并发**：`core/agent.py`（`AgentLoop`）与 `providers/`（如 `OpenAIChatProvider`）不得依赖模块级全局可变状态（如全局会话历史、全局活跃取消标记或共享单例请求状态），确保同进程可同时创建并运行多个独立 `AgentLoop` / `Provider` 实例，为 [Stage 4](stage4-implementation-spec.md) 的 `/btw` 只读并发追问铺路。
+- **加回 CLI 入口声明**：落地 `src/lingagent/cli/main.py` 时，同步在 `pyproject.toml` 加回 `[project.scripts]`（`lingagent = "lingagent.cli.main:main"`）。
 
 ---
 
