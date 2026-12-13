@@ -1,4 +1,4 @@
-"""AST-based architecture boundary checks enforcing ARCHITECTURE_DESIGN.md invariants."""
+"""AST-based architecture boundary checks enforcing ARCHITECTURE.md invariants."""
 
 from __future__ import annotations
 

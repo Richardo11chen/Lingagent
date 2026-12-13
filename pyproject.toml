@@ -1,36 +1,23 @@
-[build-system]
-requires = ["hatchling>=1.25"]
-build-backend = "hatchling.build"
-
 [project]
 name = "lingagent"
 version = "0.3.0"
-description = "Cross-platform Python 3.12+ Agent Harness with a stable core and orthogonal extension packages."
-readme = "ARCHITECTURE_DESIGN.md"
+description = "Minimal, cross-platform Python 3.12+ Agent Harness."
+readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
     "httpx>=0.28",
 ]
 
-[project.optional-dependencies]
+[dependency-groups]
 dev = [
     "pytest>=8.0",
     "pyright>=1.1",
     "ruff>=0.8",
 ]
-tui = [
-    "rich>=13.7",
-    "prompt_toolkit>=3.0",
-]
-vertex = [
-    "google-auth>=2,<3",
-]
-litellm = [
-    "litellm>=1.60",
-]
 
-[project.scripts]
-lingagent = "lingagent.cli.main:main"
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/lingagent"]

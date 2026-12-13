@@ -1,6 +1,6 @@
 # Stage 3 实现细则与设计备忘
 
-> **文档定位**：[../ARCHITECTURE_DESIGN.md](../ARCHITECTURE_DESIGN.md) 是项目的**唯一架构契约**；本文档记录 Stage 3（`context/`、`trace/`）的新增能力规划、工程约束与设计备忘，防止后续多轮开发偏离约定。
+> **文档定位**：[../ARCHITECTURE.md](../ARCHITECTURE.md) 是项目的**唯一架构契约**；本文档记录 Stage 3（`context/`、`trace/`）的新增能力规划、工程约束与设计备忘，防止后续多轮开发偏离约定。
 
 ---
 
