@@ -18,7 +18,7 @@ def ctx(tmp_path: Path) -> ToolContext:
     workdir = tmp_path / "work"
     workdir.mkdir()
     policy = PathPolicy.from_dirs(workdir)
-    return ToolContext(workdir=workdir, policy=policy, output_dir=workdir / "log" / "outputs")
+    return ToolContext(workdir=workdir, policy=policy, output_dir=tmp_path / "outputs")
 
 
 def _write(workdir: Path, name: str, data: bytes) -> Path:
@@ -224,3 +224,31 @@ def test_edit_outside_whitelist_denied(ctx: ToolContext) -> None:
             {"path": str(ctx.workdir.parent / "evil.txt"), "old_text": "a", "new_text": "b"},
             ctx,
         )
+
+def test_edit_crlf_only_change_is_noop(ctx: ToolContext) -> None:
+    _write(ctx.workdir, "win.txt", b"a\r\nb\r\n")
+    result = EditFileTool().execute(
+        {"path": "win.txt", "old_text": "a\r\nb", "new_text": "a\nb"}, ctx
+    )
+    assert result.is_error
+    assert "no change" in result.content
+    assert (ctx.workdir / "win.txt").read_bytes() == b"a\r\nb\r\n"
+
+
+def test_edit_hint_ignores_short_lines(ctx: ToolContext) -> None:
+    _write(ctx.workdir, "a.txt", b"x\n)\nreal content line\n")
+    result = EditFileTool().execute(
+        {"path": "a.txt", "old_text": "missing text", "new_text": "y"}, ctx
+    )
+    assert result.is_error
+    assert "Nearest" not in result.content
+
+
+def test_write_and_edit_reject_directory(ctx: ToolContext) -> None:
+    (ctx.workdir / "sub").mkdir()
+    result = WriteFileTool().execute({"path": "sub", "content": "x"}, ctx)
+    assert result.is_error
+    assert "directory" in result.content
+    result = EditFileTool().execute({"path": "sub", "old_text": "a", "new_text": "b"}, ctx)
+    assert result.is_error
+    assert "directory" in result.content

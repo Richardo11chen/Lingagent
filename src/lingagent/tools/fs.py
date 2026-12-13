@@ -12,6 +12,9 @@ _DEFAULT_READ_LIMIT = 200
 _READ_BUDGET_BYTES = 256 * 1024
 _BINARY_SNIFF_BYTES = 8 * 1024
 _UTF8_BOM = b"\xef\xbb\xbf"
+# Reverse containment in the nearest-line hint is only trusted for lines long
+# enough to be meaningful; short lines like ")" or "x" would false-positive.
+_MIN_SIMILAR_LINE_CHARS = 4
 
 
 def _check_cancel(ctx: ToolContext) -> None:
@@ -139,6 +142,13 @@ class WriteFileTool:
 
     def execute(self, args: dict[str, Any], ctx: ToolContext) -> ToolResult:
         target = ctx.check_write(args["path"])
+        if target.is_dir():
+            return ToolResult(
+                content=(
+                    f"Path is a directory, not a file: {to_display_path(target, ctx.workdir)}"
+                ),
+                is_error=True,
+            )
         data = args["content"].encode("utf-8")
         atomic_write_bytes(target, data)
         return ToolResult(
@@ -173,12 +183,12 @@ class EditFileTool:
         new_text: str = args["new_text"]
         if old_text == "":
             return ToolResult(content="old_text must be non-empty.", is_error=True)
-        if old_text == new_text:
-            return ToolResult(
-                content="new_text is identical to old_text (no change).", is_error=True
-            )
         if not target.exists():
             return ToolResult(content=f"File not found: {display}", is_error=True)
+        if target.is_dir():
+            return ToolResult(
+                content=f"Path is a directory, not a file: {display}", is_error=True
+            )
         raw = target.read_bytes()
         if _sniff_binary(raw[:_BINARY_SNIFF_BYTES]):
             return ToolResult(
@@ -202,6 +212,11 @@ class EditFileTool:
         normalized = text.replace("\r\n", "\n")
         old_n = old_text.replace("\r\n", "\n")
         new_n = new_text.replace("\r\n", "\n")
+        # Compare after normalization: a CRLF-only "change" is still a no-op.
+        if old_n == new_n:
+            return ToolResult(
+                content="new_text is identical to old_text (no change).", is_error=True
+            )
         count = normalized.count(old_n)
         if count == 0:
             hint = ""
@@ -209,7 +224,11 @@ class EditFileTool:
             if first_line:
                 for lineno, line in enumerate(normalized.split("\n"), start=1):
                     stripped = line.strip()
-                    if stripped and (first_line in line or stripped in first_line):
+                    if not stripped:
+                        continue
+                    if first_line in line or (
+                        len(stripped) >= _MIN_SIMILAR_LINE_CHARS and stripped in first_line
+                    ):
                         hint = (
                             f" Nearest line with similar content: line {lineno} "
                             "(check indentation/whitespace)."
