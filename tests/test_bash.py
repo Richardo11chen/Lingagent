@@ -71,7 +71,7 @@ def ctx(tmp_path: Path) -> ToolContext:
     return ToolContext(
         workdir=workdir,
         policy=policy,
-        output_dir=workdir / "log" / "outputs",
+        output_dir=tmp_path / "outputs",
         tool_output_max_chars=1000,
     )
 

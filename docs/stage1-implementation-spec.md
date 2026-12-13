@@ -82,7 +82,9 @@
   4. 严格 `utf-8` 解码（遇到 GBK 等非 UTF-8 编码拒绝猜测，明确报错提示改用 `bash` 处理）；
   5. 记录原文件主换行符（`\r\n` / `\n`），统一转为 `\n` 做**精确唯一匹配**（`count == 1`）；
   6. 还原原换行符与 BOM 后通过 `atomic_write_bytes()` 原子写回。
-- **No-op 保护**：`old_text` 为空或替换前后内容无变化（`new_text == old_text`）时直接报错，防止模型静默空转。
+- **No-op 保护**：`old_text` 为空时直接报错；相同性比较在 CRLF 归一化**之后**进行（`old_n == new_n`），防止对 CRLF 文件传 `old_text="a\r\nb"`、`new_text="a\nb"` 这类伪改动绕过检查、写回相同内容。
+- **目录拦截**：`write_file` 与 `edit_file` 和 `read_file` 一致，显式拦截 `target.is_dir()` 并返回清晰错误文本（也避免 Windows 上对目录做原子替换时白重试 3×50ms）。
+- **相似行提示门槛**：反向包含（文件行 strip 后是 old_text 首行的子串）仅对长度 ≥4 的行生效，防止 `)`、`}`、`x` 等短行被误报为最近相似行。
 - **精简成功反馈**：仅返回成功替换的起止行号与变更行数摘要，不把整文件内容吐回上下文。
 - **分场景精准自愈报错（克制点：仅 1～2 句结构化短文本，不写长篇大论）**：
 
@@ -108,7 +110,11 @@
   - 平台分支统一用 `os.name == "nt"` 判断，而不是传布尔参数：pyright 只识别这种平台守卫，否则双平台 CI 会对平台限定 API（如 `CREATE_NEW_PROCESS_GROUP`、`os.killpg`）报错。
   - 进入 `run()` 时如果取消信号已经置位，就不启动进程，直接返回 `cancelled=True, exit_code=None`。
   - 输出预览：文件不超过 4MB 时全部读入；否则只读首尾各 2MB，中间插入 `[... middle bytes omitted ...]` 标记，解码使用 `errors="replace"`。
-  - 密钥脱敏覆盖三类变量：后缀为 `*_API_KEY` 的（不区分大小写）、名为 `API_KEY` 的，以及 `redact_env_keys` 中精确列出的。
+  - 密钥脱敏覆盖三类变量：后缀为 `*_API_KEY` 的（不区分大小写）、名为 `API_KEY` 的，以及 `redact_env_keys` 中列出的。Windows 会把环境变量键统一为大写，因此在 Windows 上名单按大写比对，避免小写变量名漏脱敏；POSIX 键名区分大小写，只做精确比对。
+- **Review 修复补记（2026-12-13，PR #3）**：
+  - 轮询期间若发生 `KeyboardInterrupt` 等异常，先杀进程树再向上抛出，不允许子进程泄漏；taskkill 带 5 秒超时，失败降级 `proc.kill()`；杀树后的 `wait()` 也有 5 秒上限，超时再补一次 kill。
+  - `bash_path=` 显式传入时同样做 `is_file()` 与 WSL 校验；bash.exe 可能位于 `<root>/bin` 或 `<root>/usr/bin`，`usr/bin` 按实际位置推导，避免拼出 `usr/usr/bin`。
+  - `LOCALAPPDATA` 为空时不再拼出相对路径候选。
 
 ---
 
@@ -125,4 +131,4 @@
   - `ToolContext` 是具体的 dataclass，字段为 `workdir`、`policy`、`output_dir`、`cancel`、`api_key_env`、`tool_output_max_chars`，结构化满足 core 的同名 Protocol；`check_read` / `check_write` 委托给 PathPolicy。输出文件计数器挂在实例上（遵守"无模块级可变状态"约定），`next_output_path()` 按 `output-0001.log` 递增命名，并顺手创建输出目录。
   - `dispatch()` 入口先检查取消信号，已置位就直接抛 `CancelledError`。未知工具、参数校验失败、钩子拒绝都返回错误文本，让模型自行纠正；其中被钩子拒绝的调用不会再走 `after_tool`。
   - `specs()` 遇到 enabled 列表里不存在的工具名会抛 `ValueError`：这是组装期的配置错误，应当尽早暴露，与运行期"错误转文本"区分开。注册重复工具名同样抛 `ValueError`。
-  - 截断预算优先取 `tool.max_output_chars`，未设置时用 `ctx.tool_output_max_chars`。
+  - 截断预算优先取 `tool.max_output_chars`，未设置时用 `ctx.tool_output_max_chars`；预算小于等于 0 时不做任何截断与落盘。截断返回**新的 ToolResult**，钩子持有的原始对象不被改写。
