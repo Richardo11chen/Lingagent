@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "lingagent"
-version = "0.1.0"
+version = "0.3.0"
 description = "Cross-platform Python 3.12+ Agent Harness with a stable core and orthogonal extension packages."
 readme = "ARCHITECTURE_DESIGN.md"
 requires-python = ">=3.12"

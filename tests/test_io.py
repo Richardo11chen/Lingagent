@@ -81,80 +81,104 @@ def test_path_policy_traversal_and_whitelist(tmp_path: Path) -> None:
     with pytest.raises(PathAccessError):
         policy.check_write(out_log)
 
-    # expose_transcript_path=True allows ONLY transcript.json, protecting last_good
+    # expose_transcript_path=True grants R/W ONLY to transcript.json;
+    # .state/ and sibling files in session_dir stay completely invisible (unreadable & unwritable)
     transcript = session_dir / "transcript.json"
-    last_good = session_dir / "transcript.last_good.json"
+    last_good = session_dir / ".state" / "transcript.last_good.json"
+    sibling = session_dir / "other.json"
     assert policy.check_read(transcript) == transcript.resolve(strict=False)
     assert policy.check_write(transcript) == transcript.resolve(strict=False)
-    assert policy.check_read(last_good) == last_good.resolve(strict=False)
-    with pytest.raises(PathAccessError):
-        policy.check_write(last_good)
+    for hidden in (last_good, sibling):
+        with pytest.raises(PathAccessError):
+            policy.check_read(hidden)
+        with pytest.raises(PathAccessError):
+            policy.check_write(hidden)
 
 
-def test_path_policy_nested_dirs_and_expose_false(tmp_path: Path) -> None:
+def test_path_policy_rejects_overlapping_runtime_dirs(tmp_path: Path) -> None:
+    parent = tmp_path / "parent"
+    workdir = parent / "workdir"
+    workdir.mkdir(parents=True)
+
+    # output_dir inside workdir, equal to workdir, or containing workdir
+    for bad_output in (workdir / "log" / "outputs", workdir, parent):
+        with pytest.raises(ValueError, match="output_dir"):
+            PathPolicy.from_dirs(workdir, output_dir=bad_output)
+        with pytest.raises(ValueError, match="output_dir"):
+            PathPolicy.from_dirs(workdir, output_dir=bad_output, allow_outside_workdir=True)
+
+    # session_dir inside workdir, equal to workdir, or containing workdir
+    for bad_session in (workdir / ".state", workdir, parent):
+        with pytest.raises(ValueError, match="session_dir"):
+            PathPolicy.from_dirs(workdir, session_dir=bad_session)
+        with pytest.raises(ValueError, match="session_dir"):
+            PathPolicy.from_dirs(workdir, session_dir=bad_session, allow_outside_workdir=True)
+
+    # output_dir must not equal/contain session_dir or overlap session_dir/.state
+    runtime = tmp_path / "runtime"
+    session_dir = runtime / "s1"
+    for allow_outside in (False, True):
+        for bad_output in (
+            session_dir,
+            runtime,
+            session_dir / ".state",
+            session_dir / ".state" / "sub",
+        ):
+            with pytest.raises(ValueError, match="output_dir"):
+                PathPolicy.from_dirs(
+                    workdir,
+                    output_dir=bad_output,
+                    session_dir=session_dir,
+                    allow_outside_workdir=allow_outside,
+                )
+
+    with pytest.raises(ValueError, match="session_dir"):
+        PathPolicy.from_dirs(workdir, expose_transcript_path=True)
+
+
+def test_path_policy_output_under_session_dir(tmp_path: Path) -> None:
     workdir = tmp_path / "workdir"
-    output_dir = workdir / "log" / "outputs"
-    session_dir = workdir / ".state"
+    session_dir = tmp_path / "sessions" / "s1"
+    output_dir = session_dir / "log" / "outputs"
     workdir.mkdir()
     output_dir.mkdir(parents=True)
-    session_dir.mkdir(parents=True)
 
+    out_log = output_dir / "cmd_0001.log"
+    transcript = session_dir / "transcript.json"
+    last_good = session_dir / ".state" / "transcript.last_good.json"
+
+    # expose_transcript_path=False: output_dir readable only; session_dir hidden
+    policy_hidden = PathPolicy.from_dirs(
+        workdir,
+        output_dir=output_dir,
+        session_dir=session_dir,
+        expose_transcript_path=False,
+    )
+    assert policy_hidden.check_read(out_log) == out_log.resolve(strict=False)
+    with pytest.raises(PathAccessError):
+        policy_hidden.check_write(out_log)
+    for hidden in (transcript, last_good):
+        with pytest.raises(PathAccessError):
+            policy_hidden.check_read(hidden)
+        with pytest.raises(PathAccessError):
+            policy_hidden.check_write(hidden)
+
+    # expose_transcript_path=True: transcript.json R/W; output_dir R-only; .state hidden
     policy_exposed = PathPolicy.from_dirs(
         workdir,
         output_dir=output_dir,
         session_dir=session_dir,
         expose_transcript_path=True,
     )
-    assert policy_exposed.check_read(output_dir / "a.log") == (output_dir / "a.log").resolve(
-        strict=False
-    )
+    assert policy_exposed.check_read(out_log) == out_log.resolve(strict=False)
     with pytest.raises(PathAccessError):
-        policy_exposed.check_write(output_dir / "a.log")
-    assert policy_exposed.check_write(session_dir / "transcript.json") == (
-        session_dir / "transcript.json"
-    ).resolve(strict=False)
+        policy_exposed.check_write(out_log)
+    assert policy_exposed.check_read(transcript) == transcript.resolve(strict=False)
+    assert policy_exposed.check_write(transcript) == transcript.resolve(strict=False)
     with pytest.raises(PathAccessError):
-        policy_exposed.check_write(session_dir / "transcript.last_good.json")
-
-    # expose_transcript_path=False blocks transcript.json & last_good for BOTH read and write
-    # whether session_dir is external or nested inside workdir
-    ext_session = tmp_path / "ext_session"
-    ext_session.mkdir()
-    policy_hidden_ext = PathPolicy.from_dirs(
-        workdir,
-        output_dir=output_dir,
-        session_dir=ext_session,
-        expose_transcript_path=False,
-    )
+        policy_exposed.check_read(last_good)
     with pytest.raises(PathAccessError):
-        policy_hidden_ext.check_read(ext_session / "transcript.json")
-    with pytest.raises(PathAccessError):
-        policy_hidden_ext.check_write(ext_session / "transcript.json")
-
-    policy_hidden_nested = PathPolicy.from_dirs(
-        workdir,
-        output_dir=output_dir,
-        session_dir=session_dir,
-        expose_transcript_path=False,
-    )
-    with pytest.raises(PathAccessError):
-        policy_hidden_nested.check_read(session_dir / "transcript.json")
-    with pytest.raises(PathAccessError):
-        policy_hidden_nested.check_read(session_dir / "transcript.last_good.json")
-    with pytest.raises(PathAccessError):
-        policy_hidden_nested.check_write(session_dir / "transcript.json")
-    with pytest.raises(PathAccessError):
-        policy_hidden_nested.check_write(session_dir / "transcript.last_good.json")
-    assert policy_hidden_nested.check_read("normal.py") == (workdir / "normal.py").resolve(
-        strict=False
-    )
-    assert policy_hidden_nested.check_write("normal.py") == (workdir / "normal.py").resolve(
-        strict=False
-    )
-
-    # Same workdir as output/session dir must not lock out workdir writes
-    policy_same = PathPolicy.from_dirs(workdir, output_dir=workdir, session_dir=workdir)
-    assert policy_same.check_write("normal.py") == (workdir / "normal.py").resolve(strict=False)
+        policy_exposed.check_write(last_good)
 
 
 def test_path_policy_prefix_collision_and_msys_input(tmp_path: Path) -> None:
@@ -189,37 +213,6 @@ def test_path_policy_prefix_collision_and_msys_input(tmp_path: Path) -> None:
             policy.check_write("/outside/file.py")
 
 
-def test_path_policy_output_dir_inside_hidden_session_dir(tmp_path: Path) -> None:
-    workdir = tmp_path / "workdir"
-    workdir.mkdir()
-
-    for session_dir in (tmp_path / "sessions" / "s1", workdir / ".session"):
-        output_dir = session_dir / "log" / "outputs"
-        output_dir.mkdir(parents=True, exist_ok=True)
-        policy = PathPolicy.from_dirs(
-            workdir,
-            output_dir=output_dir,
-            session_dir=session_dir,
-            expose_transcript_path=False,
-        )
-
-        # output_dir must remain readable even when nested under hidden session_dir
-        out_log = output_dir / "cmd_0001.log"
-        assert policy.check_read(out_log) == out_log.resolve(strict=False)
-        with pytest.raises(PathAccessError):
-            policy.check_write(out_log)
-
-        # session_dir transcript files must remain unreadable and unwritable
-        for protected in (
-            session_dir / "transcript.json",
-            session_dir / ".state" / "transcript.last_good.json",
-        ):
-            with pytest.raises(PathAccessError):
-                policy.check_read(protected)
-            with pytest.raises(PathAccessError):
-                policy.check_write(protected)
-
-
 def test_path_policy_direct_constructor_resolves_roots(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -229,22 +222,36 @@ def test_path_policy_direct_constructor_resolves_roots(
 
     policy = PathPolicy(
         workdir=Path("repo"),
-        allowed_read_roots=(Path("."), Path("output/../output")),
+        allowed_read_roots=(Path("."), Path("../output")),
         allowed_write_roots=(Path("."),),
         allowed_write_files=frozenset({Path("../session/transcript.json")}),
-        protected_write_roots=(Path("output"),),
     )
     assert policy.workdir == workdir.resolve(strict=False)
     assert policy.allowed_read_roots[0] == workdir.resolve(strict=False)
-    assert policy.allowed_read_roots[1] == (workdir / "output").resolve(strict=False)
+    assert policy.allowed_read_roots[1] == (tmp_path / "output").resolve(strict=False)
     assert policy.check_write("src/app.py") == (workdir / "src" / "app.py").resolve(
         strict=False
     )
     with pytest.raises(PathAccessError):
-        policy.check_write("output/run.log")
+        policy.check_write(tmp_path / "output" / "run.log")
+    assert policy.check_read(tmp_path / "session" / "transcript.json") == (
+        tmp_path / "session" / "transcript.json"
+    ).resolve(strict=False)
     assert policy.check_write(tmp_path / "session" / "transcript.json") == (
         tmp_path / "session" / "transcript.json"
     ).resolve(strict=False)
+
+    # Read-only policy pattern (e.g. Stage 4 /btw): allowed_write_roots=() blocks all writes
+    readonly = PathPolicy(
+        workdir=Path("repo"),
+        allowed_read_roots=(Path("."),),
+        allowed_write_roots=(),
+    )
+    assert readonly.check_read("src/app.py") == (workdir / "src" / "app.py").resolve(
+        strict=False
+    )
+    with pytest.raises(PathAccessError):
+        readonly.check_write("src/app.py")
 
 
 def test_path_policy_allow_outside_workdir(tmp_path: Path) -> None:

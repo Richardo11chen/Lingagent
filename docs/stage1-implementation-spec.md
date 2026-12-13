@@ -35,14 +35,11 @@
 - **`Usage` 预留字段**：包含 `cached_tokens: int = 0`，用于 Stage 3 `run_summary.json` 计算 `cache_hit_ratio`。
 
 ### 2.2 `core/io.py`
-- **`PathPolicy` 两端解析与嵌套目录读写保护**：
-  - `__post_init__` 对 `workdir` 及所有白名单/受保护路径统一执行 `resolve()`，避免直接构造 `PathPolicy(...)` 时遗漏解析；
-  - **写校验优先级**（`PathPolicy.check_write()`）：
-    1. 先精确匹配 `allowed_write_files`（如 `expose_transcript_path=True` 时的 `session_dir / "transcript.json"`）→ 直接放行；
-    2. 再拦截 `protected_write_roots`（如 `output_dir` 与 `session_dir`）→ 拒绝写入；
-    3. 最后校验 `allowed_write_roots`（默认 `[workdir]`）→ 在根目录下放行，否则抛 `PathAccessError`。
-  - **读校验保护**（`PathPolicy.check_read()`）：当 `expose_transcript_path=False` 且 `session_dir != workdir` 时，将 `session_dir` 加入 `protected_read_roots`；先拦截 `protected_read_roots`，再校验 `allowed_read_roots`。
-  - *目的*：即使调用方将 `output_dir`（如 `workdir/log/outputs`）或 `session_dir`（如 `workdir/.state`）配置在 `workdir` 内部，也能确保 `output_dir` 只读且 `expose_transcript_path=False` 时模型无法读写 `session_dir` 内部文件；同时当 `output_dir == workdir` 或 `session_dir == workdir` 时不误封正常 `workdir` 访问。
+- **`PathPolicy` 纯白名单与物理分离不变量**：
+  - **物理分离前置校验（Fail Fast）**：`PathPolicy.from_dirs()` 要求 `output_dir`、`session_dir` 各自与 `workdir` 互不重叠、互不嵌套（`_overlaps(a, b)`）；允许 `output_dir` 作为 `session_dir` 的子目录（如 `session_dir/log/outputs`），但禁止 `output_dir` 等于/包含 `session_dir` 或与 `session_dir/.state` 重叠，且 `expose_transcript_path=True` 必须传入 `session_dir`。违反时一律直接抛 `ValueError`（即使 `allow_outside_workdir=True` 亦强制校验），从根源上避免黑名单补丁并防止污染 `git status` 与 Stage 4 `/rewind` 快照；
+  - **5 字段纯白名单 + 两端解析**：`PathPolicy` 仅保留 `workdir`、`allowed_read_roots`、`allowed_write_roots`、`allowed_write_files`、`allow_outside_workdir` 5 个字段，`__post_init__` 对 `workdir` 与 3 个白名单字段统一执行 `resolve()`；
+  - **单文件读写精准放行**：`expose_transcript_path=True` 时仅将 `session_dir / "transcript.json"` 放入 `allowed_write_files`，`check_read()` 与 `check_write()` 均放行 `allowed_write_files`，而不再将整个 `session_dir` 加入 `allowed_read_roots`——模型仅对 `transcript.json` 单文件可读写、对 `output_dir` 只读、对 `session_dir/.state/` 完全不可见；
+  - *Stage 4 `/btw` 只读支持*：直接构造 `PathPolicy(workdir=..., allowed_read_roots=(workdir,), allowed_write_roots=())` 即可零黑名单完全禁止写入。
 
 ---
 

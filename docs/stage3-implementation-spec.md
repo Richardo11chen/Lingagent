@@ -18,4 +18,4 @@
 ## 2. 给 Stage 3 的工程约束（防返工）
 
 1. **纯函数抽取与三处复用（`context/`）**：将**“安全 Turn 边界识别”**与**“孤儿 `tool_call` 修补”**抽成独立纯函数，供 `compaction`、`/fork` 以及 [Stage 4](stage4-implementation-spec.md) 的 `/btw` 快照截取三处直接复用。
-2. **内部状态统一收口到 `session_dir/.state/`**：所有内部状态文件（`transcript.last_good.json`、未来 `/rewind` 检查点索引等）统一放进 `session_dir/.state/`，直接复用 [Stage 1](stage1-implementation-spec.md) 已验收的 `PathPolicy` 读写保护。
+2. **内部状态统一收口到 `session_dir/.state/`**：所有内部状态文件（`transcript.last_good.json`、未来 `/rewind` 检查点索引等）统一放进 `session_dir/.state/`。由于 `session_dir` 与 `workdir` 物理分离，且 [Stage 1](stage1-implementation-spec.md) `PathPolicy` 在 `expose_transcript_path=True` 时也仅单文件放行 `transcript.json`，`.state/` 目录对模型天然完全不可见（既不可读也不可写）。
