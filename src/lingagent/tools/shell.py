@@ -1,0 +1,240 @@
+"""Cross-platform shell backends: forced Git Bash on Windows, /bin/bash on POSIX."""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+import signal
+import subprocess
+import threading
+import time
+
+from lingagent.core.protocols import ShellBackend
+from lingagent.core.types import LingAgentError, ShellRunResult
+
+_POLL_INTERVAL_S = 0.2
+_PREVIEW_EDGE_BYTES = 2 * 1024 * 1024
+
+
+class ShellBackendError(LingAgentError):
+    """Raised when no usable shell can be located (fail fast at assembly time)."""
+
+
+def _is_wsl_bash(path: Path) -> bool:
+    return "system32" in (part.lower() for part in path.resolve().parts)
+
+
+def _find_git_bash() -> Path:
+    """Locate real Git Bash: LINGAGENT_BASH -> git --exec-path -> common defaults."""
+    override = os.environ.get("LINGAGENT_BASH")
+    if override:
+        candidate = Path(override)
+        if candidate.is_file() and not _is_wsl_bash(candidate):
+            return candidate
+        raise ShellBackendError(
+            f"LINGAGENT_BASH points to an unusable bash: {override}. "
+            "It must be Git Bash (not WSL's System32\\bash.exe)."
+        )
+    try:
+        proc = subprocess.run(
+            ["git", "--exec-path"], capture_output=True, text=True, timeout=10, check=False
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            core_dir = Path(proc.stdout.strip())
+            for ancestor in (core_dir, *core_dir.parents):
+                candidate = ancestor / "bin" / "bash.exe"
+                if candidate.is_file() and not _is_wsl_bash(candidate):
+                    return candidate
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    roots = [
+        Path(os.environ.get("PROGRAMFILES", r"C:\Program Files")),
+        Path(os.environ.get("PROGRAMFILES(X86)", r"C:\Program Files (x86)")),
+        Path(os.environ.get("LOCALAPPDATA", "")) / "Programs",
+    ]
+    for root in roots:
+        candidate = root / "Git" / "bin" / "bash.exe"
+        if candidate.is_file() and not _is_wsl_bash(candidate):
+            return candidate
+    raise ShellBackendError(
+        "Git Bash not found. Install Git for Windows (https://git-scm.com/download/win) "
+        "or set LINGAGENT_BASH to the full path of bash.exe. "
+        "WSL's System32\\bash.exe is not supported."
+    )
+
+
+def _build_env(
+    redact_env_keys: set[str] | None, *, windows: bool, usr_bin: Path | None = None
+) -> dict[str, str]:
+    """Copy the environment, strip API keys, and inject MSYS/UTF-8 settings on Windows."""
+    env = os.environ.copy()
+    for key in list(env):
+        upper = key.upper()
+        if upper.endswith("_API_KEY") or upper == "API_KEY":
+            del env[key]
+        elif redact_env_keys and key in redact_env_keys:
+            del env[key]
+    if windows:
+        env["MSYS_NO_PATHCONV"] = "1"
+        env["PYTHONUTF8"] = "1"
+        env["LC_ALL"] = "C.UTF-8"
+        if usr_bin is not None:
+            env["PATH"] = env.get("PATH", "") + os.pathsep + str(usr_bin)
+    return env
+
+
+def _kill_tree(proc: subprocess.Popen[bytes]) -> None:
+    if os.name == "nt":
+        subprocess.run(
+            ["taskkill", "/PID", str(proc.pid), "/T", "/F"], capture_output=True, check=False
+        )
+    else:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
+
+
+def _read_preview(output_file: Path, total_bytes: int) -> str:
+    """Read at most 2 MB from each edge of the output file; never load it all."""
+    with output_file.open("rb") as fh:
+        if total_bytes <= 2 * _PREVIEW_EDGE_BYTES:
+            data = fh.read()
+        else:
+            head = fh.read(_PREVIEW_EDGE_BYTES)
+            fh.seek(-_PREVIEW_EDGE_BYTES, os.SEEK_END)
+            tail = fh.read()
+            data = head + b"\n[... middle bytes omitted ...]\n" + tail
+    return data.decode("utf-8", errors="replace")
+
+
+def _run_shell(
+    argv: list[str],
+    *,
+    cwd: Path,
+    output_file: Path,
+    timeout_s: int,
+    cancel: threading.Event | None,
+    env: dict[str, str],
+) -> ShellRunResult:
+    output_file.parent.mkdir(parents=True, exist_ok=True)
+    if cancel is not None and cancel.is_set():
+        output_file.touch()
+        return ShellRunResult(
+            exit_code=None, output_file=output_file, output_preview="", cancelled=True
+        )
+    start = time.monotonic()
+    timed_out = False
+    cancelled = False
+    with output_file.open("wb") as out:
+        if os.name == "nt":
+            proc = subprocess.Popen(
+                argv,
+                stdin=subprocess.DEVNULL,
+                stdout=out,
+                stderr=subprocess.STDOUT,
+                cwd=cwd,
+                env=env,
+                creationflags=subprocess.CREATE_NEW_PROCESS_GROUP,
+            )
+        else:
+            proc = subprocess.Popen(
+                argv,
+                stdin=subprocess.DEVNULL,
+                stdout=out,
+                stderr=subprocess.STDOUT,
+                cwd=cwd,
+                env=env,
+                start_new_session=True,
+            )
+        deadline = start + timeout_s
+        while True:
+            try:
+                proc.wait(timeout=_POLL_INTERVAL_S)
+                break
+            except subprocess.TimeoutExpired:
+                if cancel is not None and cancel.is_set():
+                    cancelled = True
+                elif time.monotonic() >= deadline:
+                    timed_out = True
+                else:
+                    continue
+                _kill_tree(proc)
+                proc.wait()
+                break
+    return ShellRunResult(
+        exit_code=proc.returncode,
+        output_file=output_file,
+        output_preview=_read_preview(output_file, output_file.stat().st_size),
+        timed_out=timed_out,
+        cancelled=cancelled,
+        elapsed_s=time.monotonic() - start,
+        total_bytes=output_file.stat().st_size,
+    )
+
+
+class GitBashShellBackend:
+    """Windows backend: real Git Bash via `bash -c`, whole-process-tree cleanup."""
+
+    os_name = "windows"
+
+    def __init__(self, bash_path: Path | None = None) -> None:
+        self._bash = bash_path if bash_path is not None else _find_git_bash()
+        self._usr_bin = self._bash.parent.parent / "usr" / "bin"
+
+    def run(
+        self,
+        command: str,
+        *,
+        cwd: Path,
+        output_file: Path,
+        timeout_s: int,
+        cancel: threading.Event | None = None,
+        redact_env_keys: set[str] | None = None,
+    ) -> ShellRunResult:
+        env = _build_env(redact_env_keys, windows=True, usr_bin=self._usr_bin)
+        # bash -c, not -lc: avoid /etc/profile cd-ing to $HOME and 300-800ms startup cost.
+        return _run_shell(
+            [str(self._bash), "-c", command],
+            cwd=cwd,
+            output_file=output_file,
+            timeout_s=timeout_s,
+            cancel=cancel,
+            env=env,
+        )
+
+
+class PosixShellBackend:
+    """Linux/macOS backend: /bin/bash -lc with session-group cleanup."""
+
+    os_name = "posix"
+
+    def run(
+        self,
+        command: str,
+        *,
+        cwd: Path,
+        output_file: Path,
+        timeout_s: int,
+        cancel: threading.Event | None = None,
+        redact_env_keys: set[str] | None = None,
+    ) -> ShellRunResult:
+        env = _build_env(redact_env_keys, windows=False)
+        return _run_shell(
+            ["/bin/bash", "-lc", command],
+            cwd=cwd,
+            output_file=output_file,
+            timeout_s=timeout_s,
+            cancel=cancel,
+            env=env,
+        )
+
+
+def create_shell_backend() -> ShellBackend:
+    """Pick the backend for the current OS; fail fast if Windows lacks Git Bash."""
+    if os.name == "nt":
+        return GitBashShellBackend()
+    return PosixShellBackend()

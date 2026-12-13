@@ -1,0 +1,158 @@
+"""Tests for lingagent.tools.shell: real subprocess behavior + pure helper units."""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+import threading
+
+import pytest
+
+from lingagent.core.protocols import ShellBackend
+from lingagent.core.types import ShellRunResult
+from lingagent.tools.shell import (
+    GitBashShellBackend,
+    ShellBackendError,
+    _build_env,
+    create_shell_backend,
+)
+
+
+@pytest.fixture
+def backend() -> ShellBackend:
+    try:
+        return create_shell_backend()
+    except ShellBackendError as exc:
+        pytest.skip(f"shell unavailable: {exc}")
+
+
+def _run(
+    backend: ShellBackend,
+    command: str,
+    tmp_path: Path,
+    *,
+    timeout_s: int = 10,
+    cancel: threading.Event | None = None,
+    redact_env_keys: set[str] | None = None,
+) -> ShellRunResult:
+    return backend.run(
+        command,
+        cwd=tmp_path,
+        output_file=tmp_path / "out.log",
+        timeout_s=timeout_s,
+        cancel=cancel,
+        redact_env_keys=redact_env_keys,
+    )
+
+
+def test_echo_exit_code_and_output_file(backend: ShellBackend, tmp_path: Path) -> None:
+    result = _run(backend, "echo hello", tmp_path)
+    assert result.exit_code == 0
+    assert "hello" in result.output_preview
+    assert result.total_bytes > 0
+    assert (tmp_path / "out.log").read_text(encoding="utf-8") == result.output_preview
+    assert not result.timed_out and not result.cancelled
+
+
+def test_nonzero_exit_and_stderr_merged(backend: ShellBackend, tmp_path: Path) -> None:
+    result = _run(backend, "echo oops >&2; exit 3", tmp_path)
+    assert result.exit_code == 3
+    assert "oops" in result.output_preview
+
+
+def test_cwd_is_respected(backend: ShellBackend, tmp_path: Path) -> None:
+    result = _run(backend, "pwd", tmp_path)
+    assert tmp_path.name in result.output_preview
+
+
+def test_timeout_kills_process_tree(backend: ShellBackend, tmp_path: Path) -> None:
+    result = _run(backend, "sleep 5", tmp_path, timeout_s=1)
+    assert result.timed_out
+    assert result.exit_code != 0
+    assert result.elapsed_s < 4
+
+
+def test_cancel_kills_process_tree(backend: ShellBackend, tmp_path: Path) -> None:
+    cancel = threading.Event()
+    timer = threading.Timer(0.3, cancel.set)
+    timer.start()
+    try:
+        result = _run(backend, "sleep 5", tmp_path, timeout_s=30, cancel=cancel)
+    finally:
+        timer.cancel()
+    assert result.cancelled
+    assert not result.timed_out
+    assert result.elapsed_s < 4
+
+
+def test_pre_cancelled_never_launches(backend: ShellBackend, tmp_path: Path) -> None:
+    cancel = threading.Event()
+    cancel.set()
+    result = _run(backend, "sleep 5", tmp_path, cancel=cancel)
+    assert result.cancelled
+    assert result.exit_code is None
+    assert result.elapsed_s < 1
+
+
+def test_api_keys_redacted_from_subprocess_env(
+    backend: ShellBackend, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("LINGAGENT_TEST_API_KEY", "secret123")
+    monkeypatch.setenv("LINGAGENT_TEST_TOKEN", "tok456")
+    result = _run(
+        backend,
+        'printf "%s|%s" "$LINGAGENT_TEST_API_KEY" "$LINGAGENT_TEST_TOKEN"',
+        tmp_path,
+        redact_env_keys={"LINGAGENT_TEST_TOKEN"},
+    )
+    assert result.output_preview == "|"
+
+
+def test_large_output_preview_reads_edges_only(backend: ShellBackend, tmp_path: Path) -> None:
+    result = _run(backend, 'head -c 5242880 /dev/zero | tr "\\0" "x"', tmp_path, timeout_s=30)
+    assert result.exit_code == 0
+    assert result.total_bytes == 5 * 1024 * 1024
+    assert len(result.output_preview) <= 4 * 1024 * 1024 + 100
+    assert result.output_preview.startswith("x")
+    assert result.output_preview.endswith("x")
+    assert "middle bytes omitted" in result.output_preview
+
+
+def test_build_env_redaction_and_windows_injection(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("SOME_API_KEY", "k")
+    monkeypatch.setenv("MY_SECRET", "s")
+    env = _build_env({"MY_SECRET"}, windows=True, usr_bin=Path("C:/Git/usr/bin"))
+    assert "SOME_API_KEY" not in env
+    assert "MY_SECRET" not in env
+    assert env["MSYS_NO_PATHCONV"] == "1"
+    assert env["PYTHONUTF8"] == "1"
+    assert env["LC_ALL"] == "C.UTF-8"
+    assert env["PATH"].endswith(str(Path("C:/Git/usr/bin")))
+
+    posix_env = _build_env(None, windows=False)
+    assert "MSYS_NO_PATHCONV" not in posix_env
+    assert "SOME_API_KEY" not in posix_env
+
+
+def test_wsl_bash_override_rejected(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    fake = tmp_path / "System32" / "bash.exe"
+    fake.parent.mkdir()
+    fake.write_bytes(b"fake")
+    monkeypatch.setenv("LINGAGENT_BASH", str(fake))
+    with pytest.raises(ShellBackendError, match="WSL"):
+        GitBashShellBackend()
+
+
+def test_missing_bash_override_fails_fast(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("LINGAGENT_BASH", str(tmp_path / "nope" / "bash.exe"))
+    with pytest.raises(ShellBackendError, match="unusable"):
+        GitBashShellBackend()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Git Bash discovery is Windows-specific")
+def test_git_bash_discovered_on_windows() -> None:
+    backend = create_shell_backend()
+    assert isinstance(backend, GitBashShellBackend)
+    assert backend.os_name == "windows"
