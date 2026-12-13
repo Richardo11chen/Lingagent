@@ -113,3 +113,8 @@
 - **异常与钩子边界**：
   - `ToolHook`（`before_tool` / `after_tool`）已覆盖生命周期拦截需求，不额外引入类似 Pi 的 `spawnHook`。
   - `dispatch()` 捕获所有非取消异常转为错误文本还给模型；`CancelledError` 与 `KeyboardInterrupt` 必须正常向上传播。
+- **实现拍板补记（2026-12-13）**：
+  - `ToolContext` 为具体 dataclass（`workdir` / `policy` / `output_dir` / `cancel` / `api_key_env` / `tool_output_max_chars`），结构化满足 core 的 `ToolContext` Protocol；`check_read/check_write` 委托 `PathPolicy`；输出计数器挂实例（无模块级可变状态），`next_output_path()` 命名 `output-{NNNN}.log` 并懒建 `output_dir`。
+  - `dispatch()` 入口先查 `ctx.cancel`（已置位直接抛 `CancelledError`）；未知工具/参数校验失败/钩子拒绝均返回错误文本（模型可自愈），其中钩子拒绝不调用 `after_tool`。
+  - `specs()` 对 enabled 中的未知名**组装期 Fail Fast**（抛 `ValueError`），与运行期错误转文本区分开；重复工具名注册同样抛 `ValueError`。
+  - 截断预算取 `tool.max_output_chars`（非 None 时）否则 `ctx.tool_output_max_chars`。
