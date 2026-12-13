@@ -1,0 +1,161 @@
+"""Unit tests for lingagent.tools.bash (fake backend units + real smoke test)."""
+
+from __future__ import annotations
+
+from pathlib import Path
+import threading
+from typing import Any
+
+import pytest
+
+from lingagent.core.io import PathPolicy
+from lingagent.core.types import CancelledError, ShellRunResult
+from lingagent.tools.bash import BashTool
+from lingagent.tools.registry import ToolContext, ToolRegistry
+from lingagent.tools.shell import ShellBackendError, create_shell_backend
+
+
+class FakeBackend:
+    def __init__(
+        self,
+        os_name: str = "posix",
+        exit_code: int | None = 0,
+        preview: str = "ok",
+        timed_out: bool = False,
+        cancelled: bool = False,
+    ) -> None:
+        self.os_name = os_name
+        self.exit_code = exit_code
+        self.preview = preview
+        self.timed_out = timed_out
+        self.cancelled = cancelled
+        self.calls: list[dict[str, Any]] = []
+
+    def run(
+        self,
+        command: str,
+        *,
+        cwd: Path,
+        output_file: Path,
+        timeout_s: int,
+        cancel: threading.Event | None = None,
+        redact_env_keys: set[str] | None = None,
+    ) -> ShellRunResult:
+        self.calls.append(
+            {
+                "command": command,
+                "cwd": cwd,
+                "output_file": output_file,
+                "timeout_s": timeout_s,
+                "cancel": cancel,
+                "redact_env_keys": redact_env_keys,
+            }
+        )
+        # Simulate the real backend's direct-to-disk capture.
+        output_file.parent.mkdir(parents=True, exist_ok=True)
+        output_file.write_text(self.preview, encoding="utf-8")
+        return ShellRunResult(
+            exit_code=self.exit_code,
+            output_file=output_file,
+            output_preview=self.preview,
+            timed_out=self.timed_out,
+            cancelled=self.cancelled,
+        )
+
+
+@pytest.fixture
+def ctx(tmp_path: Path) -> ToolContext:
+    workdir = tmp_path / "work"
+    workdir.mkdir()
+    policy = PathPolicy.from_dirs(workdir)
+    return ToolContext(
+        workdir=workdir,
+        policy=policy,
+        output_dir=workdir / "log" / "outputs",
+        tool_output_max_chars=1000,
+    )
+
+
+def test_description_adapts_to_os() -> None:
+    windows = BashTool(FakeBackend(os_name="windows")).description
+    posix = BashTool(FakeBackend(os_name="posix")).description
+    assert "Git Bash" in windows
+    assert "trap" in windows
+    assert "nohup" in posix
+    assert "Git Bash" not in posix
+
+
+def test_timeout_default_and_validation(ctx: ToolContext) -> None:
+    backend = FakeBackend()
+    tool = BashTool(backend)
+    assert not tool.execute({"command": "true"}, ctx).is_error
+    assert backend.calls[0]["timeout_s"] == 120
+
+    tool.execute({"command": "true", "timeout_s": 30}, ctx)
+    assert backend.calls[1]["timeout_s"] == 30
+
+    for bad in (0, 601):
+        result = tool.execute({"command": "true", "timeout_s": bad}, ctx)
+        assert result.is_error
+        assert "between 1 and 600" in result.content
+    assert len(backend.calls) == 2  # invalid timeouts never reach the backend
+
+
+def test_exit_code_semantics_without_heuristics(ctx: ToolContext) -> None:
+    tool = BashTool(FakeBackend(exit_code=0, preview="out"))
+    result = tool.execute({"command": "true"}, ctx)
+    assert not result.is_error
+    assert result.content == "out"
+    assert result.output_file is not None
+
+    # grep-style exit 1 must be an error like any other non-zero code
+    tool = BashTool(FakeBackend(exit_code=1, preview=""))
+    result = tool.execute({"command": "grep x file"}, ctx)
+    assert result.is_error
+    assert "Command exited with code 1" in result.content
+
+
+def test_timeout_result_is_error_text(ctx: ToolContext) -> None:
+    tool = BashTool(FakeBackend(exit_code=137, timed_out=True))
+    result = tool.execute({"command": "sleep 999", "timeout_s": 30}, ctx)
+    assert result.is_error
+    assert "timed out after 30s" in result.content
+
+
+def test_cancelled_raises_cancelled_error(ctx: ToolContext) -> None:
+    tool = BashTool(FakeBackend(exit_code=None, cancelled=True))
+    with pytest.raises(CancelledError):
+        tool.execute({"command": "sleep 999"}, ctx)
+
+
+def test_api_key_env_forwarded_for_redaction(ctx: ToolContext) -> None:
+    backend = FakeBackend()
+    ctx.api_key_env = "MY_PROVIDER_KEY"
+    BashTool(backend).execute({"command": "true"}, ctx)
+    assert backend.calls[0]["redact_env_keys"] == {"MY_PROVIDER_KEY"}
+
+    ctx.api_key_env = None
+    BashTool(backend).execute({"command": "true"}, ctx)
+    assert backend.calls[1]["redact_env_keys"] is None
+
+
+def test_registry_integration_no_double_spill(ctx: ToolContext) -> None:
+    backend = FakeBackend(preview="z" * 5000)
+    registry = ToolRegistry([BashTool(backend)])
+    result = registry.dispatch("bash", {"command": "yes"}, ctx)
+    assert len(result.content) <= 1000
+    assert result.output_file is not None
+    assert result.output_file == ctx.output_dir / "output-0001.log"
+    assert result.output_file.read_text(encoding="utf-8") == "z" * 5000
+    assert list(ctx.output_dir.iterdir()) == [result.output_file]
+
+
+def test_real_backend_smoke(ctx: ToolContext) -> None:
+    try:
+        backend = create_shell_backend()
+    except ShellBackendError as exc:
+        pytest.skip(f"shell unavailable: {exc}")
+    registry = ToolRegistry([BashTool(backend)])
+    result = registry.dispatch("bash", {"command": "echo smoke-ok"}, ctx)
+    assert not result.is_error
+    assert "smoke-ok" in result.content

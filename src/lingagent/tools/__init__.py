@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from lingagent.tools.bash import BashTool
 from lingagent.tools.fs import EditFileTool, ReadFileTool, WriteFileTool
 from lingagent.tools.registry import ToolContext, ToolRegistry
 from lingagent.tools.shell import (
@@ -12,6 +13,7 @@ from lingagent.tools.shell import (
 )
 
 __all__ = [
+    "BashTool",
     "EditFileTool",
     "GitBashShellBackend",
     "PosixShellBackend",

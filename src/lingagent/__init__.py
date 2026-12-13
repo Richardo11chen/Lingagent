@@ -23,7 +23,6 @@ from lingagent.core import (
     ShellRunResult,
     Tool,
     ToolCall,
-    ToolContext,
     ToolDispatcher,
     ToolHook,
     ToolResult,
@@ -35,14 +34,32 @@ from lingagent.core import (
     truncate_middle,
 )
 
+# ToolContext exported here is the concrete dataclass from tools; the core
+# Protocol of the same name stays available via lingagent.core.protocols.
+from lingagent.tools import (
+    BashTool,
+    EditFileTool,
+    GitBashShellBackend,
+    PosixShellBackend,
+    ReadFileTool,
+    ShellBackendError,
+    ToolContext,
+    ToolRegistry,
+    WriteFileTool,
+    create_shell_backend,
+)
+
 __version__ = "0.3.0"
 
 __all__ = [
     "__version__",
     "AgentEvent",
     "AuthError",
+    "BashTool",
     "CancelledError",
     "ContextOverflowError",
+    "EditFileTool",
+    "GitBashShellBackend",
     "HookDecision",
     "InvalidTranscriptError",
     "LLMResponse",
@@ -50,21 +67,27 @@ __all__ = [
     "Message",
     "PathAccessError",
     "PathPolicy",
+    "PosixShellBackend",
     "Profile",
     "ProviderError",
     "ProviderRequestError",
     "RateLimitError",
+    "ReadFileTool",
     "Role",
     "ShellBackend",
+    "ShellBackendError",
     "ShellRunResult",
     "Tool",
     "ToolCall",
     "ToolContext",
     "ToolDispatcher",
     "ToolHook",
+    "ToolRegistry",
     "ToolResult",
     "Usage",
+    "WriteFileTool",
     "atomic_write_bytes",
+    "create_shell_backend",
     "normalize_msys_path",
     "resolve_path",
     "to_display_path",

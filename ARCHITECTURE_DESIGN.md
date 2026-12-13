@@ -205,11 +205,11 @@ lingagent = "lingagent.cli.main:main"
   5. **零重复落盘 + 居中截断**：若 `len(result.content) > max_chars`，仅当 `result.output_file is None` 时将其落盘至 `ctx.next_output_path()`，再统一执行 `truncate_middle(content, max_chars, full_path=result.output_file)`。
 
 ### Stage 1 验收测试清单（全部离线可跑）
-- [ ] Windows `/d/...` 路径归一化、越界与软链接拦截、未装 Git Bash 时 Fail Fast 报错清晰；
-- [ ] `output_dir` 可读不可写、`expose_transcript_path=True` 时仅 `transcript.json` 单文件可写（`.state/transcript.last_good.json` 仍受保护）；
-- [ ] `read_file` 流式分页不 OOM；`edit_file` 保留 CRLF/BOM、拒改二进制、非 UTF-8 明确报错、非唯一匹配报错；Linux 下 `atomic_write_bytes` 保留 `+x`；
-- [ ] `bash` 0.2s 取消/超时杀进程树、直写超大输出不 OOM 且 `dispatch()` 不二次落盘、子进程已剔除 `*_API_KEY`、按 OS 动态生成工具描述；
-- [ ] `pyright` 通过，且 `core/` 无任何对 `tools/` 的反向导入。
+- [x] Windows `/d/...` 路径归一化、越界与软链接拦截、未装 Git Bash 时 Fail Fast 报错清晰；
+- [x] `output_dir` 可读不可写、`expose_transcript_path=True` 时仅 `transcript.json` 单文件可写（`.state/transcript.last_good.json` 仍受保护）；
+- [x] `read_file` 流式分页不 OOM；`edit_file` 保留 CRLF/BOM、拒改二进制、非 UTF-8 明确报错、非唯一匹配报错；Linux 下 `atomic_write_bytes` 保留 `+x`；
+- [x] `bash` 0.2s 取消/超时杀进程树、直写超大输出不 OOM 且 `dispatch()` 不二次落盘、子进程已剔除 `*_API_KEY`、按 OS 动态生成工具描述；
+- [x] `pyright` 通过，且 `core/` 无任何对 `tools/` 的反向导入。
 
 ---
 
