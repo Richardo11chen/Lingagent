@@ -88,7 +88,7 @@ lingagent/
 ```toml
 [project]
 name = "lingagent"
-version = "0.1.0"
+version = "0.3.0"
 requires-python = ">=3.12"
 dependencies = [
     "httpx>=0.28",                  # 核心唯一运行依赖（Stage 2 起用，含 MockTransport）
