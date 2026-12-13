@@ -92,6 +92,37 @@ def to_display_path(path: Path, workdir: Path) -> str:
         return resolved_path.as_posix()
 
 
+def truncate_middle(content: str, max_chars: int, *, full_path: Path | None = None) -> str:
+    """Keep head and tail of oversized text, replacing the middle with a marker.
+
+    The marker (including the full-output path hint) counts against max_chars so
+    the returned string never exceeds the budget.
+    """
+    if max_chars <= 0 or len(content) <= max_chars:
+        return content
+
+    def build_marker(omitted: int) -> str:
+        marker = f"\n\n[... {omitted} characters truncated"
+        if full_path is not None:
+            marker += f"; full output: {full_path.as_posix()}"
+        return marker + " ...]\n\n"
+
+    omitted = len(content) - max_chars
+    while True:  # marker length depends on digit count of omitted; converges in <=2 passes
+        marker = build_marker(omitted)
+        if len(marker) >= max_chars:
+            return content[:max_chars]
+        available = max_chars - len(marker)
+        actual = len(content) - available
+        if actual == omitted:
+            break
+        omitted = actual
+    head = available // 2
+    tail = available - head
+    tail_text = content[-tail:] if tail > 0 else ""
+    return content[:head] + marker + tail_text
+
+
 def _overlaps(a: Path, b: Path) -> bool:
     return a.is_relative_to(b) or b.is_relative_to(a)
 

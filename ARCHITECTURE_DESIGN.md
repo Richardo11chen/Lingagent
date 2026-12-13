@@ -51,7 +51,7 @@ lingagent/
 │   ├── core/                       # 【稳定内核层】
 │   │   ├── types.py                # [S1] 数据模型 + Profile + 5 异常
 │   │   ├── protocols.py            # [S1→S3] 纯 Protocol 接口（随 Stage 补齐）
-│   │   ├── io.py                   # [S1] atomic_write_bytes + resolve_path + 双白名单
+│   │   ├── io.py                   # [S1] atomic_write_bytes + resolve_path + 双白名单 + truncate_middle
 │   │   └── agent.py                # [S2] AgentLoop 状态机 + compact() + on_event
 │   ├── tools/                      # 【扩展轴 1：工具族】
 │   │   ├── __init__.py             # [S1] 轻量导出
@@ -129,20 +129,31 @@ lingagent = "lingagent.cli.main:main"
     - 5 种协议异常：`RateLimitError(retry_after, message)`、`ContextOverflowError(message)`、`AuthError(message)`、`InvalidTranscriptError(message)`、`ProviderRequestError(status: int | None, retryable, message)`（无 HTTP 响应的传输/超时错误 `status=None`）。
 - **`core/protocols.py`（Stage 1 协议子集）**：
   ```python
+  class ToolContext(Protocol):
+      # S1 子集：路径守卫以方法暴露（具体实现内部委托 PathPolicy），
+      # 使 protocols.py 保持仅依赖 core/types.py，不反向引用 core/io.py 或 tools/。
+      workdir: Path
+      cancel: threading.Event | None
+      api_key_env: str | None
+      tool_output_max_chars: int
+      def check_read(self, raw_path: str | Path) -> Path: ...
+      def check_write(self, raw_path: str | Path) -> Path: ...
+      def next_output_path(self) -> Path: ...
+
   class Tool(Protocol):
       name: str
       description: str
       parameters: dict[str, Any]
       max_output_chars: int | None
-      def execute(self, args: dict[str, Any], ctx: Any) -> ToolResult: ...
+      def execute(self, args: dict[str, Any], ctx: ToolContext) -> ToolResult: ...
 
   class ToolHook(Protocol):
-      def before_tool(self, name: str, args: dict[str, Any], ctx: Any) -> HookDecision: ...
-      def after_tool(self, name: str, args: dict[str, Any], result: ToolResult, ctx: Any) -> None: ...
+      def before_tool(self, name: str, args: dict[str, Any], ctx: ToolContext) -> HookDecision: ...
+      def after_tool(self, name: str, args: dict[str, Any], result: ToolResult, ctx: ToolContext) -> None: ...
 
   class ToolDispatcher(Protocol):
       def specs(self, enabled: list[str]) -> list[dict[str, Any]]: ...
-      def dispatch(self, name: str, args: dict[str, Any], ctx: Any) -> ToolResult: ...
+      def dispatch(self, name: str, args: dict[str, Any], ctx: ToolContext) -> ToolResult: ...
 
   class ShellBackend(Protocol):
       os_name: str
@@ -151,6 +162,7 @@ lingagent = "lingagent.cli.main:main"
   ```
 
 ### 1.3 跨平台原子写盘与路径/双白名单（`core/io.py`）
+- **居中截断 `truncate_middle(content, max_chars, *, full_path=None)`**：保留首尾、中段替换为含真实截断字符数与完整输出路径提示的标记；标记自身计入 `max_chars` 预算，返回串绝不超预算（供 `tools/registry.py` 统一调用，S3 折叠旧工具输出亦可复用）。
 - **原子写盘 `atomic_write_bytes(target: Path, data: bytes)`**（供 `write_file`、`edit_file` 与 Stage 3 `TranscriptStore` 复用）：
   1. 在 `target.parent` 同目录创建随机临时文件 `.{target.name}.{uuid4().hex[:8]}.tmp`；
   2. 若 `target` 已存在，先执行 **`shutil.copymode(target, tmp)`**，防止 Linux 覆盖脚本（如 `deploy.sh`）时洗掉 `+x` 权限；
@@ -193,11 +205,11 @@ lingagent = "lingagent.cli.main:main"
   5. **零重复落盘 + 居中截断**：若 `len(result.content) > max_chars`，仅当 `result.output_file is None` 时将其落盘至 `ctx.next_output_path()`，再统一执行 `truncate_middle(content, max_chars, full_path=result.output_file)`。
 
 ### Stage 1 验收测试清单（全部离线可跑）
-- [ ] Windows `/d/...` 路径归一化、越界与软链接拦截、未装 Git Bash 时 Fail Fast 报错清晰；
-- [ ] `output_dir` 可读不可写、`expose_transcript_path=True` 时仅 `transcript.json` 单文件可写（`.state/transcript.last_good.json` 仍受保护）；
-- [ ] `read_file` 流式分页不 OOM；`edit_file` 保留 CRLF/BOM、拒改二进制、非 UTF-8 明确报错、非唯一匹配报错；Linux 下 `atomic_write_bytes` 保留 `+x`；
-- [ ] `bash` 0.2s 取消/超时杀进程树、直写超大输出不 OOM 且 `dispatch()` 不二次落盘、子进程已剔除 `*_API_KEY`、按 OS 动态生成工具描述；
-- [ ] `pyright` 通过，且 `core/` 无任何对 `tools/` 的反向导入。
+- [x] Windows `/d/...` 路径归一化、越界与软链接拦截、未装 Git Bash 时 Fail Fast 报错清晰；
+- [x] `output_dir` 可读不可写、`expose_transcript_path=True` 时仅 `transcript.json` 单文件可写（`.state/transcript.last_good.json` 仍受保护）；
+- [x] `read_file` 流式分页不 OOM；`edit_file` 保留 CRLF/BOM、拒改二进制、非 UTF-8 明确报错、非唯一匹配报错；Linux 下 `atomic_write_bytes` 保留 `+x`；
+- [x] `bash` 0.2s 取消/超时杀进程树、直写超大输出不 OOM 且 `dispatch()` 不二次落盘、子进程已剔除 `*_API_KEY`、按 OS 动态生成工具描述；
+- [x] `pyright` 通过，且 `core/` 无任何对 `tools/` 的反向导入。
 
 ---
 

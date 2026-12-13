@@ -41,6 +41,16 @@
   - **单文件读写精准放行**：`expose_transcript_path=True` 时仅将 `session_dir / "transcript.json"` 放入 `allowed_write_files`，`check_read()` 与 `check_write()` 均放行 `allowed_write_files`，而不再将整个 `session_dir` 加入 `allowed_read_roots`——模型仅对 `transcript.json` 单文件可读写、对 `output_dir` 只读、对 `session_dir/.state/` 完全不可见；
   - *Stage 4 `/btw` 只读支持*：直接构造 `PathPolicy(workdir=..., allowed_read_roots=(workdir,), allowed_write_roots=())` 即可零黑名单完全禁止写入。
 
+### 2.3 ToolContext 协议与 truncate_middle 的补充约定
+
+本节记录 2026-12-13 开工工具层之前对内核做的两处补充，以及当时讨论清楚的理由。
+
+- **把 `ctx: Any` 收紧为 `ctx: ToolContext`**：最初三处上下文参数写作 `Any`，是担心 core 引用 tools 里的具体类会破坏依赖方向。后来确认可以用项目已有的模式解决：在 `core/protocols.py` 里定义只含 Stage 1 所需成员的 `ToolContext` Protocol，具体 dataclass 仍放在 `tools/registry.py`，靠结构化类型自动满足协议——这和 `Tool`、`ShellBackend` 完全同构，依赖方向没有变化。收紧之后，工具层对 ctx 的每次访问都能被 pyright 检查。由于 Protocol 参数是逆变的，实现方即使继续接受 `Any` 也依然兼容，因此这是一次只收紧、不破坏的修改。
+- **协议里不直接放 `policy: PathPolicy` 属性**：`PathPolicy` 定义在 `core/io.py`，而边界测试要求 `protocols.py` 只依赖 `core/types.py`。所以协议改为暴露 `check_read()` / `check_write()` 两个方法，具体实现内部再委托给 PathPolicy，原有边界保持不变。
+- **`truncate_middle` 放在 `core/io.py`**：它本质上是"保留首尾、中段换标记"的纯文本变换，和原子写盘一样属于通用 IO 工具。放在内核里，Stage 3 折叠旧工具输出时可以直接复用，不必跨扩展包引用。标记会写明真实截掉的字符数与完整输出路径，且标记本身计入 `max_chars` 预算，保证返回结果不超限。
+- **取消信号在 Stage 1 直接用 `threading.Event`**：`ShellBackend` 的签名已经如此；包一层 CancelToken 类等 Stage 2 需要重试等待语义时再做，避免提前造抽象。
+- **目录默认值由接入层决定**：`log/outputs/`、`.state/` 这些默认路径属于组装时的决策，留给 Stage 2 的 `cli/main.py`。工具层只消费 ToolContext 传入的路径，测试也因此可以用 tmp_path 自由构造。
+
 ---
 
 ## 3. 内置工具实现细则（`tools/fs.py` & `tools/bash.py`）
@@ -52,6 +62,7 @@
   - 逐行流式遍历文件，仅将落在 `[offset, offset + limit)` 且未超出 `256 KB` 预算的行存入结果列表；
   - 遍历循环中检查 `ctx.cancel`（若取消则及时中止）。
   - **大文件禁止全扫描计数**：遇到大文件（如数百 MB 日志）时，**不要**为了统计“文件共 Z 行”而把窗口后面的内容全扫完——只需在窗口结束后**多窥探 1 行**判断 `has_more`（或仅在文件大小 `<= 5 MB` 时才统计总行数），避免读 1 GB 日志的前 200 行却扫完整文件。
+  - **实现时的选择（2026-12-13）**：最终实现完全不做全文件扫描，连"≤5MB 就统计总行数"的分支也没有保留。窗口自然读到文件末尾时，最后访问的行号就是总行数，直接报告 `of Z (end of file)`；窗口没读完时只给续读提示，不报总数。这样无论文件多大，都只多窥一行。
 - **可行动截断与异常提示**：
   - 正常截断：`[Showing lines X-Y (more lines available). Pass offset=Y+1 to continue reading.]`
   - 首行超预算（吸收自 Pi `firstLineExceedsLimit`）：当 `offset` 指定的单行本身即超过 `256 KB`（如 minified JS / 单行大 JSON）时，明确报出该行大小，并提示改用 `bash` 切片处理，防止模型原地反复重试 `read_file`。
@@ -71,7 +82,9 @@
   4. 严格 `utf-8` 解码（遇到 GBK 等非 UTF-8 编码拒绝猜测，明确报错提示改用 `bash` 处理）；
   5. 记录原文件主换行符（`\r\n` / `\n`），统一转为 `\n` 做**精确唯一匹配**（`count == 1`）；
   6. 还原原换行符与 BOM 后通过 `atomic_write_bytes()` 原子写回。
-- **No-op 保护**：`old_text` 为空或替换前后内容无变化（`new_text == old_text`）时直接报错，防止模型静默空转。
+- **No-op 保护**：`old_text` 为空时直接报错；相同性比较在 CRLF 归一化**之后**进行（`old_n == new_n`），防止对 CRLF 文件传 `old_text="a\r\nb"`、`new_text="a\nb"` 这类伪改动绕过检查、写回相同内容。
+- **目录拦截**：`write_file` 与 `edit_file` 和 `read_file` 一致，显式拦截 `target.is_dir()` 并返回清晰错误文本（也避免 Windows 上对目录做原子替换时白重试 3×50ms）。
+- **相似行提示门槛**：反向包含（文件行 strip 后是 old_text 首行的子串）仅对长度 ≥4 的行生效，防止 `)`、`}`、`x` 等短行被误报为最近相似行。
 - **精简成功反馈**：仅返回成功替换的起止行号与变更行数摘要，不把整文件内容吐回上下文。
 - **分场景精准自愈报错（克制点：仅 1～2 句结构化短文本，不写长篇大论）**：
 
@@ -92,6 +105,16 @@
   - 统一每 `0.2s` 轮询 `proc.poll()` 检查超时与 `CancelToken`。
 - **直写落盘零 OOM + 居中截断**：子进程 `stdin=DEVNULL`，`stdout/stderr` 直接重定向写入 `ctx.next_output_path()`，结束后仅从磁盘读取首尾各最多 `2 MB` 并填入 `ToolResult.output_file`，再由 `ToolRegistry.dispatch()` 统一做 `truncate_middle()` 且不再二次落盘。
 - **动态描述与密钥脱敏**：按当前 OS 动态生成工具 `description`（含后台进程边界约束）；启动子进程前剔除 `api_key_env` 与常见 `*_API_KEY`；Windows 强制定位真实 Git Bash 并使用 `bash -c`（禁用 `-lc` 且防止命中 WSL `System32\bash.exe`）。
+- **ShellBackend 的实现说明（2026-12-13）**：
+  - `os_name` 取值为 `"windows"` 或 `"posix"`。找不到可用 shell 时抛出 `ShellBackendError`（继承 `LingAgentError`），在组装阶段就快速失败并附上安装指引；`LINGAGENT_BASH` 指向不存在的文件或 WSL bash 时同样立即报错。
+  - 平台分支统一用 `os.name == "nt"` 判断，而不是传布尔参数：pyright 只识别这种平台守卫，否则双平台 CI 会对平台限定 API（如 `CREATE_NEW_PROCESS_GROUP`、`os.killpg`）报错。
+  - 进入 `run()` 时如果取消信号已经置位，就不启动进程，直接返回 `cancelled=True, exit_code=None`。
+  - 输出预览：文件不超过 4MB 时全部读入；否则只读首尾各 2MB，中间插入 `[... middle bytes omitted ...]` 标记，解码使用 `errors="replace"`。
+  - 密钥脱敏覆盖三类变量：后缀为 `*_API_KEY` 的（不区分大小写）、名为 `API_KEY` 的，以及 `redact_env_keys` 中列出的。Windows 会把环境变量键统一为大写，因此在 Windows 上名单按大写比对，避免小写变量名漏脱敏；POSIX 键名区分大小写，只做精确比对。
+- **Review 修复补记（2026-12-13，PR #3）**：
+  - 轮询期间若发生 `KeyboardInterrupt` 等异常，先杀进程树再向上抛出，不允许子进程泄漏；taskkill 带 5 秒超时，失败降级 `proc.kill()`；杀树后的 `wait()` 也有 5 秒上限，超时再补一次 kill。
+  - `bash_path=` 显式传入时同样做 `is_file()` 与 WSL 校验；bash.exe 可能位于 `<root>/bin` 或 `<root>/usr/bin`，`usr/bin` 按实际位置推导，避免拼出 `usr/usr/bin`。
+  - `LOCALAPPDATA` 为空时不再拼出相对路径候选。
 
 ---
 
@@ -104,3 +127,8 @@
 - **异常与钩子边界**：
   - `ToolHook`（`before_tool` / `after_tool`）已覆盖生命周期拦截需求，不额外引入类似 Pi 的 `spawnHook`。
   - `dispatch()` 捕获所有非取消异常转为错误文本还给模型；`CancelledError` 与 `KeyboardInterrupt` 必须正常向上传播。
+- **实现补充说明（2026-12-13）**：
+  - `ToolContext` 是具体的 dataclass，字段为 `workdir`、`policy`、`output_dir`、`cancel`、`api_key_env`、`tool_output_max_chars`，结构化满足 core 的同名 Protocol；`check_read` / `check_write` 委托给 PathPolicy。输出文件计数器挂在实例上（遵守"无模块级可变状态"约定），`next_output_path()` 按 `output-0001.log` 递增命名，并顺手创建输出目录。
+  - `dispatch()` 入口先检查取消信号，已置位就直接抛 `CancelledError`。未知工具、参数校验失败、钩子拒绝都返回错误文本，让模型自行纠正；其中被钩子拒绝的调用不会再走 `after_tool`。
+  - `specs()` 遇到 enabled 列表里不存在的工具名会抛 `ValueError`：这是组装期的配置错误，应当尽早暴露，与运行期"错误转文本"区分开。注册重复工具名同样抛 `ValueError`。
+  - 截断预算优先取 `tool.max_output_chars`，未设置时用 `ctx.tool_output_max_chars`；预算小于等于 0 时不做任何截断与落盘。截断返回**新的 ToolResult**，钩子持有的原始对象不被改写。
