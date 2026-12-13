@@ -41,6 +41,15 @@
   - **单文件读写精准放行**：`expose_transcript_path=True` 时仅将 `session_dir / "transcript.json"` 放入 `allowed_write_files`，`check_read()` 与 `check_write()` 均放行 `allowed_write_files`，而不再将整个 `session_dir` 加入 `allowed_read_roots`——模型仅对 `transcript.json` 单文件可读写、对 `output_dir` 只读、对 `session_dir/.state/` 完全不可见；
   - *Stage 4 `/btw` 只读支持*：直接构造 `PathPolicy(workdir=..., allowed_read_roots=(workdir,), allowed_write_roots=())` 即可零黑名单完全禁止写入。
 
+### 2.3 `ToolContext` 协议收紧与 `truncate_middle`（2026-12-13 拍板）
+- **`ctx: Any` → `ctx: ToolContext`**：在 `core/protocols.py` 新增 S1 子集 `ToolContext` Protocol（`workdir` / `cancel` / `api_key_env` / `tool_output_max_chars` + `check_read` / `check_write` / `next_output_path`），`Tool` / `ToolHook` / `ToolDispatcher` 三处签名同步收紧。
+  - **不违反依赖倒置**：该 Protocol 定义在 core 自身，仅依赖标准库 + `core/types.py`；具体 `ToolContext` dataclass 仍住在 `tools/registry.py`，结构化满足协议。与 `Tool` / `ShellBackend` 同一模式。
+  - **路径守卫以方法暴露**（而非 `policy: PathPolicy` 属性）：避免 protocols.py 引用 `core/io.py`，保住"protocols 只依赖 types"的 AST 边界测试。
+  - **兼容性**：Protocol 参数逆变，实现方接受 `Any` 等更宽类型仍满足协议，属收紧非破坏。
+- **`truncate_middle` 落位 `core/io.py`**：纯文本变换 + 路径提示，属通用 IO 工具；S3 压缩折叠旧工具输出可复用而不必跨轴 import。标记含真实截断字符数与 `full_path` 提示，且自身计入 `max_chars` 预算。
+- **取消语义**：S1 直接使用 `threading.Event`（与 `ShellBackend` 协议签名一致），不提前封装 `CancelToken` 类；wait/backoff 语义留待 S2。
+- **目录默认值归属**：`log/outputs/`、`.state/` 等默认路径是组装决策，归 S2 `cli/main.py`；S1 工具层只消费 `ToolContext` 传入的路径。
+
 ---
 
 ## 3. 内置工具实现细则（`tools/fs.py` & `tools/bash.py`）

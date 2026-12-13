@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+import re
 import shutil
 import stat
 
@@ -17,6 +18,7 @@ from lingagent.core.io import (
     normalize_msys_path,
     resolve_path,
     to_display_path,
+    truncate_middle,
 )
 from lingagent.core.types import LingAgentError
 
@@ -424,3 +426,32 @@ def test_atomic_write_bytes_preserves_posix_exec_mode(tmp_path: Path) -> None:
     atomic_write_bytes(script, b"#!/bin/sh\necho 2\n")
     mode = stat.S_IMODE(script.stat().st_mode)
     assert mode & stat.S_IXUSR
+
+
+def test_truncate_middle_passthrough_and_budget() -> None:
+    assert truncate_middle("short", 100) == "short"
+    assert truncate_middle("exact", 5) == "exact"
+    assert truncate_middle("anything", 0) == "anything"
+
+    content = "H" * 5000 + "M" * 5000 + "T" * 5000
+    result = truncate_middle(content, 1000)
+    assert len(result) <= 1000
+    assert result.startswith("H")
+    assert result.endswith("T")
+    # reported omitted count must equal the real removed amount
+    match = re.search(r"\n\n\[\.\.\. (\d+) characters truncated.*? \.\.\.\]\n\n", result, re.DOTALL)
+    assert match is not None
+    reported = int(match.group(1))
+    marker_len = match.end() - match.start()
+    assert reported == len(content) - (len(result) - marker_len)
+
+
+def test_truncate_middle_full_path_hint_and_tiny_budget() -> None:
+    content = "x" * 10_000
+    full = Path("log/outputs/output-0001.log")
+    result = truncate_middle(content, 500, full_path=full)
+    assert len(result) <= 500
+    assert full.as_posix() in result
+
+    tiny = truncate_middle(content, 10, full_path=full)
+    assert tiny == content[:10]

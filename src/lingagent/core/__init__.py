@@ -9,10 +9,12 @@ from lingagent.core.io import (
     normalize_msys_path,
     resolve_path,
     to_display_path,
+    truncate_middle,
 )
 from lingagent.core.protocols import (
     ShellBackend,
     Tool,
+    ToolContext,
     ToolDispatcher,
     ToolHook,
 )
@@ -58,6 +60,7 @@ __all__ = [
     "ShellRunResult",
     "Tool",
     "ToolCall",
+    "ToolContext",
     "ToolDispatcher",
     "ToolHook",
     "ToolResult",
@@ -66,4 +69,5 @@ __all__ = [
     "normalize_msys_path",
     "resolve_path",
     "to_display_path",
+    "truncate_middle",
 ]

@@ -9,7 +9,7 @@ from typing import Any
 
 import pytest
 
-from lingagent.core.protocols import ShellBackend, Tool, ToolDispatcher, ToolHook
+from lingagent.core.protocols import ShellBackend, Tool, ToolContext, ToolDispatcher, ToolHook
 from lingagent.core.types import (
     AgentEvent,
     AuthError,
@@ -310,6 +310,21 @@ def test_exception_hierarchy() -> None:
 
 
 def test_stage1_protocols_runtime_checkable() -> None:
+    class DummyContext:
+        workdir = Path(".")
+        cancel: threading.Event | None = None
+        api_key_env: str | None = None
+        tool_output_max_chars = 40_000
+
+        def check_read(self, raw_path: str | Path) -> Path:
+            return Path(raw_path)
+
+        def check_write(self, raw_path: str | Path) -> Path:
+            return Path(raw_path)
+
+        def next_output_path(self) -> Path:
+            return Path("out.log")
+
     class DummyTool:
         name = "dummy"
         description = "dummy tool"
@@ -354,8 +369,12 @@ def test_stage1_protocols_runtime_checkable() -> None:
     hook: ToolHook = DummyHook()
     dispatcher: ToolDispatcher = DummyDispatcher()
     shell: ShellBackend = DummyShell()
+    ctx: ToolContext = DummyContext()
 
     assert isinstance(tool, Tool)
     assert isinstance(hook, ToolHook)
     assert isinstance(dispatcher, ToolDispatcher)
     assert isinstance(shell, ShellBackend)
+    assert isinstance(ctx, ToolContext)
+    # Dummy implementations above keep ctx: Any on purpose — protocol parameter
+    # contravariance means wider implementations still satisfy the tightened signature.
