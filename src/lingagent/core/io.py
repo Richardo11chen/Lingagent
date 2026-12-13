@@ -92,16 +92,23 @@ def to_display_path(path: Path, workdir: Path) -> str:
         return resolved_path.as_posix()
 
 
+def _overlaps(a: Path, b: Path) -> bool:
+    return a.is_relative_to(b) or b.is_relative_to(a)
+
+
 @dataclass(frozen=True)
 class PathPolicy:
-    """Minimal read/write whitelist guard against accidental out-of-workspace edits."""
+    """Minimal read/write whitelist guard against accidental out-of-workspace edits.
+
+    ``workdir`` is resolved relative to the current working directory; relative
+    entries in ``allowed_read_roots``, ``allowed_write_roots``, and
+    ``allowed_write_files`` are resolved relative to ``workdir``.
+    """
 
     workdir: Path
     allowed_read_roots: tuple[Path, ...]
     allowed_write_roots: tuple[Path, ...]
     allowed_write_files: frozenset[Path] = frozenset()
-    protected_write_roots: tuple[Path, ...] = ()
-    protected_read_roots: tuple[Path, ...] = ()
     allow_outside_workdir: bool = False
 
     def __post_init__(self) -> None:
@@ -122,16 +129,6 @@ class PathPolicy:
             "allowed_write_files",
             frozenset(resolve_path(p, resolved_workdir) for p in self.allowed_write_files),
         )
-        object.__setattr__(
-            self,
-            "protected_write_roots",
-            tuple(resolve_path(p, resolved_workdir) for p in self.protected_write_roots),
-        )
-        object.__setattr__(
-            self,
-            "protected_read_roots",
-            tuple(resolve_path(p, resolved_workdir) for p in self.protected_read_roots),
-        )
 
     @classmethod
     def from_dirs(
@@ -143,81 +140,78 @@ class PathPolicy:
         expose_transcript_path: bool = False,
         allow_outside_workdir: bool = False,
     ) -> PathPolicy:
-        """Build standard dual read/write policy for a session workspace."""
+        """Build standard dual read/write policy for a physically separated workspace."""
+        if expose_transcript_path and session_dir is None:
+            raise ValueError("expose_transcript_path=True requires session_dir.")
+
         resolved_workdir = workdir.resolve(strict=False)
         read_roots: list[Path] = [resolved_workdir]
-        write_roots: list[Path] = [resolved_workdir]
         write_files: set[Path] = set()
-        protected_write_roots: list[Path] = []
-        protected_read_roots: list[Path] = []
+        resolved_output: Path | None = None
+        resolved_session: Path | None = None
 
         if output_dir is not None:
             resolved_output = resolve_path(output_dir, resolved_workdir)
-            if resolved_output not in read_roots:
-                read_roots.append(resolved_output)
-            if resolved_output != resolved_workdir:
-                protected_write_roots.append(resolved_output)
+            if _overlaps(resolved_output, resolved_workdir):
+                raise ValueError(
+                    f"output_dir ({resolved_output}) must not overlap with "
+                    f"workdir ({resolved_workdir})."
+                )
+            read_roots.append(resolved_output)
 
         if session_dir is not None:
             resolved_session = resolve_path(session_dir, resolved_workdir)
-            if resolved_session != resolved_workdir:
-                protected_write_roots.append(resolved_session)
-                if not expose_transcript_path:
-                    protected_read_roots.append(resolved_session)
+            if _overlaps(resolved_session, resolved_workdir):
+                raise ValueError(
+                    f"session_dir ({resolved_session}) must not overlap with "
+                    f"workdir ({resolved_workdir})."
+                )
             if expose_transcript_path:
-                if resolved_session not in read_roots:
-                    read_roots.append(resolved_session)
                 write_files.add((resolved_session / "transcript.json").resolve(strict=False))
+
+        if resolved_output is not None and resolved_session is not None:
+            if resolved_session.is_relative_to(resolved_output):
+                raise ValueError(
+                    f"output_dir ({resolved_output}) must not equal or contain "
+                    f"session_dir ({resolved_session})."
+                )
+            state_dir = (resolved_session / ".state").resolve(strict=False)
+            if _overlaps(resolved_output, state_dir):
+                raise ValueError(
+                    f"output_dir ({resolved_output}) must not overlap with "
+                    f"session state dir ({state_dir})."
+                )
 
         return cls(
             workdir=resolved_workdir,
             allowed_read_roots=tuple(read_roots),
-            allowed_write_roots=tuple(write_roots),
+            allowed_write_roots=(resolved_workdir,),
             allowed_write_files=frozenset(write_files),
-            protected_write_roots=tuple(protected_write_roots),
-            protected_read_roots=tuple(protected_read_roots),
             allow_outside_workdir=allow_outside_workdir,
         )
 
     def check_read(self, raw_path: str | Path) -> Path:
         """Resolve raw_path and verify it is permitted for reading."""
         resolved = resolve_path(raw_path, self.workdir)
-        if self.allow_outside_workdir:
+        if (
+            self.allow_outside_workdir
+            or resolved in self.allowed_write_files
+            or any(resolved.is_relative_to(root) for root in self.allowed_read_roots)
+        ):
             return resolved
-        matching_allow = [
-            root for root in self.allowed_read_roots if resolved.is_relative_to(root)
-        ]
-        if not matching_allow:
-            raise PathAccessError(
-                f"Read access denied for '{raw_path}' (resolved to '{resolved}'): "
-                "outside allowed read roots."
-            )
-        matching_prot = [
-            root for root in self.protected_read_roots if resolved.is_relative_to(root)
-        ]
-        if matching_prot:
-            best_allow = max(matching_allow, key=lambda root: len(root.parts))
-            best_prot = max(matching_prot, key=lambda root: len(root.parts))
-            if not (best_allow.is_relative_to(best_prot) and best_allow != best_prot):
-                raise PathAccessError(
-                    f"Read access denied for '{raw_path}' (resolved to '{resolved}'): "
-                    "target is in a protected directory."
-                )
-        return resolved
+        raise PathAccessError(
+            f"Read access denied for '{raw_path}' (resolved to '{resolved}'): "
+            "outside allowed read roots."
+        )
 
     def check_write(self, raw_path: str | Path) -> Path:
         """Resolve raw_path and verify it is permitted for writing."""
         resolved = resolve_path(raw_path, self.workdir)
-        if self.allow_outside_workdir:
-            return resolved
-        if resolved in self.allowed_write_files:
-            return resolved
-        if any(resolved.is_relative_to(root) for root in self.protected_write_roots):
-            raise PathAccessError(
-                f"Write access denied for '{raw_path}' (resolved to '{resolved}'): "
-                "target is in a protected read-only directory."
-            )
-        if any(resolved.is_relative_to(root) for root in self.allowed_write_roots):
+        if (
+            self.allow_outside_workdir
+            or resolved in self.allowed_write_files
+            or any(resolved.is_relative_to(root) for root in self.allowed_write_roots)
+        ):
             return resolved
         raise PathAccessError(
             f"Write access denied for '{raw_path}' (resolved to '{resolved}'): "

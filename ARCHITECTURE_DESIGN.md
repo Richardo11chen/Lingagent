@@ -160,11 +160,12 @@ lingagent = "lingagent.cli.main:main"
   - Windows 下自动将 Git Bash / MSYS2 路径 `^/([a-zA-Z])(/.*)?$`（如 `/d/project/a.py`）转为 `D:\project\a.py`；
   - 返回给模型的路径提示统一采用相对 POSIX 风格（`src/a.py`）。
 - **极简读写双白名单（`PathPolicy` & `PathAccessError`）**：
-  - `PathPolicy` 构造时在 `__post_init__` 对所有 root 与文件条目统一执行 `Path.resolve()`，校验时再对目标路径执行 `Path.resolve()` 与 Python 3.12 标准库 `is_relative_to()`，两端解析后同时拦截 `../../` 与指向外部的软链接；
-  - **`allowed_read_roots`**：默认 `[workdir, output_dir]`（`expose_transcript_path=True` 时追加 `session_dir`；`expose_transcript_path=False` 时即使 `session_dir` 嵌套在 `workdir` 内也拦截读取）→ 允许 `read_file` 查看 `log/outputs/` 截断日志，但不可改；
+  - **运行时目录物理分离不变量**：`output_dir` 与 `session_dir` 各自必须与 `workdir` 物理分离、互不重叠嵌套（即使 `allow_outside_workdir=True`）；允许 `output_dir` 作为 `session_dir` 的子目录（如 `session_dir/log/outputs`），但禁止 `output_dir` 等于/包含 `session_dir` 或与 `session_dir/.state` 重叠。`PathPolicy.from_dirs()` 入口处直接以 `ValueError` 快速失败，既防污染 `git status` / `/rewind` 快照，也免去黑名单补丁。
+  - `PathPolicy.__post_init__` 对 `workdir` 与所有白名单条目统一执行 `Path.resolve()`，校验时再对目标路径执行 `Path.resolve()` 与 Python 3.12 标准库 `is_relative_to()`，两端解析后同时拦截 `../../` 与指向外部的软链接；
+  - **`allowed_read_roots`**：默认 `[workdir, output_dir]` → 允许 `read_file` 查看 `log/outputs/` 截断日志，但不可改；
   - **`allowed_write_roots`**：默认 `[workdir]`；
-  - **`allowed_write_files`**：当 `expose_transcript_path=True` 时**仅精准放行 `session_dir / "transcript.json"` 单文件**，严防误改 `.state/transcript.last_good.json`；
-  - `Profile.allow_outside_workdir=True` 时跳过白名单检查；
+  - **`allowed_write_files`**：当 `expose_transcript_path=True` 时**仅精准放行 `session_dir / "transcript.json"` 单文件读写**，`.state/transcript.last_good.json` 与 `session_dir` 内其余状态文件保持完全不可见（既不可读也不可写）；
+  - `Profile.allow_outside_workdir=True` 时跳过访问白名单检查；
   - **边界声明**：此白名单仅是防中级模型手滑误改项目外文件的极简护栏，**不是 OS 级安全沙箱**。
 
 ### 1.4 跨平台 `ShellBackend` 与后台进程边界（`tools/shell.py` & `tools/bash.py`）
