@@ -63,7 +63,8 @@ class RecordingHook:
 def ctx(tmp_path: Path) -> ToolContext:
     workdir = tmp_path / "work"
     workdir.mkdir()
-    output_dir = workdir / "log" / "outputs"
+    # Runtime dirs must be physically separated from workdir (PathPolicy invariant).
+    output_dir = tmp_path / "outputs"
     policy = PathPolicy.from_dirs(workdir, output_dir=output_dir)
     return ToolContext(
         workdir=workdir, policy=policy, output_dir=output_dir, tool_output_max_chars=1000
@@ -226,3 +227,23 @@ def test_output_counter_is_per_instance(ctx: ToolContext, tmp_path: Path) -> Non
         workdir=ctx.workdir, policy=ctx.policy, output_dir=tmp_path / "other-outputs"
     )
     assert other.next_output_path().name == "output-0001.log"
+
+def test_zero_max_chars_never_spills(ctx: ToolContext) -> None:
+    ctx.tool_output_max_chars = 0
+    registry = ToolRegistry([FakeTool(result=ToolResult(content="abc"))])
+    result = registry.dispatch("fake", {"path": "a"}, ctx)
+    assert result.content == "abc"
+    assert result.output_file is None
+    assert not ctx.output_dir.exists()
+
+
+def test_truncation_returns_new_result_and_hook_keeps_original(ctx: ToolContext) -> None:
+    original = ToolResult(content="q" * 5000)
+    hook = RecordingHook()
+    registry = ToolRegistry([FakeTool(result=original)], hooks=[hook])
+    result = registry.dispatch("fake", {"path": "a"}, ctx)
+    assert result is not original
+    assert original.content == "q" * 5000
+    assert original.output_file is None
+    assert hook.after[0][1] is original
+    assert len(result.content) <= 1000

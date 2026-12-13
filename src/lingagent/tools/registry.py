@@ -140,12 +140,15 @@ class ToolRegistry:
             if tool.max_output_chars is not None
             else ctx.tool_output_max_chars
         )
-        if len(result.content) > max_chars:
-            if result.output_file is None:
+        if max_chars > 0 and len(result.content) > max_chars:
+            # Return a fresh ToolResult so hooks keep holding the untouched original.
+            output_file = result.output_file
+            if output_file is None:
                 output_file = ctx.next_output_path()
                 atomic_write_bytes(output_file, result.content.encode("utf-8"))
-                result.output_file = output_file
-            result.content = truncate_middle(
-                result.content, max_chars, full_path=result.output_file
+            return ToolResult(
+                content=truncate_middle(result.content, max_chars, full_path=output_file),
+                is_error=result.is_error,
+                output_file=output_file,
             )
         return result
