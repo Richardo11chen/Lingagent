@@ -61,6 +61,7 @@
   - 逐行流式遍历文件，仅将落在 `[offset, offset + limit)` 且未超出 `256 KB` 预算的行存入结果列表；
   - 遍历循环中检查 `ctx.cancel`（若取消则及时中止）。
   - **大文件禁止全扫描计数**：遇到大文件（如数百 MB 日志）时，**不要**为了统计“文件共 Z 行”而把窗口后面的内容全扫完——只需在窗口结束后**多窥探 1 行**判断 `has_more`（或仅在文件大小 `<= 5 MB` 时才统计总行数），避免读 1 GB 日志的前 200 行却扫完整文件。
+  - **实现拍板（2026-12-13）**：最终实现**完全不做全扫描**（≤5MB 计数分支也移除）——窗口自然读到 EOF 时，最后访问行号即总行数，直接报告 `of Z (end of file)`；窗口未读完时只报 `more lines available` 续读提示，不报总数。任何情况下都只 peek 1 行。
 - **可行动截断与异常提示**：
   - 正常截断：`[Showing lines X-Y (more lines available). Pass offset=Y+1 to continue reading.]`
   - 首行超预算（吸收自 Pi `firstLineExceedsLimit`）：当 `offset` 指定的单行本身即超过 `256 KB`（如 minified JS / 单行大 JSON）时，明确报出该行大小，并提示改用 `bash` 切片处理，防止模型原地反复重试 `read_file`。
