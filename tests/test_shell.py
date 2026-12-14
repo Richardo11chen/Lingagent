@@ -14,6 +14,7 @@ from lingagent.core.types import ShellRunResult
 import lingagent.tools.shell as shell_mod
 from lingagent.tools.shell import (
     GitBashShellBackend,
+    PosixShellBackend,
     ShellBackendError,
     _build_env,
     create_shell_backend,
@@ -137,6 +138,21 @@ def test_build_env_redaction_and_windows_injection(monkeypatch: pytest.MonkeyPat
     assert "SOME_API_KEY" not in posix_env
 
 
+def test_headless_env_forced_on_both_platforms(monkeypatch: pytest.MonkeyPatch) -> None:
+    # User-configured interactive values must be overridden, not respected.
+    monkeypatch.setenv("PAGER", "less")
+    monkeypatch.setenv("GIT_TERMINAL_PROMPT", "1")
+    monkeypatch.setenv("TERM", "xterm-256color")
+    for windows in (True, False):
+        env = _build_env(None, windows=windows)
+        assert env["GIT_TERMINAL_PROMPT"] == "0"
+        assert env["GCM_INTERACTIVE"] == "never"
+        assert env["PAGER"] == "cat"
+        assert env["GIT_PAGER"] == "cat"
+        assert env["NO_COLOR"] == "1"
+        assert env["TERM"] == "dumb"
+
+
 def test_wsl_bash_override_rejected(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     fake = tmp_path / "System32" / "bash.exe"
     fake.parent.mkdir()
@@ -248,3 +264,35 @@ def test_usr_bin_derivation_and_bash_path_validation(tmp_path: Path) -> None:
     wsl.write_bytes(b"fake")
     with pytest.raises(ShellBackendError, match="not a usable"):
         GitBashShellBackend(bash_path=wsl)
+
+
+def test_preview_folds_cr_progress_and_keeps_disk_raw(
+    backend: ShellBackend, tmp_path: Path
+) -> None:
+    result = _run(backend, r"printf '10%%\r50%%\r100%%\n'", tmp_path)
+    assert result.exit_code == 0
+    assert result.output_preview == "100%\n"
+    # The on-disk log must stay byte-exact for lossless tracing.
+    assert (tmp_path / "out.log").read_bytes() == b"10%\r50%\r100%\n"
+
+
+def test_preview_strips_ansi_and_control_chars(backend: ShellBackend, tmp_path: Path) -> None:
+    result = _run(backend, r"printf '\033[31mred\033[0m a\x00b\x07c\n'", tmp_path)
+    assert result.exit_code == 0
+    assert result.output_preview == "red abc\n"
+    assert b"\x1b[31m" in (tmp_path / "out.log").read_bytes()
+
+
+def test_posix_backend_fails_fast_on_missing_bash(tmp_path: Path) -> None:
+    with pytest.raises(ShellBackendError, match="not found or not executable"):
+        PosixShellBackend(bash_path=tmp_path / "nope" / "bash")
+    directory = tmp_path / "adir"
+    directory.mkdir()
+    with pytest.raises(ShellBackendError, match="not found or not executable"):
+        PosixShellBackend(bash_path=directory)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="default /bin/bash check is POSIX-specific")
+def test_posix_backend_default_init_succeeds() -> None:
+    backend = PosixShellBackend()
+    assert backend.os_name == "posix"
