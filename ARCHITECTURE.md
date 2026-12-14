@@ -186,13 +186,14 @@ dev = ["pytest>=8.0", "pyright>=1.1", "ruff>=0.8"]
   - **边界声明**：此白名单仅是防中级模型手滑误改项目外文件的极简护栏，**不是 OS 级安全沙箱**。
 
 ### 1.4 跨平台 `ShellBackend` 与后台进程边界（`tools/shell.py` & `tools/bash.py`）
-- **Linux / macOS**：`/bin/bash -lc`，`start_new_session=True`，超时/取消调用 `os.killpg(pid, SIGKILL)`。
+- **Linux / macOS**：`/bin/bash -lc`，`start_new_session=True`，超时/取消调用 `os.killpg(pid, SIGKILL)`；构造期校验 bash 存在且可执行（默认 `/bin/bash`，可经 `bash_path` 显式指定），缺失即 Fail Fast。
 - **Windows（强制要求 Git Bash，不降级 PowerShell）**：
   - 按 `LINGAGENT_BASH` 环境变量 → `git --exec-path` 反推 → 常见默认目录（如 `C:\Program Files\Git\bin\bash.exe`）依次定位真正的 Git Bash（严防撞车 WSL 的 `System32\bash.exe`）；找不到时**启动即快速失败（Fail Fast）**并打印清晰安装指引；
   - 使用 **`bash -c`**（非 `-lc`，避免 `/etc/profile` 跳回 `$HOME`、抢占 `.venv` 及 300～800ms 额外启动损耗）；注入 `MSYS_NO_PATHCONV=1`、`PYTHONUTF8=1`、`LC_ALL=C.UTF-8`，将 `Git\usr\bin` 追加至 `PATH` 末尾；
   - 使用 `CREATE_NEW_PROCESS_GROUP` 启动，超时/取消调用 `taskkill /PID {pid} /T /F` 杀整棵进程树。
 - **极简防密钥泄露（~8 行）**：启动子进程前从拷贝的 `env` 中剔除当前 `api_key_env` 与常见 `*_API_KEY`。
-- **零 OOM 直写 + 轮询控制**：`stdin=subprocess.DEVNULL`，`stdout/stderr` 直接重定向写入 `ctx.next_output_path()`，**每 0.2s 轮询 `proc.poll()`** 检查超时与 `CancelToken`；结束后仅从磁盘首尾各读最多 2 MB 并填入 `ToolResult.output_file`。
+- **Headless 环境变量（双平台强制注入）**：`GIT_TERMINAL_PROMPT=0`、`GCM_INTERACTIVE=never`、`PAGER=cat`、`GIT_PAGER=cat`、`NO_COLOR=1`、`TERM=dumb`，覆盖用户既有值——git/ssh/凭据管理器可能绕过 `stdin=DEVNULL` 直接开 `/dev/tty` 或弹桌面认证框，分页器会等待按键；注入后这类命令立即报错而非挂死到超时。
+- **零 OOM 直写 + 轮询控制**：`stdin=subprocess.DEVNULL`，`stdout/stderr` 直接重定向写入 `ctx.next_output_path()`，**每 0.2s 轮询 `proc.poll()`** 检查超时与 `CancelToken`；结束后仅从磁盘首尾各读最多 2 MB 并填入 `ToolResult.output_file`。返回模型的预览经过清洗（剥离 ANSI 转义、`\r` 进度条覆写折叠只留最终状态、过滤残余控制字符）；磁盘完整日志逐字节保留。
 - **后台进程边界与动态工具描述（`tools/bash.py`）**：`shell.py` 不维护跨轮次后台进程管理器；`BashTool` 支持 `default_timeout_s: int = 120` 与 `max_timeout_s: int | None = 600` 构造注入（Composition Root 按 `Profile.bash_max_timeout_s` 传入，`None` 时不设硬上限但仍拦截 `< 1`），`parameters` 为实例级字典互不污染；`bash` 工具 `description` 按当前 OS 动态生成：
   - **Linux / macOS**：可按需使用 `nohup CMD > LOG 2>&1 &` 启动脱管后台任务并写日志；
   - **Windows**：明确提示避免跨轮次脱管后台进程，测试本地服务时在单条命令内完成“启动 → 探测 → 关闭”闭环（如 `trap "kill $PID 2>/dev/null" EXIT`）。
