@@ -16,6 +16,7 @@ dev = [
     "pytest>=8.0",
     "pyright>=1.1",
     "ruff>=0.8",
+    "rumdl>=0.4",
 ]
 
 [build-system]
@@ -47,3 +48,7 @@ select = ["E", "F", "I", "UP", "B"]
 [tool.ruff.lint.isort]
 known-first-party = ["lingagent"]
 force-sort-within-sections = true
+
+[tool.rumdl.global]
+disable = ["MD013"]  # CJK prose lines are long by design
+exclude = ["src/lingagent/prompts/**"]  # prompts are model-facing text, not docs

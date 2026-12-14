@@ -43,8 +43,10 @@ jobs:
       - name: Sync dev dependencies
         run: uv sync --frozen --python ${{ matrix.python-version }}
 
-      - name: Format check (ruff)
-        run: uv run ruff format --check .
+      - name: Format check (rumdl + ruff)
+        run: |
+          uv run rumdl check .
+          uv run ruff format --check .
 
       - name: Lint (ruff)
         run: uv run ruff check .
