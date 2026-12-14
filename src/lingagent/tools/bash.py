@@ -8,7 +8,7 @@ from lingagent.core.protocols import ShellBackend, ToolContext
 from lingagent.core.types import CancelledError, ToolResult
 
 _DEFAULT_TIMEOUT_S = 120
-_MAX_TIMEOUT_S = 600
+_DEFAULT_MAX_TIMEOUT_S = 600
 
 _POSIX_DESCRIPTION = (
     "Run a bash command on Linux/macOS (/bin/bash -lc). stdout and stderr are captured "
@@ -31,33 +31,57 @@ class BashTool:
     """Thin tool wrapper over ShellBackend; description adapts to the current OS."""
 
     name = "bash"
-    parameters: dict[str, Any] = {
-        "type": "object",
-        "properties": {
-            "command": {"type": "string", "description": "The bash command to run."},
-            "timeout_s": {
-                "type": "integer",
-                "description": (
-                    f"Timeout in seconds (default {_DEFAULT_TIMEOUT_S}, "
-                    f"max {_MAX_TIMEOUT_S})."
-                ),
-            },
-        },
-        "required": ["command"],
-    }
     max_output_chars: int | None = None
 
-    def __init__(self, backend: ShellBackend) -> None:
+    def __init__(
+        self,
+        backend: ShellBackend,
+        *,
+        default_timeout_s: int = _DEFAULT_TIMEOUT_S,
+        max_timeout_s: int | None = _DEFAULT_MAX_TIMEOUT_S,
+    ) -> None:
+        if isinstance(default_timeout_s, bool) or default_timeout_s < 1:
+            raise ValueError(f"default_timeout_s must be >= 1, got {default_timeout_s}")
+        if max_timeout_s is not None:
+            if isinstance(max_timeout_s, bool) or max_timeout_s < 1:
+                raise ValueError(f"max_timeout_s must be >= 1 or None, got {max_timeout_s}")
+            if default_timeout_s > max_timeout_s:
+                raise ValueError(
+                    f"default_timeout_s ({default_timeout_s}) must be <= max_timeout_s "
+                    f"({max_timeout_s})"
+                )
+
         self._backend = backend
+        self._default_timeout_s = default_timeout_s
+        self._max_timeout_s = max_timeout_s
         self.description = (
             _WINDOWS_DESCRIPTION if backend.os_name == "windows" else _POSIX_DESCRIPTION
         )
+        timeout_desc = (
+            f"Timeout in seconds (default {default_timeout_s}, max {max_timeout_s})."
+            if max_timeout_s is not None
+            else f"Timeout in seconds (default {default_timeout_s})."
+        )
+        self.parameters: dict[str, Any] = {
+            "type": "object",
+            "properties": {
+                "command": {"type": "string", "description": "The bash command to run."},
+                "timeout_s": {"type": "integer", "description": timeout_desc},
+            },
+            "required": ["command"],
+        }
 
     def execute(self, args: dict[str, Any], ctx: ToolContext) -> ToolResult:
-        timeout_s = args.get("timeout_s", _DEFAULT_TIMEOUT_S)
-        if not 1 <= timeout_s <= _MAX_TIMEOUT_S:
+        timeout_s = args.get("timeout_s", self._default_timeout_s)
+        if self._max_timeout_s is not None:
+            if not 1 <= timeout_s <= self._max_timeout_s:
+                return ToolResult(
+                    content=f"timeout_s must be between 1 and {self._max_timeout_s} seconds.",
+                    is_error=True,
+                )
+        elif timeout_s < 1:
             return ToolResult(
-                content=f"timeout_s must be between 1 and {_MAX_TIMEOUT_S} seconds.",
+                content="timeout_s must be at least 1 second.",
                 is_error=True,
             )
         output_file = ctx.next_output_path()

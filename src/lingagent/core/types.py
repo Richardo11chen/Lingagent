@@ -4,11 +4,14 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import json
+import math
 from pathlib import Path
 import time
 from typing import Any, Literal, cast
 
 Role = Literal["system", "user", "assistant", "tool"]
+RunStatus = Literal["completed", "max_turns", "max_cost", "cancelled", "error"]
+MIN_TOOL_OUTPUT_MAX_CHARS: int = 1_000
 
 _VALID_ROLES: frozenset[str] = frozenset({"system", "user", "assistant", "tool"})
 _STANDARD_MESSAGE_KEYS: frozenset[str] = frozenset(
@@ -286,6 +289,30 @@ class HookDecision:
 
 
 @dataclass
+class CompactionResult:
+    """Result returned by a ContextStrategy compaction pass."""
+
+    new_items: list[dict[str, Any]]
+    kind: str  # "micro" | "summary" | "manual"
+    before_tokens: int = 0
+    after_tokens: int = 0
+    archived_path: Path | None = None
+    usage: Usage | None = None
+
+
+@dataclass
+class AgentRunResult:
+    """Structured summary returned by AgentLoop.run()."""
+
+    status: RunStatus
+    final_text: str | None = None
+    turns: int = 0
+    usage: Usage = field(default_factory=Usage)
+    cost_usd: float | None = None
+    error: str | None = None
+
+
+@dataclass
 class Profile:
     """Declarative orthogonal configuration driving AgentLoop behavior."""
 
@@ -299,3 +326,31 @@ class Profile:
     max_cost_usd: float | None = None
     tool_output_max_chars: int = 40_000
     allow_outside_workdir: bool = False
+    bash_max_timeout_s: int | None = 600
+
+    def __post_init__(self) -> None:
+        if (
+            isinstance(self.tool_output_max_chars, bool)
+            or self.tool_output_max_chars < MIN_TOOL_OUTPUT_MAX_CHARS
+        ):
+            raise ValueError(
+                f"Profile.tool_output_max_chars must be >= {MIN_TOOL_OUTPUT_MAX_CHARS}, "
+                f"got {self.tool_output_max_chars}"
+            )
+        if isinstance(self.max_turns, bool) or self.max_turns < 1:
+            raise ValueError(f"Profile.max_turns must be >= 1, got {self.max_turns}")
+        if self.max_cost_usd is not None and (
+            isinstance(self.max_cost_usd, bool)
+            or not math.isfinite(self.max_cost_usd)
+            or self.max_cost_usd < 0
+        ):
+            raise ValueError(
+                "Profile.max_cost_usd must be a finite number >= 0 or None, "
+                f"got {self.max_cost_usd}"
+            )
+        if self.bash_max_timeout_s is not None and (
+            isinstance(self.bash_max_timeout_s, bool) or self.bash_max_timeout_s < 1
+        ):
+            raise ValueError(
+                f"Profile.bash_max_timeout_s must be >= 1 or None, got {self.bash_max_timeout_s}"
+            )

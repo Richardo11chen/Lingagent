@@ -109,10 +109,11 @@ dev = ["pytest>=8.0", "pyright>=1.1", "ruff>=0.8"]
 
 ### 1.2 核心数据类型与协议（`core/types.py` & `core/protocols.py`）
 - **`core/types.py`**（零内部依赖）：
+  - `MIN_TOOL_OUTPUT_MAX_CHARS = 1_000`（工具输出截断预算统一下限常量）；
   - `ToolCall(id, name, arguments, raw_arguments=None, parse_error=None)`（`parse_error` 仅作内存标记，`to_dict()` 不输出）、`ToolResult(content, is_error=False, output_file: Path | None = None)`、`ShellRunResult`；
   - `Message(role, content, tool_calls, tool_call_id, raw_extra)`，提供 `to_dict()` / `from_dict()` 1:1 映射 OpenAI Chat dict（`raw_extra` 约定含 `"_vendor"` 标签）；
-  - `LLMResponse`、`Usage`（含 `cached_tokens`）、`AgentEvent`、`HookDecision`；
-  - `Profile` 声明式配置数据类：
+  - `LLMResponse`、`Usage`（含 `cached_tokens`）、`AgentEvent`、`HookDecision`、`CompactionResult`、`AgentRunResult`（`status: RunStatus`）；
+  - `Profile` 声明式配置数据类（`__post_init__` 校验 `tool_output_max_chars >= MIN_TOOL_OUTPUT_MAX_CHARS`、`max_turns >= 1`、`max_cost_usd >= 0`、`bash_max_timeout_s >= 1`）：
     ```python
     @dataclass
     class Profile:
@@ -126,6 +127,7 @@ dev = ["pytest>=8.0", "pyright>=1.1", "ruff>=0.8"]
         max_cost_usd: float | None = None
         tool_output_max_chars: int = 40_000
         allow_outside_workdir: bool = False
+        bash_max_timeout_s: int | None = 600         # None 表示不设单命令超时硬上限
     ```
   - **统一异常体系**（供 Stage 1～3 使用，提前定型在 `types.py`）：
     - 基类：`LingAgentError`、取消信号 `CancelledError(LingAgentError)`、协议异常基类 `ProviderError(LingAgentError)`；
@@ -191,7 +193,7 @@ dev = ["pytest>=8.0", "pyright>=1.1", "ruff>=0.8"]
   - 使用 `CREATE_NEW_PROCESS_GROUP` 启动，超时/取消调用 `taskkill /PID {pid} /T /F` 杀整棵进程树。
 - **极简防密钥泄露（~8 行）**：启动子进程前从拷贝的 `env` 中剔除当前 `api_key_env` 与常见 `*_API_KEY`。
 - **零 OOM 直写 + 轮询控制**：`stdin=subprocess.DEVNULL`，`stdout/stderr` 直接重定向写入 `ctx.next_output_path()`，**每 0.2s 轮询 `proc.poll()`** 检查超时与 `CancelToken`；结束后仅从磁盘首尾各读最多 2 MB 并填入 `ToolResult.output_file`。
-- **后台进程边界与动态工具描述（`tools/bash.py`）**：`shell.py` 不维护跨轮次后台进程管理器；`bash` 工具 `description` 按当前 OS 动态生成：
+- **后台进程边界与动态工具描述（`tools/bash.py`）**：`shell.py` 不维护跨轮次后台进程管理器；`BashTool` 支持 `default_timeout_s: int = 120` 与 `max_timeout_s: int | None = 600` 构造注入（Composition Root 按 `Profile.bash_max_timeout_s` 传入，`None` 时不设硬上限但仍拦截 `< 1`），`parameters` 为实例级字典互不污染；`bash` 工具 `description` 按当前 OS 动态生成：
   - **Linux / macOS**：可按需使用 `nohup CMD > LOG 2>&1 &` 启动脱管后台任务并写日志；
   - **Windows**：明确提示避免跨轮次脱管后台进程，测试本地服务时在单条命令内完成“启动 → 探测 → 关闭”闭环（如 `trap "kill $PID 2>/dev/null" EXIT`）。
 
@@ -205,7 +207,7 @@ dev = ["pytest>=8.0", "pyright>=1.1", "ruff>=0.8"]
   2. 执行 `ToolHook.before_tool()`（默认空位）；
   3. 调用 `tool.execute(args, ctx)`，捕获所有非取消异常转为错误文本还给模型（绝不崩主循环）；
   4. 执行 `ToolHook.after_tool()`；
-  5. **零重复落盘 + 居中截断**：若 `len(result.content) > max_chars`，仅当 `result.output_file is None` 时将其落盘至 `ctx.next_output_path()`，再统一执行 `truncate_middle(content, max_chars, full_path=result.output_file)`。
+  5. **零重复落盘 + 居中截断 + 构造期预算校验**：`ToolContext` 与显式配置 `tool.max_output_chars` 均在构造/注册期 Fail Fast 校验 `>= MIN_TOOL_OUTPUT_MAX_CHARS`（`1_000`）；运行期若 `len(result.content) > max_chars`，仅当 `result.output_file is None` 时将其落盘至 `ctx.next_output_path()`，再统一执行 `truncate_middle(content, max_chars, full_path=result.output_file)`。
 
 ### Stage 1 验收测试清单（全部离线可跑）
 - [x] Windows `/d/...` 路径归一化、越界与软链接拦截、未装 Git Bash 时 Fail Fast 报错清晰；
@@ -221,7 +223,7 @@ dev = ["pytest>=8.0", "pyright>=1.1", "ruff>=0.8"]
 > **阶段目标**：基于 Stage 1 底座，接入可拓展 `Provider` 协议层（先实现 `OpenAIChatProvider`）、纯净 `core/agent.py` 主循环与 `cli/main.py` 组装入口，接真实中级模型跑通端到端多轮读改测任务。
 
 ### 2.1 新增/补齐文件
-- `core/protocols.py`（补齐 `Provider`、`TraceSink` Protocol）
+- `core/protocols.py`（补齐冻结 `Provider`、`TraceSink`、`TranscriptStore`、`ContextStrategy` 4 个 Protocol；`context/` 与 `trace/` 具体实现仍于 Stage 3 再建）
 - `providers/__init__.py`（`ProviderRegistry`）、`providers/openai_chat.py`
 - `core/agent.py`（`AgentLoop`）
 - `prompts/assisted.md`（通过 `importlib.resources.files("lingagent.prompts")` 加载）
@@ -240,6 +242,18 @@ class Provider(Protocol):
         cancel: threading.Event | None = None,
         on_wire_request: Callable[[dict[str, Any], str], None] | None = None,
     ) -> LLMResponse: ...
+
+class TraceSink(Protocol):
+    def on_wire_request(self, body: dict[str, Any], messages_key: str) -> None: ...
+    def on_response(self, response: LLMResponse) -> None: ...
+    def on_edit(
+        self,
+        kind: str,
+        before: list[dict[str, Any]],
+        after: list[dict[str, Any]],
+        meta: dict[str, Any] | None = None,
+    ) -> None: ...
+    def on_event(self, event: AgentEvent) -> None: ...
 ```
 - **5 种异常翻译**：`OpenAIChatProvider` 负责把所有 HTTP 状态码与厂商错误体翻译为 `RateLimitError` / `ContextOverflowError` / `AuthError` / `InvalidTranscriptError` / `ProviderRequestError`，`core/agent.py` 绝不碰原始 HTTP 错误码。
 - **`raw_extra` 的 `_vendor` 隔离铁律**：序列化 HTTP 请求时，每个 Provider **仅解包与自己 `_vendor` 匹配的 `raw_extra` 字段**（如 DeepSeek 的 `reasoning_content`），不认识的字段发包时自动忽略但磁盘原样保留，避免跨厂商切换模型报 400。
@@ -267,7 +281,7 @@ class Provider(Protocol):
 > **阶段目标**：把 Stage 2 的内存历史升级为可热编辑、可回滚的 `transcript.json` 文件记忆引擎，落地业界标准“3 入口 + Step A/B”上下文压缩，补齐物理隔离字节级 `CallTrace` 与 `run_summary.json` 成绩单，完整跑通 `assisted` vs `freehand` 双模式对比。
 
 ### 3.1 新增/补齐文件
-- `core/protocols.py`（补齐 `TranscriptStore`、`ContextStrategy` Protocol）
+- `core/protocols.py`（`TranscriptStore`、`ContextStrategy` Protocol 已于 Stage 2 Step 0 冻结；本阶段重点落地 `context/` 与 `trace/` 实现）
 - `context/store.py`（`TranscriptStore`）
 - `context/compaction.py`（`PassThroughStrategy` + `BatchThresholdStrategy`）
 - `trace/calltrace.py`（`CallTrace`）、`trace/summary.py`（`RunSummary`）

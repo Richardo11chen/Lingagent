@@ -454,4 +454,11 @@ def test_truncate_middle_full_path_hint_and_tiny_budget() -> None:
     assert full.as_posix() in result
 
     tiny = truncate_middle(content, 10, full_path=full)
-    assert tiny == content[:10]
+    assert tiny == content[:7] + "..."
+    assert len(tiny) == 10
+
+    four = truncate_middle(content, 4, full_path=full)
+    assert four == content[:1] + "..."
+
+    three = truncate_middle(content, 3, full_path=full)
+    assert three == content[:3]

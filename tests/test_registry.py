@@ -11,7 +11,12 @@ import pytest
 from lingagent.core.io import PathPolicy
 from lingagent.core.protocols import ToolContext as CoreToolContext
 from lingagent.core.protocols import ToolDispatcher
-from lingagent.core.types import CancelledError, HookDecision, ToolResult
+from lingagent.core.types import (
+    MIN_TOOL_OUTPUT_MAX_CHARS,
+    CancelledError,
+    HookDecision,
+    ToolResult,
+)
 from lingagent.tools.registry import ToolContext, ToolRegistry
 
 
@@ -210,11 +215,26 @@ def test_truncation_no_double_spill_when_output_file_preset(ctx: ToolContext) ->
     assert list(ctx.output_dir.iterdir()) == [preset]  # no extra spill file
 
 
-def test_tool_max_output_chars_overrides_ctx(ctx: ToolContext) -> None:
-    tool = FakeTool(result=ToolResult(content="y" * 500), max_output_chars=100)
+def test_tool_max_output_chars_overrides_ctx(tmp_path: Path) -> None:
+    workdir = tmp_path / "work"
+    workdir.mkdir()
+    output_dir = tmp_path / "outputs"
+    policy = PathPolicy.from_dirs(workdir, output_dir=output_dir)
+    large_ctx = ToolContext(
+        workdir=workdir,
+        policy=policy,
+        output_dir=output_dir,
+        tool_output_max_chars=2_000,
+    )
+    tool = FakeTool(
+        result=ToolResult(content="y" * 1_500),
+        max_output_chars=MIN_TOOL_OUTPUT_MAX_CHARS,
+    )
     registry = ToolRegistry([tool])
-    result = registry.dispatch("fake", {"path": "a"}, ctx)
-    assert len(result.content) <= 100
+    result = registry.dispatch("fake", {"path": "a"}, large_ctx)
+    assert len(result.content) <= MIN_TOOL_OUTPUT_MAX_CHARS
+    assert result.output_file is not None
+    assert result.output_file.read_text(encoding="utf-8") == "y" * 1_500
 
 
 def test_output_counter_is_per_instance(ctx: ToolContext, tmp_path: Path) -> None:
@@ -228,13 +248,26 @@ def test_output_counter_is_per_instance(ctx: ToolContext, tmp_path: Path) -> Non
     )
     assert other.next_output_path().name == "output-0001.log"
 
-def test_zero_max_chars_never_spills(ctx: ToolContext) -> None:
-    ctx.tool_output_max_chars = 0
-    registry = ToolRegistry([FakeTool(result=ToolResult(content="abc"))])
-    result = registry.dispatch("fake", {"path": "a"}, ctx)
-    assert result.content == "abc"
-    assert result.output_file is None
-    assert not ctx.output_dir.exists()
+
+def test_min_tool_output_max_chars_fail_fast(tmp_path: Path) -> None:
+    workdir = tmp_path / "work"
+    workdir.mkdir()
+    output_dir = tmp_path / "outputs"
+    policy = PathPolicy.from_dirs(workdir, output_dir=output_dir)
+
+    for bad in (0, -1, MIN_TOOL_OUTPUT_MAX_CHARS - 1, True):
+        with pytest.raises(ValueError, match="tool_output_max_chars"):
+            ToolContext(
+                workdir=workdir,
+                policy=policy,
+                output_dir=output_dir,
+                tool_output_max_chars=bad,  # type: ignore[arg-type]
+            )
+        with pytest.raises(ValueError, match="max_output_chars"):
+            ToolRegistry([FakeTool(max_output_chars=bad)])  # type: ignore[arg-type]
+
+    ok_registry = ToolRegistry([FakeTool(max_output_chars=MIN_TOOL_OUTPUT_MAX_CHARS)])
+    assert ok_registry is not None
 
 
 def test_truncation_returns_new_result_and_hook_keeps_original(ctx: ToolContext) -> None:

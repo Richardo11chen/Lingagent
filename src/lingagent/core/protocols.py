@@ -1,12 +1,21 @@
-"""Core Protocol interfaces (Stage 1 subset)."""
+"""Core Protocol interfaces (Stage 1-3 kernel contracts)."""
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from pathlib import Path
 import threading
 from typing import Any, Protocol, runtime_checkable
 
-from lingagent.core.types import HookDecision, ShellRunResult, ToolResult
+from lingagent.core.types import (
+    AgentEvent,
+    CompactionResult,
+    HookDecision,
+    LLMResponse,
+    Message,
+    ShellRunResult,
+    ToolResult,
+)
 
 
 @runtime_checkable
@@ -81,3 +90,76 @@ class ShellBackend(Protocol):
         cancel: threading.Event | None = None,
         redact_env_keys: set[str] | None = None,
     ) -> ShellRunResult: ...
+
+
+@runtime_checkable
+class Provider(Protocol):
+    """Protocol implemented by every LLM provider adapter."""
+
+    name: str
+
+    def chat(
+        self,
+        system: str,
+        messages: list[Message],
+        tools: list[dict[str, Any]],
+        *,
+        cancel: threading.Event | None = None,
+        on_wire_request: Callable[[dict[str, Any], str], None] | None = None,
+    ) -> LLMResponse: ...
+
+
+@runtime_checkable
+class TraceSink(Protocol):
+    """Protocol for lossless wire tracing and event observation."""
+
+    def on_wire_request(self, body: dict[str, Any], messages_key: str) -> None: ...
+
+    def on_response(self, response: LLMResponse) -> None: ...
+
+    def on_edit(
+        self,
+        kind: str,
+        before: list[dict[str, Any]],
+        after: list[dict[str, Any]],
+        meta: dict[str, Any] | None = None,
+    ) -> None: ...
+
+    def on_event(self, event: AgentEvent) -> None: ...
+
+
+@runtime_checkable
+class TranscriptStore(Protocol):
+    """Protocol for conversation history storage, hot-edit sync, and rollback."""
+
+    def load(self) -> list[dict[str, Any]]: ...
+
+    def repair_orphans(self) -> int: ...
+
+    def sync_external_edits(self) -> bool: ...
+
+    def append(self, items: list[dict[str, Any]]) -> None: ...
+
+    def commit_good(self) -> None: ...
+
+    def rollback_to_last_good(self) -> bool: ...
+
+    def apply_replacement(self, new_items: list[dict[str, Any]]) -> None: ...
+
+
+@runtime_checkable
+class ContextStrategy(Protocol):
+    """Protocol for automatic or manual context compaction strategies."""
+
+    name: str
+
+    def maybe_compact(
+        self,
+        items: list[dict[str, Any]],
+        *,
+        context_tokens: int,
+        context_window: int | None,
+        provider: Provider,
+        force: bool = False,
+        focus: str | None = None,
+    ) -> CompactionResult | None: ...

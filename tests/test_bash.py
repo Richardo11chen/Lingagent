@@ -88,17 +88,61 @@ def test_description_adapts_to_os() -> None:
 def test_timeout_default_and_validation(ctx: ToolContext) -> None:
     backend = FakeBackend()
     tool = BashTool(backend)
+    assert "max 600" in tool.parameters["properties"]["timeout_s"]["description"]
     assert not tool.execute({"command": "true"}, ctx).is_error
     assert backend.calls[0]["timeout_s"] == 120
 
     tool.execute({"command": "true", "timeout_s": 30}, ctx)
     assert backend.calls[1]["timeout_s"] == 30
 
-    for bad in (0, 601):
+    for bad in (0, -1, 601):
         result = tool.execute({"command": "true", "timeout_s": bad}, ctx)
         assert result.is_error
         assert "between 1 and 600" in result.content
     assert len(backend.calls) == 2  # invalid timeouts never reach the backend
+    assert len(list(ctx.output_dir.iterdir())) == 2
+
+
+def test_timeout_unbounded_max_timeout_none(ctx: ToolContext) -> None:
+    backend = FakeBackend()
+    tool = BashTool(backend, default_timeout_s=90, max_timeout_s=None)
+    desc = tool.parameters["properties"]["timeout_s"]["description"]
+    assert "default 90" in desc
+    assert "max" not in desc
+
+    res = tool.execute({"command": "true", "timeout_s": 3600}, ctx)
+    assert not res.is_error
+    assert backend.calls[0]["timeout_s"] == 3600
+
+    for bad in (0, -5):
+        err = tool.execute({"command": "true", "timeout_s": bad}, ctx)
+        assert err.is_error
+        assert "at least 1 second" in err.content
+    assert len(backend.calls) == 1
+    assert len(list(ctx.output_dir.iterdir())) == 1
+
+
+def test_bash_tool_init_validation_and_instance_isolation() -> None:
+    backend = FakeBackend()
+    for kwargs in (
+        {"default_timeout_s": 0},
+        {"default_timeout_s": True},
+        {"max_timeout_s": 0},
+        {"max_timeout_s": -1},
+        {"max_timeout_s": True},
+        {"default_timeout_s": 200, "max_timeout_s": 100},
+    ):
+        with pytest.raises(ValueError):
+            BashTool(backend, **kwargs)  # type: ignore[arg-type]
+
+    assisted = BashTool(backend, max_timeout_s=600)
+    freehand = BashTool(backend, max_timeout_s=None)
+    assert assisted.parameters is not freehand.parameters
+    assert "max 600" in assisted.parameters["properties"]["timeout_s"]["description"]
+    assert "max" not in freehand.parameters["properties"]["timeout_s"]["description"]
+
+    assisted.parameters["properties"]["timeout_s"]["description"] = "mutated"
+    assert "mutated" not in freehand.parameters["properties"]["timeout_s"]["description"]
 
 
 def test_exit_code_semantics_without_heuristics(ctx: ToolContext) -> None:

@@ -10,7 +10,7 @@ from typing import Any
 
 from lingagent.core.io import PathPolicy, atomic_write_bytes, truncate_middle
 from lingagent.core.protocols import Tool, ToolHook
-from lingagent.core.types import CancelledError, ToolResult
+from lingagent.core.types import MIN_TOOL_OUTPUT_MAX_CHARS, CancelledError, ToolResult
 
 _JSON_TYPE_MAP: dict[str, type | tuple[type, ...]] = {
     "string": str,
@@ -38,6 +38,16 @@ class ToolContext:
     api_key_env: str | None = None
     tool_output_max_chars: int = 40_000
     _output_counter: int = field(default=0, init=False, repr=False)
+
+    def __post_init__(self) -> None:
+        if (
+            isinstance(self.tool_output_max_chars, bool)
+            or self.tool_output_max_chars < MIN_TOOL_OUTPUT_MAX_CHARS
+        ):
+            raise ValueError(
+                f"ToolContext.tool_output_max_chars must be >= {MIN_TOOL_OUTPUT_MAX_CHARS}, "
+                f"got {self.tool_output_max_chars}"
+            )
 
     def check_read(self, raw_path: str | Path) -> Path:
         return self.policy.check_read(raw_path)
@@ -84,6 +94,14 @@ class ToolRegistry:
         for tool in tools:
             if tool.name in self._tools:
                 raise ValueError(f"Duplicate tool name: {tool.name}")
+            if tool.max_output_chars is not None and (
+                isinstance(tool.max_output_chars, bool)
+                or tool.max_output_chars < MIN_TOOL_OUTPUT_MAX_CHARS
+            ):
+                raise ValueError(
+                    f"Tool '{tool.name}' max_output_chars must be >= {MIN_TOOL_OUTPUT_MAX_CHARS}, "
+                    f"got {tool.max_output_chars}"
+                )
             self._tools[tool.name] = tool
         self._hooks = tuple(hooks)
 
@@ -140,7 +158,7 @@ class ToolRegistry:
             if tool.max_output_chars is not None
             else ctx.tool_output_max_chars
         )
-        if max_chars > 0 and len(result.content) > max_chars:
+        if len(result.content) > max_chars:
             # Return a fresh ToolResult so hooks keep holding the untouched original.
             output_file = result.output_file
             if output_file is None:
