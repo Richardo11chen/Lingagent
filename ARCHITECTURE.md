@@ -144,6 +144,10 @@ dev = ["pytest>=8.0", "pyright>=1.1", "ruff>=0.8"]
       def check_read(self, raw_path: str | Path) -> Path: ...
       def check_write(self, raw_path: str | Path) -> Path: ...
       def next_output_path(self) -> Path: ...
+      # 文件指纹（issue #11 第一档新增）：读/写工具记录 (mtime_ns, size)，
+      # edit_file / write_file 据此拒绝盲改被外部修改过的文件。
+      def note_file_state(self, path: Path) -> None: ...
+      def file_state_status(self, path: Path) -> Literal["unseen", "fresh", "stale"]: ...
 
   class Tool(Protocol):
       name: str
@@ -199,9 +203,9 @@ dev = ["pytest>=8.0", "pyright>=1.1", "ruff>=0.8"]
 
 ### 1.5 文件工具与统一中间件（`tools/fs.py` & `tools/registry.py`）
 - **`tools/fs.py`**（3 个内置文件工具）：
-  - **`read_file`**：按行流式读取，支持 `offset` / `limit` 分页与单次上限（默认 200 行或 256 KB），严防大文件 OOM；
-  - **`write_file`**：走写白名单 + `atomic_write_bytes`；
-  - **`edit_file`**：嗅探前 8KB `\x00` 拒改二进制；严格 `utf-8` 解码（遇到 GBK 等非 UTF-8 拒猜编码，明确报错提示改用 `bash`）；记录原文件换行符（`\r\n` / `\n`）与 UTF-8 BOM，统一转 `\n` 做**精确唯一匹配**（`count == 1`），替换后还原原换行与 BOM 并原子写回。
+  - **`read_file`**：按行流式读取，支持 `offset` / `limit` 分页与单次上限（默认 200 行或 256 KB），严防大文件 OOM；每行带"行号 + Tab"前缀（描述中明确提醒勿将前缀复制进 `old_text`），超过 2000 字符的单行做尾部截断并附标记，避免一行脏数据堵死整页；
+  - **`write_file`**：走写白名单 + `atomic_write_bytes`；已存在的文件须先经 `read_file` 读取，且自上次读取后被外部修改（`(mtime_ns, size)` 指纹不符）时拒绝重写；
+  - **`edit_file`**：嗅探前 8KB `\x00` 拒改二进制；严格 `utf-8` 解码（遇到 GBK 等非 UTF-8 拒猜编码，明确报错提示改用 `bash`）；记录原文件换行符（`\r\n` / `\n`）与 UTF-8 BOM，统一转 `\n` 做**精确唯一匹配**（`count == 1`；`replace_all=true` 时允许批量替换全部匹配），替换后还原原换行与 BOM 并原子写回；遵循 Read-Before-Edit：本会话未读过或文件在读后被外部修改时拒绝编辑并要求重读。
 - **`tools/registry.py`**（`ToolRegistry.dispatch()` 统一中间件流水线 + `ToolContext`）：
   1. 查找工具 + **~25 行纯标准库极简参数校验**（必填项与基本类型 `str/int/float/bool/list/dict`，不引 `jsonschema`）；
   2. 执行 `ToolHook.before_tool()`（默认空位）；

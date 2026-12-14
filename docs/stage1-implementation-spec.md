@@ -49,6 +49,7 @@
 - **协议里不直接放 `policy: PathPolicy` 属性**：`PathPolicy` 定义在 `core/io.py`，而边界测试要求 `protocols.py` 只依赖 `core/types.py`。所以协议改为暴露 `check_read()` / `check_write()` 两个方法，具体实现内部再委托给 PathPolicy，原有边界保持不变。
 - **`truncate_middle` 放在 `core/io.py`**：它本质上是"保留首尾、中段换标记"的纯文本变换，和原子写盘一样属于通用 IO 工具。放在内核里，Stage 3 折叠旧工具输出时可以直接复用，不必跨扩展包引用。标记会写明真实截掉的字符数与完整输出路径，且标记本身计入 `max_chars` 预算，保证返回结果不超限。
 - **取消信号在 Stage 1 直接用 `threading.Event`**：`ShellBackend` 的签名已经如此；包一层 CancelToken 类等 Stage 2 需要重试等待语义时再做，避免提前造抽象。
+- **文件指纹方法（2026-12-14，issue #11 第一档）**：`ToolContext` 新增 `note_file_state()` 与 `file_state_status()`，把每个已读/已写文件的 `(mtime_ns, size)` 记录在实例上，供 `edit_file` / `write_file` 发现外部修改。状态挂在 ToolContext 实例而非模块级，遵守无全局可变状态的约定，同进程多会话天然隔离。core 的同名 Protocol 同步扩展这两个方法。指纹方案是一次权衡：`mtime_ns + size` 零读取成本，能抓住绝大多数外部改写，但理论上无法察觉同一时间戳内发生的等长改写；接受这一残余风险，不引入内容哈希。
 - **目录默认值由接入层决定**：`log/outputs/`、`.state/` 这些默认路径属于组装时的决策，留给 Stage 2 的 `cli/main.py`。工具层只消费 ToolContext 传入的路径，测试也因此可以用 tmp_path 自由构造。
 
 ---
@@ -65,23 +66,26 @@
   - **实现时的选择（2026-12-13）**：最终实现完全不做全文件扫描，连"≤5MB 就统计总行数"的分支也没有保留。窗口自然读到文件末尾时，最后访问的行号就是总行数，直接报告 `of Z (end of file)`；窗口没读完时只给续读提示，不报总数。这样无论文件多大，都只多窥一行。
 - **可行动截断与异常提示**：
   - 正常截断：`[Showing lines X-Y (more lines available). Pass offset=Y+1 to continue reading.]`
-  - 首行超预算（吸收自 Pi `firstLineExceedsLimit`）：当 `offset` 指定的单行本身即超过 `256 KB`（如 minified JS / 单行大 JSON）时，明确报出该行大小，并提示改用 `bash` 切片处理，防止模型原地反复重试 `read_file`。
+  - **行号前缀（2026-12-14，issue #11 第一档）**：每行以 `行号\t内容` 输出，方便模型计算续读 `offset` 与定位报错行号；`read_file` 的描述中明确提醒不要把这些前缀复制进 `edit_file` 的 `old_text`。预算按渲染后的字节（含前缀）计算，返回页仍不超过 256 KB。
+  - **单行超长截断（2026-12-14，issue #11 第一档）**：原"首行超预算即拒读"的分支（吸收自 Pi `firstLineExceedsLimit`）已移除——单行超过 2000 字符（minified JS / 内嵌 base64）时只对该行做尾部截断并附标记，报出整行真实字符数并提示用 `bash` 查看完整行，其余行照常读取，一行脏数据不再堵死整页。截断后单行渲染长度远小于 256 KB 预算，原拒读分支在实践中不可能再触发。
 - **刻意不引入**：多模态图片缩放读取（依赖额外图片库，当前核心仅 `httpx` + 文本消息，留到 Stage 4 多模态再按需引入）。
 
 ### 3.2 `write_file`
 - **极简 Schema**：仅 `path: str`、`content: str`（在 `prompts/assisted.md` 中约定仅用于新建文件或整文件重写）。
 - **自动建父目录**：经 `PathPolicy.check_write()` 校验通过后，自动执行 `target.parent.mkdir(parents=True, exist_ok=True)`，省去额外一轮 `bash mkdir -p`。
 - **原子落盘 + 精简返回**：统一调用 `core/io.py` 的 `atomic_write_bytes()`（保留既有文件权限 + Windows 瞬时文件锁重试），返回精简摘要：`Wrote {n} bytes to {rel_posix_path}`。
+- **先读后写与过期读拒绝（2026-12-14，issue #11 第一档）**：已存在的文件必须先在本会话经 `read_file` 读取才允许整文件重写；若文件的 `(mtime_ns, size)` 指纹与最近一次读/写记录不符（说明 `bash` 或外部进程改写过），拒绝重写并要求重读。新建文件不受影响。写入成功后会刷新指纹，因此紧接着的 `edit_file` 无需重读。
 
 ### 3.3 `edit_file`
-- **参数名**：`path: str`、`old_text: str`、`new_text: str`。
+- **参数名**：`path: str`、`old_text: str`、`new_text: str`、`replace_all: bool = False`（2026-12-14，issue #11 第一档新增；为 `true` 时替换全部匹配，默认仍严格要求唯一匹配）。
 - **格式保真流水线**：
   1. 走 `PathPolicy.check_write()` 校验；
   2. 嗅探前 `8 KB` 是否含 `\x00`，是则拒改二进制；
   3. 剥离并保存 UTF-8 BOM（`\xef\xbb\xbf`）；
   4. 严格 `utf-8` 解码（遇到 GBK 等非 UTF-8 编码拒绝猜测，明确报错提示改用 `bash` 处理）；
-  5. 记录原文件主换行符（`\r\n` / `\n`），统一转为 `\n` 做**精确唯一匹配**（`count == 1`）；
+  5. 记录原文件主换行符（`\r\n` / `\n`），统一转为 `\n` 做**精确唯一匹配**（`count == 1`；`replace_all=true` 时替换全部 `count >= 1` 的匹配）；
   6. 还原原换行符与 BOM 后通过 `atomic_write_bytes()` 原子写回。
+- **Read-Before-Edit 与过期读拒绝（2026-12-14，issue #11 第一档）**：编辑前检查 `ToolContext` 的文件指纹——本会话从未读过该文件时拒绝编辑并提示先 `read_file`；读后文件被 `bash` 或外部进程改写（指纹不符）时同样拒绝并要求重读。这防住了"模型自己的 bash 工具改完文件后，模型拿旧内容盲改覆盖"的左手打右手场景。守卫放在二进制/编码检查之后，因此二进制与非 UTF-8 文件仍优先报出各自的明确错误。编辑成功后刷新指纹，连续编辑无需重读。
 - **No-op 保护**：`old_text` 为空时直接报错；相同性比较在 CRLF 归一化**之后**进行（`old_n == new_n`），防止对 CRLF 文件传 `old_text="a\r\nb"`、`new_text="a\nb"` 这类伪改动绕过检查、写回相同内容。
 - **目录拦截**：`write_file` 与 `edit_file` 和 `read_file` 一致，显式拦截 `target.is_dir()` 并返回清晰错误文本（也避免 Windows 上对目录做原子替换时白重试 3×50ms）。
 - **相似行提示门槛**：反向包含（文件行 strip 后是 old_text 首行的子串）仅对长度 ≥4 的行生效，防止 `)`、`}`、`x` 等短行被误报为最近相似行。
@@ -91,7 +95,9 @@
 | 失败场景 | 返回给模型的自愈提示 |
 |---|---|
 | 未找到（`count == 0`） | 告知未找到精确匹配，提示先 `read_file` 核对最新内容；若将 `old_text` 首行做 `strip()` 后能在文件中定位到相近行号，顺手附一句 `Nearest line with similar content: line {N} (check indentation/whitespace)`，引导局部 `read_file(offset=..., limit=...)`。 |
-| 匹配多处（`count > 1`） | 报出匹配次数与具体行号列表（如 `Found 3 matches at lines 18, 64, 102`），提示补充更多前后上下文行使其唯一。 |
+| 匹配多处（`count > 1` 且未开 `replace_all`） | 报出匹配次数与具体行号列表（如 `Found 3 matches at lines 18, 64, 102`），提示补充更多前后上下文行使其唯一，或传 `replace_all=true` 批量替换。 |
+| 本会话未读过目标文件 | 提示先用 `read_file` 查看当前内容，再发起编辑。 |
+| 读后文件被外部修改（指纹不符） | 提示文件已变化，要求重新 `read_file` 刷新后再编辑/重写。 |
 | 无实际改动 / 空目标 | 明确报 `old_text must be non-empty` 或 `new_text is identical to old_text (no change)`。 |
 | 二进制 / 非 UTF-8 | 明确报检测到二进制或非 UTF-8 编码，不猜测编码，提示改用 `bash` 处理。 |
 | 批量 `edits[]` 区间重叠（若后续扩展批量编辑） | 明确指出是 `edits[i]` 与 `edits[j]` 区间重叠，提示合并为一个 edit。 |
