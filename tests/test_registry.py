@@ -282,3 +282,25 @@ def test_truncation_returns_new_result_and_hook_keeps_original(ctx: ToolContext)
     assert original.output_file is None
     assert hook.after[0][1] is original
     assert len(result.content) <= 1000
+
+
+def test_file_fingerprints_are_per_instance(ctx: ToolContext) -> None:
+    target = ctx.workdir / "a.txt"
+    target.write_text("v1", encoding="utf-8")
+    assert ctx.file_state_status(target) == "unseen"
+    ctx.note_file_state(target)
+    assert ctx.file_state_status(target) == "fresh"
+    other = ToolContext(workdir=ctx.workdir, policy=ctx.policy, output_dir=ctx.output_dir)
+    assert other.file_state_status(target) == "unseen"
+    target.write_text("v2 changed", encoding="utf-8")
+    assert ctx.file_state_status(target) == "stale"
+    ctx.note_file_state(target)
+    assert ctx.file_state_status(target) == "fresh"
+
+
+def test_file_fingerprint_keys_are_normalized(ctx: ToolContext) -> None:
+    target = ctx.workdir / "a.txt"
+    target.write_text("v1", encoding="utf-8")
+    (ctx.workdir / "sub").mkdir()
+    ctx.note_file_state(ctx.workdir / "sub" / ".." / "a.txt")
+    assert ctx.file_state_status(target) == "fresh"
