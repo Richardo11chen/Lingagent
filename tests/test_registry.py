@@ -255,7 +255,7 @@ def test_min_tool_output_max_chars_fail_fast(tmp_path: Path) -> None:
     output_dir = tmp_path / "outputs"
     policy = PathPolicy.from_dirs(workdir, output_dir=output_dir)
 
-    for bad in (0, -1, MIN_TOOL_OUTPUT_MAX_CHARS - 1, True):
+    for bad in (0, -1, MIN_TOOL_OUTPUT_MAX_CHARS - 1, True, 1000.5):
         with pytest.raises(ValueError, match="tool_output_max_chars"):
             ToolContext(
                 workdir=workdir,

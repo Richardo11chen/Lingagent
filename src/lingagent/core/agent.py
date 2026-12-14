@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from collections.abc import Callable
 import copy
-import math
 import threading
 import time
 from typing import Any
@@ -34,6 +33,8 @@ from lingagent.core.types import (
     ToolCall,
     ToolResult,
     Usage,
+    require_finite_float,
+    require_int,
 )
 
 
@@ -61,15 +62,6 @@ def _clone_usage(usage: Usage) -> Usage:
 def _format_tokens(count: int) -> str:
     """Format a token count compactly for status lines."""
     return f"{count / 1000:.1f}k" if count >= 1_000 else str(count)
-
-
-def _validate_nonneg_finite_float(name: str, value: float) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
-        raise ValueError(f"{name} must be a finite number >= 0, got {value!r}")
-    result = float(value)
-    if result < 0:
-        raise ValueError(f"{name} must be >= 0, got {value!r}")
-    return result
 
 
 class InMemoryTranscriptStore:
@@ -171,20 +163,13 @@ class AgentLoop:
         retry_base_delay_s: float = 1.0,
         retry_max_delay_s: float = 60.0,
     ) -> None:
-        if isinstance(max_retries, bool) or not isinstance(max_retries, int) or max_retries < 0:
-            raise ValueError(f"max_retries must be an int >= 0, got {max_retries!r}")
-        base_delay = _validate_nonneg_finite_float("retry_base_delay_s", retry_base_delay_s)
-        max_delay = _validate_nonneg_finite_float("retry_max_delay_s", retry_max_delay_s)
-        if max_delay < base_delay:
-            raise ValueError(
-                f"retry_max_delay_s ({max_delay}) must be >= retry_base_delay_s ({base_delay})"
-            )
-        if context_window is not None and (
-            isinstance(context_window, bool)
-            or not isinstance(context_window, int)
-            or context_window < 1
-        ):
-            raise ValueError(f"context_window must be >= 1 or None, got {context_window!r}")
+        max_retries = require_int(max_retries, "max_retries", min_value=0)
+        base_delay = require_finite_float(retry_base_delay_s, "retry_base_delay_s", min_value=0.0)
+        max_delay = require_finite_float(
+            retry_max_delay_s, "retry_max_delay_s", min_value=base_delay
+        )
+        if context_window is not None:
+            context_window = require_int(context_window, "context_window", min_value=1)
 
         self._provider = provider
         self._tools = tools
@@ -350,14 +335,8 @@ class AgentLoop:
                 if attempt >= self._max_retries:
                     raise
 
-                if (
-                    isinstance(exc, RateLimitError)
-                    and exc.retry_after is not None
-                    and not isinstance(exc.retry_after, bool)
-                    and math.isfinite(exc.retry_after)
-                    and exc.retry_after >= 0
-                ):
-                    delay = min(float(exc.retry_after), self._retry_max_delay_s)
+                if isinstance(exc, RateLimitError) and exc.retry_after is not None:
+                    delay = min(exc.retry_after, self._retry_max_delay_s)
                 else:
                     delay = min(
                         self._retry_base_delay_s * (2**attempt),

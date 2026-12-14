@@ -42,6 +42,8 @@ from lingagent.core.types import (
     ToolCall,
     ToolResult,
     Usage,
+    require_finite_float,
+    require_int,
 )
 
 
@@ -317,11 +319,11 @@ def test_other_models_and_profile_defaults() -> None:
 def test_profile_validation_fail_fast() -> None:
     base = {"name": "assisted", "prompt_name": "assisted.md", "enabled_tools": ["bash"]}
 
-    for bad_chars in (0, -1, 999, True):
+    for bad_chars in (0, -1, 999, True, 1000.5):
         with pytest.raises(ValueError, match="tool_output_max_chars"):
             Profile(**base, tool_output_max_chars=bad_chars)  # type: ignore[arg-type]
 
-    for bad_turns in (0, -5, True):
+    for bad_turns in (0, -5, True, 1.5):
         with pytest.raises(ValueError, match="max_turns"):
             Profile(**base, max_turns=bad_turns)  # type: ignore[arg-type]
 
@@ -329,12 +331,62 @@ def test_profile_validation_fail_fast() -> None:
         with pytest.raises(ValueError, match="max_cost_usd"):
             Profile(**base, max_cost_usd=bad_cost)  # type: ignore[arg-type]
 
-    for bad_timeout in (0, -10, True):
+    for bad_timeout in (0, -10, True, 1.5):
         with pytest.raises(ValueError, match="bash_max_timeout_s"):
             Profile(**base, bash_max_timeout_s=bad_timeout)  # type: ignore[arg-type]
 
     zero_cost = Profile(**base, max_cost_usd=0.0, tool_output_max_chars=1_000, bash_max_timeout_s=1)
     assert zero_cost.max_cost_usd == 0.0
+
+
+def test_require_int_and_require_finite_float() -> None:
+    assert require_int(0, "n") == 0
+    assert require_int(-5, "n", min_value=-5, max_value=5) == -5
+    assert require_int(10, "n", min_value=0, max_value=10) == 10
+
+    for bad_int in (True, False, 1.0, 1.5, "1", None):
+        with pytest.raises(ValueError, match="n must be an int"):
+            require_int(bad_int, "n")
+    with pytest.raises(ValueError, match="n must be >= 1"):
+        require_int(0, "n", min_value=1)
+    with pytest.raises(ValueError, match="n must be <= 5"):
+        require_int(6, "n", max_value=5)
+
+    val = require_finite_float(3, "x", min_value=0.0, max_value=3.0)
+    assert isinstance(val, float) and val == 3.0
+    assert require_finite_float(0.0, "x", min_value=0.0) == 0.0
+
+    for bad_float in (
+        True,
+        False,
+        float("nan"),
+        float("inf"),
+        float("-inf"),
+        "1.5",
+        None,
+        10**400,
+    ):
+        with pytest.raises(ValueError, match="x must be a finite number"):
+            require_finite_float(bad_float, "x")
+    with pytest.raises(ValueError, match="x must be >= 0.5"):
+        require_finite_float(0.4, "x", min_value=0.5)
+    with pytest.raises(ValueError, match="x must be <= 2.5"):
+        require_finite_float(2.6, "x", max_value=2.5)
+
+
+def test_rate_limit_error_sanitizes_retry_after() -> None:
+    assert RateLimitError(None, "rl").retry_after is None
+    zero = RateLimitError(0, "rl")
+    assert isinstance(zero.retry_after, float) and zero.retry_after == 0.0
+    two = RateLimitError(2, "rl")
+    assert isinstance(two.retry_after, float) and two.retry_after == 2.0
+    frac = RateLimitError(2.5, "rl")
+    assert isinstance(frac.retry_after, float) and frac.retry_after == 2.5
+
+    for bad in (True, False, float("nan"), float("inf"), float("-inf"), -1, -0.01, "5"):
+        err = RateLimitError(bad, "rl")  # type: ignore[arg-type]
+        assert err.retry_after is None
+        assert err.message == "rl"
 
 
 def test_exception_hierarchy() -> None:

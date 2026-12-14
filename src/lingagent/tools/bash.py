@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from lingagent.core.protocols import ShellBackend, ToolContext
-from lingagent.core.types import CancelledError, ToolResult
+from lingagent.core.types import CancelledError, ToolResult, require_int
 
 _DEFAULT_TIMEOUT_S = 120
 _DEFAULT_MAX_TIMEOUT_S = 600
@@ -40,11 +40,9 @@ class BashTool:
         default_timeout_s: int = _DEFAULT_TIMEOUT_S,
         max_timeout_s: int | None = _DEFAULT_MAX_TIMEOUT_S,
     ) -> None:
-        if isinstance(default_timeout_s, bool) or default_timeout_s < 1:
-            raise ValueError(f"default_timeout_s must be >= 1, got {default_timeout_s}")
+        default_timeout_s = require_int(default_timeout_s, "default_timeout_s", min_value=1)
         if max_timeout_s is not None:
-            if isinstance(max_timeout_s, bool) or max_timeout_s < 1:
-                raise ValueError(f"max_timeout_s must be >= 1 or None, got {max_timeout_s}")
+            max_timeout_s = require_int(max_timeout_s, "max_timeout_s", min_value=1)
             if default_timeout_s > max_timeout_s:
                 raise ValueError(
                     f"default_timeout_s ({default_timeout_s}) must be <= max_timeout_s "

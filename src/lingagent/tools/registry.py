@@ -11,7 +11,7 @@ from typing import Any, Literal
 from lingagent.core.io import PathPolicy, atomic_write_bytes, truncate_middle
 from lingagent.core.protocols import Tool, ToolHook
 from lingagent.core.protocols import ToolContext as CoreToolContext
-from lingagent.core.types import MIN_TOOL_OUTPUT_MAX_CHARS, CancelledError, ToolResult
+from lingagent.core.types import MIN_TOOL_OUTPUT_MAX_CHARS, CancelledError, ToolResult, require_int
 
 _JSON_TYPE_MAP: dict[str, type | tuple[type, ...]] = {
     "string": str,
@@ -42,14 +42,11 @@ class ToolContext:
     _file_states: dict[Path, tuple[int, int]] = field(default_factory=dict, init=False, repr=False)
 
     def __post_init__(self) -> None:
-        if (
-            isinstance(self.tool_output_max_chars, bool)
-            or self.tool_output_max_chars < MIN_TOOL_OUTPUT_MAX_CHARS
-        ):
-            raise ValueError(
-                f"ToolContext.tool_output_max_chars must be >= {MIN_TOOL_OUTPUT_MAX_CHARS}, "
-                f"got {self.tool_output_max_chars}"
-            )
+        self.tool_output_max_chars = require_int(
+            self.tool_output_max_chars,
+            "ToolContext.tool_output_max_chars",
+            min_value=MIN_TOOL_OUTPUT_MAX_CHARS,
+        )
 
     def check_read(self, raw_path: str | Path) -> Path:
         return self.policy.check_read(raw_path)
@@ -117,13 +114,11 @@ class ToolRegistry:
         for tool in tools:
             if tool.name in self._tools:
                 raise ValueError(f"Duplicate tool name: {tool.name}")
-            if tool.max_output_chars is not None and (
-                isinstance(tool.max_output_chars, bool)
-                or tool.max_output_chars < MIN_TOOL_OUTPUT_MAX_CHARS
-            ):
-                raise ValueError(
-                    f"Tool '{tool.name}' max_output_chars must be >= {MIN_TOOL_OUTPUT_MAX_CHARS}, "
-                    f"got {tool.max_output_chars}"
+            if tool.max_output_chars is not None:
+                require_int(
+                    tool.max_output_chars,
+                    f"Tool '{tool.name}' max_output_chars",
+                    min_value=MIN_TOOL_OUTPUT_MAX_CHARS,
                 )
             self._tools[tool.name] = tool
         self._hooks = tuple(hooks)
