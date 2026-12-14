@@ -15,6 +15,9 @@ _UTF8_BOM = b"\xef\xbb\xbf"
 # Reverse containment in the nearest-line hint is only trusted for lines long
 # enough to be meaningful; short lines like ")" or "x" would false-positive.
 _MIN_SIMILAR_LINE_CHARS = 4
+# Single lines longer than this (minified JS, embedded base64) are tail-truncated
+# so one dirty line cannot block the whole page; bash remains the escape hatch.
+_MAX_LINE_CHARS = 2000
 
 
 def _check_cancel(ctx: ToolContext) -> None:
@@ -32,7 +35,9 @@ class ReadFileTool:
     name = "read_file"
     description = (
         "Read a UTF-8 text file with line pagination (default 200 lines, 256 KB per call). "
-        "Returns the requested lines plus a continuation hint when more content exists. "
+        "Each line is prefixed with its line number and a tab; never copy these prefixes "
+        "into edit_file old_text. Single lines over 2000 chars are truncated with a marker. "
+        "Returns a continuation hint when more content exists. "
         "Binary and non-UTF-8 files are rejected; use bash for those."
     )
     parameters: dict[str, Any] = {
@@ -82,20 +87,21 @@ class ReadFileTool:
                     if lineno >= offset + limit:
                         has_more = True  # peeked one extra line; never scan the whole file
                         break
-                    line_bytes = len(line.encode("utf-8"))
+                    body = line.rstrip("\n")
+                    newline = line[len(body) :]
+                    if len(body) > _MAX_LINE_CHARS:
+                        body = (
+                            body[:_MAX_LINE_CHARS]
+                            + f"... [truncated; full line has {len(body)} chars, use bash to view]"
+                        )
+                    # The budget counts rendered bytes (prefix included), so the returned
+                    # page stays within 256 KB; a single rendered line can never exceed it.
+                    rendered = f"{lineno}\t{body}{newline}"
+                    line_bytes = len(rendered.encode("utf-8"))
                     if used_bytes + line_bytes > _READ_BUDGET_BYTES:
-                        if not lines:
-                            return ToolResult(
-                                content=(
-                                    f"Line {offset} alone is {line_bytes} bytes, exceeding the "
-                                    f"256 KB read budget. Use bash to slice it, e.g. "
-                                    f"sed -n '{offset}p' {display} | head -c 1000"
-                                ),
-                                is_error=True,
-                            )
                         budget_hit = True
                         break
-                    lines.append(line)
+                    lines.append(rendered)
                     used_bytes += line_bytes
         except UnicodeDecodeError:
             return ToolResult(
@@ -106,6 +112,7 @@ class ReadFileTool:
                 is_error=True,
             )
         if not lines:
+            ctx.note_file_state(path)
             return ToolResult(
                 content=f"[No lines to show: offset {offset} is beyond end of file.]",
             )
@@ -119,6 +126,7 @@ class ReadFileTool:
         else:
             # Window reached EOF naturally: the last visited line number is the total.
             content += f"\n[Showing lines {offset}-{end} of {last_lineno} (end of file).]"
+        ctx.note_file_state(path)
         return ToolResult(content=content)
 
 
@@ -128,7 +136,9 @@ class WriteFileTool:
     name = "write_file"
     description = (
         "Create a new file or fully rewrite an existing one (UTF-8, atomic write). "
-        "Parent directories are created automatically. Prefer edit_file for partial changes."
+        "Parent directories are created automatically. Existing files must be read with "
+        "read_file first; rewrites are rejected if the file changed since the last read. "
+        "Prefer edit_file for partial changes."
     )
     parameters: dict[str, Any] = {
         "type": "object",
@@ -142,18 +152,33 @@ class WriteFileTool:
 
     def execute(self, args: dict[str, Any], ctx: ToolContext) -> ToolResult:
         target = ctx.check_write(args["path"])
+        display = to_display_path(target, ctx.workdir)
         if target.is_dir():
             return ToolResult(
-                content=(
-                    f"Path is a directory, not a file: {to_display_path(target, ctx.workdir)}"
-                ),
-                is_error=True,
+                content=f"Path is a directory, not a file: {display}", is_error=True
             )
+        if target.exists():
+            status = ctx.file_state_status(target)
+            if status == "unseen":
+                return ToolResult(
+                    content=(
+                        f"File already exists and has not been read: {display}. "
+                        "Use read_file first, or edit_file for partial changes."
+                    ),
+                    is_error=True,
+                )
+            if status == "stale":
+                return ToolResult(
+                    content=(
+                        f"File changed since it was last read: {display}. "
+                        "Use read_file again to refresh before rewriting."
+                    ),
+                    is_error=True,
+                )
         data = args["content"].encode("utf-8")
         atomic_write_bytes(target, data)
-        return ToolResult(
-            content=f"Wrote {len(data)} bytes to {to_display_path(target, ctx.workdir)}"
-        )
+        ctx.note_file_state(target)
+        return ToolResult(content=f"Wrote {len(data)} bytes to {display}")
 
 
 class EditFileTool:
@@ -161,9 +186,12 @@ class EditFileTool:
 
     name = "edit_file"
     description = (
-        "Replace an exact text match in a UTF-8 file. old_text must match exactly once; "
-        "include surrounding context lines to disambiguate. Original line endings (CRLF/LF) "
-        "and UTF-8 BOM are preserved. Binary and non-UTF-8 files are rejected."
+        "Replace an exact text match in a UTF-8 file. old_text must match exactly once "
+        "unless replace_all=true; include surrounding context lines to disambiguate. "
+        "Read the file with read_file first; edits are rejected if the file changed since "
+        "the last read. Never include read_file's line-number prefixes in old_text. "
+        "Original line endings (CRLF/LF) and UTF-8 BOM are preserved. "
+        "Binary and non-UTF-8 files are rejected."
     )
     parameters: dict[str, Any] = {
         "type": "object",
@@ -171,6 +199,10 @@ class EditFileTool:
             "path": {"type": "string", "description": "File path, relative to the workdir."},
             "old_text": {"type": "string", "description": "Exact text to replace; must be unique."},
             "new_text": {"type": "string", "description": "Replacement text."},
+            "replace_all": {
+                "type": "boolean",
+                "description": "Replace every occurrence instead of requiring a unique match.",
+            },
         },
         "required": ["path", "old_text", "new_text"],
     }
@@ -208,6 +240,24 @@ class EditFileTool:
                 ),
                 is_error=True,
             )
+        status = ctx.file_state_status(target)
+        if status == "unseen":
+            return ToolResult(
+                content=(
+                    f"File has not been read in this session: {display}. "
+                    "Use read_file first to see its current content."
+                ),
+                is_error=True,
+            )
+        if status == "stale":
+            return ToolResult(
+                content=(
+                    f"File changed since it was last read: {display}. "
+                    "Use read_file again to refresh before editing."
+                ),
+                is_error=True,
+            )
+        replace_all: bool = args.get("replace_all", False)
         uses_crlf = "\r\n" in text
         normalized = text.replace("\r\n", "\n")
         old_n = old_text.replace("\r\n", "\n")
@@ -241,7 +291,7 @@ class EditFileTool:
                 ),
                 is_error=True,
             )
-        if count > 1:
+        if count > 1 and not replace_all:
             line_numbers: list[str] = []
             start = 0
             while True:
@@ -253,25 +303,27 @@ class EditFileTool:
             return ToolResult(
                 content=(
                     f"Found {count} matches at lines {', '.join(line_numbers)} in {display}. "
-                    "Add more surrounding context lines to make old_text unique."
+                    "Add more surrounding context lines to make old_text unique, "
+                    "or pass replace_all=true to replace every occurrence."
                 ),
                 is_error=True,
             )
-        idx = normalized.index(old_n)
-        start_line = normalized[:idx].count("\n") + 1
-        replaced = normalized.replace(old_n, new_n, 1)
+        old_lines = max(len(old_n.splitlines()), 1)
+        new_lines = len(new_n.splitlines())
+        if replace_all:
+            replaced = normalized.replace(old_n, new_n)
+            summary = f"{count} occurrences replaced ({old_lines} -> {new_lines} lines each)"
+        else:
+            idx = normalized.index(old_n)
+            start_line = normalized[:idx].count("\n") + 1
+            replaced = normalized.replace(old_n, new_n, 1)
+            end_line = start_line + old_lines - 1
+            summary = f"lines {start_line}-{end_line} replaced ({old_lines} -> {new_lines} lines)"
         if uses_crlf:
             replaced = replaced.replace("\n", "\r\n")
         data = replaced.encode("utf-8")
         if has_bom:
             data = _UTF8_BOM + data
         atomic_write_bytes(target, data)
-        old_lines = max(len(old_n.splitlines()), 1)
-        new_lines = len(new_n.splitlines())
-        end_line = start_line + old_lines - 1
-        return ToolResult(
-            content=(
-                f"Edited {display}: lines {start_line}-{end_line} replaced "
-                f"({old_lines} -> {new_lines} lines)."
-            )
-        )
+        ctx.note_file_state(target)
+        return ToolResult(content=f"Edited {display}: {summary}.")
