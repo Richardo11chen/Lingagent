@@ -344,3 +344,16 @@ def test_posix_backend_runs_with_custom_bash_path(tmp_path: Path) -> None:
     )
     assert result.exit_code == 0
     assert "custom-ok" in result.output_preview
+
+
+def test_output_limit_kills_runaway_command(
+    backend: ShellBackend, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(shell_mod, "_MAX_OUTPUT_BYTES", 1024 * 1024)
+    result = _run(backend, "yes", tmp_path, timeout_s=30)
+    assert result.output_limit_exceeded
+    assert not result.timed_out
+    assert not result.cancelled
+    assert result.exit_code != 0
+    assert result.elapsed_s < 10
+    assert result.total_bytes > 1024 * 1024

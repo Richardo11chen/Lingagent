@@ -9,7 +9,7 @@ from typing import Any
 import pytest
 
 from lingagent.core.io import PathPolicy
-from lingagent.core.types import CancelledError, ShellRunResult
+from lingagent.core.types import CancelledError, ShellRunResult, ToolResult
 from lingagent.tools.bash import BashTool
 from lingagent.tools.registry import ToolContext, ToolRegistry
 from lingagent.tools.shell import ShellBackendError, create_shell_backend
@@ -23,12 +23,14 @@ class FakeBackend:
         preview: str = "ok",
         timed_out: bool = False,
         cancelled: bool = False,
+        output_limit_exceeded: bool = False,
     ) -> None:
         self.os_name = os_name
         self.exit_code = exit_code
         self.preview = preview
         self.timed_out = timed_out
         self.cancelled = cancelled
+        self.output_limit_exceeded = output_limit_exceeded
         self.calls: list[dict[str, Any]] = []
 
     def run(
@@ -60,6 +62,7 @@ class FakeBackend:
             output_preview=self.preview,
             timed_out=self.timed_out,
             cancelled=self.cancelled,
+            output_limit_exceeded=self.output_limit_exceeded,
         )
 
 
@@ -203,3 +206,20 @@ def test_real_backend_smoke(ctx: ToolContext) -> None:
     result = registry.dispatch("bash", {"command": "echo smoke-ok"}, ctx)
     assert not result.is_error
     assert "smoke-ok" in result.content
+
+
+def test_output_limit_result_is_error_text(ctx: ToolContext) -> None:
+    tool = BashTool(FakeBackend(exit_code=137, preview="spam", output_limit_exceeded=True))
+    result = tool.execute({"command": "yes"}, ctx)
+    assert result.is_error
+    assert "exceeded the size limit" in result.content
+    assert "head or tail" in result.content
+    assert result.output_file is not None
+
+
+def test_output_limit_does_not_raise_cancelled(ctx: ToolContext) -> None:
+    tool = BashTool(FakeBackend(exit_code=137, output_limit_exceeded=True))
+    result = tool.execute({"command": "yes"}, ctx)
+    assert isinstance(result, ToolResult)
+    assert result.is_error
+    assert "timed out" not in result.content

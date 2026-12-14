@@ -115,6 +115,10 @@
   - 双平台注入 headless 环境变量并强制覆盖用户值：`GIT_TERMINAL_PROMPT=0`、`GCM_INTERACTIVE=never`、`PAGER=cat`、`GIT_PAGER=cat`、`NO_COLOR=1`、`TERM=dumb`。原因是 git/ssh/凭据管理器会绕过 `stdin=DEVNULL` 直接开 `/dev/tty` 或弹桌面认证框，分页器会等待按键；注入后这类命令立即报错而不是挂死到超时，模型可以自愈。
   - 预览清洗只作用于返回模型的文本：剥离 ANSI 转义序列（CSI / OSC / 双字符转义），被 `\r` 进度条覆写的行只保留最后一个非空片段，过滤残余 C0 控制字符与 DEL（保留 `\n` 和 `\t`）。磁盘上的完整日志逐字节保留，保证无损追踪。
   - `PosixShellBackend` 在构造期校验 bash 存在且可执行（默认 `/bin/bash`，新增可选 `bash_path` 参数供显式指定，如 Alpine 的 `/usr/bin/bash`），缺失抛 `ShellBackendError` 并附安装指引，不再拖到首次执行才报 `FileNotFoundError`。`-lc` 登录 shell 形态保持不变，它的取舍属于第二批（见 issue #12）。
+- **Review 修复与磁盘上限（2026-12-14，PR #17）**：
+  - ANSI 正则按 ECMA-48 收紧：CSI 参数字节集扩为 `0x30–0x3F`（覆盖真彩色冒号写法 `38:2::r:g:b` 与私有前缀 `<=>`），Fe 双字符转义类明确排除 `[`（CSI）与 `]`（OSC），并覆盖字符集切换序列（如 `ESC ( B`）。
+  - headless 名单补充 `SSH_ASKPASS_REQUIRE=never`（OpenSSH 8.4+），堵住 ssh 调 askpass 助手弹框的路径；注释措辞相应收敛。
+  - **磁盘写上限**：轮询循环每 tick 检查输出文件大小，超过 100 MB（模块常量 `_MAX_OUTPUT_BYTES`）即杀进程树并置 `ShellRunResult.output_limit_exceeded`。这是独立新标志而非复用现有字段：复用 `cancelled` 会被 BashTool 转为 `CancelledError` 误杀整轮循环，复用 `timed_out` 会误导模型调大超时重试再写爆。`BashTool` 对该标志返回专门的自愈错误（报出已写字节数，建议管道接 head/tail 收窄输出）。检查优先级：取消 > 磁盘超限 > 超时。
 - **Review 修复补记（2026-12-13，PR #3）**：
   - 轮询期间若发生 `KeyboardInterrupt` 等异常，先杀进程树再向上抛出，不允许子进程泄漏；taskkill 带 5 秒超时，失败降级 `proc.kill()`；杀树后的 `wait()` 也有 5 秒上限，超时再补一次 kill。
   - `bash_path=` 显式传入时同样做 `is_file()` 与 WSL 校验；bash.exe 可能位于 `<root>/bin` 或 `<root>/usr/bin`，`usr/bin` 按实际位置推导，避免拼出 `usr/usr/bin`。

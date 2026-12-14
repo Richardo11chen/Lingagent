@@ -15,6 +15,9 @@ from lingagent.core.types import LingAgentError, ShellRunResult
 
 _POLL_INTERVAL_S = 0.2
 _PREVIEW_EDGE_BYTES = 2 * 1024 * 1024
+# Runaway-output guard: a command like `yes` could fill the disk long before its
+# timeout; the polling loop kills the tree once the output file passes this cap.
+_MAX_OUTPUT_BYTES = 100 * 1024 * 1024
 
 # Headless guardrails: git/credential managers may bypass stdin=DEVNULL and open
 # /dev/tty or pop a desktop auth dialog, ssh may invoke an askpass helper, and
@@ -191,6 +194,7 @@ def _run_shell(
     start = time.monotonic()
     timed_out = False
     cancelled = False
+    output_limit_exceeded = False
     with output_file.open("wb") as out:
         if os.name == "nt":
             proc = subprocess.Popen(
@@ -221,6 +225,8 @@ def _run_shell(
                 except subprocess.TimeoutExpired:
                     if cancel is not None and cancel.is_set():
                         cancelled = True
+                    elif output_file.stat().st_size > _MAX_OUTPUT_BYTES:
+                        output_limit_exceeded = True
                     elif time.monotonic() >= deadline:
                         timed_out = True
                     else:
@@ -240,6 +246,7 @@ def _run_shell(
         output_preview=_read_preview(output_file, total_bytes),
         timed_out=timed_out,
         cancelled=cancelled,
+        output_limit_exceeded=output_limit_exceeded,
         elapsed_s=time.monotonic() - start,
         total_bytes=total_bytes,
     )
