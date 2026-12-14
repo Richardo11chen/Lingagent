@@ -380,12 +380,17 @@ def test_constructor_and_pricing_validation() -> None:
         _provider(handler, api_key="")
     with pytest.raises(ValueError):
         _provider(handler, model="")
-    with pytest.raises(ValueError):
-        _provider(handler, timeout_s=0)
+    for bad_timeout in (0, -1.0, True, float("nan"), float("inf")):
+        with pytest.raises(ValueError):
+            _provider(handler, timeout_s=bad_timeout)
     with pytest.raises(ValueError):
         Pricing(input_per_mtok=-1.0, output_per_mtok=1.0)
     with pytest.raises(ValueError):
         Pricing(input_per_mtok=True, output_per_mtok=1.0)
+    with pytest.raises(ValueError):
+        Pricing(input_per_mtok=float("nan"), output_per_mtok=1.0)
+    with pytest.raises(ValueError):
+        Pricing(input_per_mtok=1.0, output_per_mtok=1.0, cached_input_per_mtok=float("inf"))
 
 
 def test_registry_register_create_and_fail_fast() -> None:
@@ -494,7 +499,7 @@ def test_malformed_usage_fields_parse_to_zero() -> None:
 
 
 def test_cost_nan_or_negative_rejected() -> None:
-    for bad_cost in (float("nan"), -1.0):
+    for bad_cost in (float("nan"), float("inf"), True, -1.0):
         usage = {"prompt_tokens": 1000, "completion_tokens": 500, "cost": bad_cost}
         body = {
             "choices": [

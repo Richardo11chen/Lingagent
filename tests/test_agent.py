@@ -1201,7 +1201,7 @@ def test_constructor_validation_and_ast_import_boundary(tmp_path: Path) -> None:
             system_prompt="SYS",
         )
 
-    for bad_retries in (-1, True):
+    for bad_retries in (-1, True, 1.5):
         with pytest.raises(ValueError, match="max_retries"):
             AgentLoop(
                 provider=provider,
@@ -1234,7 +1234,7 @@ def test_constructor_validation_and_ast_import_boundary(tmp_path: Path) -> None:
             retry_max_delay_s=2.0,
         )
 
-    for bad_win in (0, -100, True):
+    for bad_win in (0, -100, True, 1.5):
         with pytest.raises(ValueError, match="context_window"):
             AgentLoop(
                 provider=provider,

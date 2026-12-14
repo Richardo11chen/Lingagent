@@ -19,6 +19,46 @@ _STANDARD_MESSAGE_KEYS: frozenset[str] = frozenset(
 )
 
 
+def require_int(
+    value: object,
+    name: str,
+    *,
+    min_value: int | None = None,
+    max_value: int | None = None,
+) -> int:
+    """Validate that value is an int (excluding bool) within optional inclusive bounds."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"{name} must be an int, got {value!r}")
+    if min_value is not None and value < min_value:
+        raise ValueError(f"{name} must be >= {min_value}, got {value!r}")
+    if max_value is not None and value > max_value:
+        raise ValueError(f"{name} must be <= {max_value}, got {value!r}")
+    return value
+
+
+def require_finite_float(
+    value: object,
+    name: str,
+    *,
+    min_value: float | None = None,
+    max_value: float | None = None,
+) -> float:
+    """Validate that value is a finite real number (excluding bool) within optional bounds."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} must be a finite number, got {value!r}")
+    try:
+        result = float(value)
+    except OverflowError as exc:
+        raise ValueError(f"{name} must be a finite number, got {value!r}") from exc
+    if not math.isfinite(result):
+        raise ValueError(f"{name} must be a finite number, got {value!r}")
+    if min_value is not None and result < min_value:
+        raise ValueError(f"{name} must be >= {min_value}, got {value!r}")
+    if max_value is not None and result > max_value:
+        raise ValueError(f"{name} must be <= {max_value}, got {value!r}")
+    return result
+
+
 class LingAgentError(Exception):
     """Base exception for all lingagent errors."""
 
@@ -36,7 +76,15 @@ class RateLimitError(ProviderError):
 
     def __init__(self, retry_after: float | None, message: str = "") -> None:
         super().__init__(message)
-        self.retry_after = retry_after
+        if retry_after is None:
+            self.retry_after: float | None = None
+        else:
+            try:
+                self.retry_after = require_finite_float(
+                    retry_after, "retry_after", min_value=0.0
+                )
+            except ValueError:
+                self.retry_after = None
         self.message = message
 
 
@@ -330,28 +378,17 @@ class Profile:
     bash_max_timeout_s: int | None = 600
 
     def __post_init__(self) -> None:
-        if (
-            isinstance(self.tool_output_max_chars, bool)
-            or self.tool_output_max_chars < MIN_TOOL_OUTPUT_MAX_CHARS
-        ):
-            raise ValueError(
-                f"Profile.tool_output_max_chars must be >= {MIN_TOOL_OUTPUT_MAX_CHARS}, "
-                f"got {self.tool_output_max_chars}"
+        self.tool_output_max_chars = require_int(
+            self.tool_output_max_chars,
+            "Profile.tool_output_max_chars",
+            min_value=MIN_TOOL_OUTPUT_MAX_CHARS,
+        )
+        self.max_turns = require_int(self.max_turns, "Profile.max_turns", min_value=1)
+        if self.max_cost_usd is not None:
+            self.max_cost_usd = require_finite_float(
+                self.max_cost_usd, "Profile.max_cost_usd", min_value=0.0
             )
-        if isinstance(self.max_turns, bool) or self.max_turns < 1:
-            raise ValueError(f"Profile.max_turns must be >= 1, got {self.max_turns}")
-        if self.max_cost_usd is not None and (
-            isinstance(self.max_cost_usd, bool)
-            or not math.isfinite(self.max_cost_usd)
-            or self.max_cost_usd < 0
-        ):
-            raise ValueError(
-                "Profile.max_cost_usd must be a finite number >= 0 or None, "
-                f"got {self.max_cost_usd}"
-            )
-        if self.bash_max_timeout_s is not None and (
-            isinstance(self.bash_max_timeout_s, bool) or self.bash_max_timeout_s < 1
-        ):
-            raise ValueError(
-                f"Profile.bash_max_timeout_s must be >= 1 or None, got {self.bash_max_timeout_s}"
+        if self.bash_max_timeout_s is not None:
+            self.bash_max_timeout_s = require_int(
+                self.bash_max_timeout_s, "Profile.bash_max_timeout_s", min_value=1
             )

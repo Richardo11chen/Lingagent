@@ -25,6 +25,7 @@ from lingagent.core.types import (
     ProviderRequestError,
     RateLimitError,
     Usage,
+    require_finite_float,
 )
 
 # 400/422 bodies carry either context-overflow or transcript-structure errors;
@@ -51,12 +52,12 @@ class Pricing:
     cached_input_per_mtok: float | None = None
 
     def __post_init__(self) -> None:
-        for field_name in ("input_per_mtok", "output_per_mtok", "cached_input_per_mtok"):
-            value = getattr(self, field_name)
-            if value is None:
-                continue
-            if isinstance(value, bool) or not math.isfinite(value) or value < 0:
-                raise ValueError(f"Pricing.{field_name} must be a finite number >= 0 or None")
+        require_finite_float(self.input_per_mtok, "Pricing.input_per_mtok", min_value=0.0)
+        require_finite_float(self.output_per_mtok, "Pricing.output_per_mtok", min_value=0.0)
+        if self.cached_input_per_mtok is not None:
+            require_finite_float(
+                self.cached_input_per_mtok, "Pricing.cached_input_per_mtok", min_value=0.0
+            )
 
 
 class OpenAIChatProvider:
@@ -85,14 +86,15 @@ class OpenAIChatProvider:
             raise ValueError("model must be a non-empty string")
         if not base_url.startswith(("http://", "https://")):
             raise ValueError(f"base_url must start with http:// or https://, got {base_url!r}")
-        if isinstance(timeout_s, bool) or not math.isfinite(timeout_s) or timeout_s <= 0:
-            raise ValueError(f"timeout_s must be a finite number > 0, got {timeout_s}")
+        timeout = require_finite_float(timeout_s, "timeout_s")
+        if timeout <= 0:
+            raise ValueError(f"timeout_s must be > 0, got {timeout_s!r}")
         self.name = name
         self._vendor = vendor if vendor is not None else name
         self._model = model
         self._pricing = pricing
         self._client = httpx.Client(
-            base_url=base_url, timeout=timeout_s, transport=transport
+            base_url=base_url, timeout=timeout, transport=transport
         )
         self._api_key = api_key
 
@@ -232,11 +234,10 @@ def _safe_token_count(value: Any) -> int:
     Usage is accounting side-channel; one malformed field must not discard an
     otherwise valid response. Cost is stricter (see _parse_usage).
     """
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
+    try:
+        return int(require_finite_float(value, "token_count", min_value=0.0))
+    except ValueError:
         return 0
-    if not math.isfinite(value) or value < 0:
-        return 0
-    return int(value)
 
 
 def _parse_usage(raw: Any, pricing: Pricing | None) -> Usage:
@@ -258,14 +259,12 @@ def _parse_usage(raw: Any, pricing: Pricing | None) -> Usage:
     reported_cost = raw.get("cost")  # e.g. OpenRouter includes it in the response
     # NaN/negative cost would poison the loop's budget ledger (NaN comparisons
     # are always False, silently disabling max_cost_usd), so reject strictly.
-    if (
-        isinstance(reported_cost, (int, float))
-        and not isinstance(reported_cost, bool)
-        and math.isfinite(reported_cost)
-        and reported_cost >= 0
-    ):
-        usage.cost_usd = float(reported_cost)
-    elif pricing is not None:
+    if reported_cost is not None:
+        try:
+            usage.cost_usd = require_finite_float(reported_cost, "usage.cost", min_value=0.0)
+        except ValueError:
+            usage.cost_usd = None
+    if usage.cost_usd is None and pricing is not None:
         cached_price = (
             pricing.cached_input_per_mtok
             if pricing.cached_input_per_mtok is not None

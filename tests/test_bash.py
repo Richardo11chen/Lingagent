@@ -130,9 +130,11 @@ def test_bash_tool_init_validation_and_instance_isolation() -> None:
     for kwargs in (
         {"default_timeout_s": 0},
         {"default_timeout_s": True},
+        {"default_timeout_s": 1.5},
         {"max_timeout_s": 0},
         {"max_timeout_s": -1},
         {"max_timeout_s": True},
+        {"max_timeout_s": 1.5},
         {"default_timeout_s": 200, "max_timeout_s": 100},
     ):
         with pytest.raises(ValueError):

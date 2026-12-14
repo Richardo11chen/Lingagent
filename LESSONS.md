@@ -44,12 +44,14 @@
 - **准则 / 防呆做法**：平台分支逻辑通过显式参数（如 `is_windows: bool | None`）或条件跳过（`skipif`）验证，不改 `os.name`；涉及 `mtime_ns` 的等长覆写测试，写后用 `os.utime(..., ns=(atime_ns, before_mtime_ns + 1_000_000))` 显式推进时间戳。
 - **参考**：`tests/test_io.py`、`tests/test_fs.py` / PR #16
 
-### [跨阶段通用 · 数值校验 · core/types.py & providers/] Python 数值配置与外部计费字段必须同时拦截 `bool`、`NaN` 与 `inf`
+### [跨阶段通用 · 数值校验 · core/types.py & providers/] 数值配置与外部字段统一经校验原语拦截 `bool`、`NaN` 与 `inf`，避免到处打补丁
 
-- **触发场景**：配置类 `__post_init__` 或外部响应费用（`usage.cost`）接入时，传入 `True`/`False`、`float("nan")`、`float("inf")` 或负值。
-- **根因**：Python 中 `bool` 是 `int` 子类（`isinstance(True, int)` 为 `True`），且 `NaN` 参与 `< 0` 比较恒为 `False`，若漏检会污染 `total_cost_usd` 并使 `max_cost_usd` 预算熔断失效。
-- **准则 / 防呆做法**：所有数值配置与外部计费解析统一按“拒 `bool` → `math.isfinite(val)` → 范围边界（如 `>= 0` 或 `> 0`）”三段式校验。
-- **参考**：`src/lingagent/core/types.py`、`src/lingagent/tools/registry.py`、`src/lingagent/providers/openai_chat.py` / PR #14、PR #18
+- **触发场景**：配置类 `__post_init__`、构造器或外部响应费用（`usage.cost`）接入时，传入 `True`/`False`、`float("nan")`、`float("inf")`、非 `int` 浮点或负值；随着模块增多，各处散落手写 `isinstance(..., bool)` 补丁，易漏检且维护成本高。
+- **根因**：Python 中 `bool` 是 `int` 子类（`isinstance(True, int)` 为 `True`，且 PEP 484 下 `pyright` 默认不拦截 `bool -> int`），`NaN` 参与 `< 0` 比较恒为 `False`，若漏检会污染 `total_cost_usd` 并使 `max_cost_usd` 预算熔断失效。
+- **准则 / 防呆做法**：
+  1. 所有数值配置与外部数值解析统一按“拒 `bool` → 严格类型检查 → `math.isfinite(val)` → 范围边界”校验，**统一复用 `core/types.py` 中的 `require_int` / `require_finite_float`，不再在各模块散落手写 `isinstance(..., bool)`**；
+  2. 遵循“入口严防，内部信任”（Parse, don't validate）：在 LLM 工具参数、Provider 响应解析、配置文件及公开对象构造边界做一次严格校验；异常类可选元数据（如 `RateLimitError.retry_after`）在构造期做无异常清洗降级为 `None`，避免错误路径二次抛错击穿调用方。
+- **参考**：`src/lingagent/core/types.py`、`src/lingagent/core/agent.py`、`src/lingagent/tools/registry.py`、`src/lingagent/providers/openai_chat.py` / PR #14、PR #18
 
 ### [跨阶段通用 · 协作与编码 · GitHub & 文本规范] 源码统一 UTF-8（无 BOM）+ LF + 末尾换行；Issue 中勿用 `#数字` 作条目序号
 
