@@ -5,12 +5,16 @@ from __future__ import annotations
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from email.utils import format_datetime
+import json
+from pathlib import Path
 import threading
 from typing import Any
 
 import httpx
 import pytest
 
+from lingagent.core.agent import AgentLoop
+from lingagent.core.io import PathPolicy
 from lingagent.core.protocols import Provider
 from lingagent.core.types import (
     AuthError,
@@ -18,6 +22,7 @@ from lingagent.core.types import (
     ContextOverflowError,
     InvalidTranscriptError,
     Message,
+    Profile,
     ProviderRequestError,
     RateLimitError,
 )
@@ -27,6 +32,7 @@ from lingagent.providers import (
     ProviderRegistry,
     default_provider_registry,
 )
+from lingagent.tools.registry import ToolContext, ToolRegistry
 
 Handler = Callable[[httpx.Request], httpx.Response]
 
@@ -106,8 +112,6 @@ def test_wire_body_system_first_and_tools_only_when_present() -> None:
     seen: list[dict[str, Any]] = []
 
     def handler(req: httpx.Request) -> httpx.Response:
-        import json
-
         seen.append(json.loads(req.content))
         return _ok_response({"role": "assistant", "content": "ok"})
 
@@ -135,8 +139,6 @@ def test_outbound_raw_extra_only_unpacks_matching_vendor() -> None:
     seen: list[dict[str, Any]] = []
 
     def handler(req: httpx.Request) -> httpx.Response:
-        import json
-
         seen.append(json.loads(req.content))
         return _ok_response({"role": "assistant", "content": "ok"})
 
@@ -169,8 +171,6 @@ def test_multi_instance_independence() -> None:
     seen: list[str] = []
 
     def handler(req: httpx.Request) -> httpx.Response:
-        import json
-
         seen.append(json.loads(req.content)["model"])
         return _ok_response({"role": "assistant", "content": "ok"})
 
@@ -190,8 +190,6 @@ def test_on_wire_request_receives_exact_body() -> None:
     sent: list[dict[str, Any]] = []
 
     def handler(req: httpx.Request) -> httpx.Response:
-        import json
-
         sent.append(json.loads(req.content))
         return _ok_response({"role": "assistant", "content": "ok"})
 
@@ -419,3 +417,177 @@ def test_default_registry_presets() -> None:
     assert compat.name == "openai-compatible"
     fresh = default_provider_registry()
     assert fresh is not registry  # no shared global instance
+
+
+def test_request_url_and_authorization_header() -> None:
+    seen: list[httpx.Request] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        seen.append(req)
+        return _ok_response({"role": "assistant", "content": "ok"})
+
+    provider = _provider(handler)
+    _chat(provider)
+    assert str(seen[0].url) == "https://api.test/v1/chat/completions"
+    assert seen[0].headers["Authorization"] == "Bearer sk-test"
+
+
+def test_non_json_response_bodies() -> None:
+    provider = _provider(lambda req: httpx.Response(200, text="<html>oops</html>"))
+    with pytest.raises(ProviderRequestError) as exc:
+        _chat(provider)
+    assert not exc.value.retryable
+    # Error paths must survive a non-JSON error body too.
+    provider = _provider(lambda req: httpx.Response(502, text="<html>bad gateway</html>"))
+    with pytest.raises(ProviderRequestError) as exc:
+        _chat(provider)
+    assert exc.value.status == 502 and exc.value.retryable
+
+
+def test_overflow_keywords_gated_by_status_code() -> None:
+    # Gateway bodies may coincidentally contain overflow keywords; only 400/422
+    # (or 413) may classify as ContextOverflowError.
+    provider = _provider(lambda req: _error_response(500, "token limit reached upstream"))
+    with pytest.raises(ProviderRequestError) as exc:
+        _chat(provider)
+    assert exc.value.retryable
+    provider = _provider(lambda req: _error_response(404, "string too long"))
+    with pytest.raises(ProviderRequestError) as exc:
+        _chat(provider)
+    assert not exc.value.retryable
+
+
+def test_proxy_error_retryable_and_http_error_sealed() -> None:
+    def proxy_handler(req: httpx.Request) -> httpx.Response:
+        raise httpx.ProxyError("proxy down")
+
+    provider = _provider(proxy_handler)
+    with pytest.raises(ProviderRequestError) as exc:
+        _chat(provider)
+    assert exc.value.status is None and exc.value.retryable
+
+    # DecodingError is not in the enumerated retryable groups; the httpx.HTTPError
+    # catch-all must still convert it instead of leaking past the contract.
+    provider = _provider(
+        lambda req: httpx.Response(200, headers={"Content-Encoding": "gzip"}, content=b"junk")
+    )
+    with pytest.raises(ProviderRequestError) as exc:
+        _chat(provider)
+    assert not exc.value.retryable
+
+
+def test_malformed_usage_fields_parse_to_zero() -> None:
+    usage = {
+        "prompt_tokens": "N/A",
+        "completion_tokens": {},
+        "total_tokens": None,
+        "prompt_tokens_details": {"cached_tokens": "x"},
+    }
+    provider = _provider(
+        lambda req: _ok_response({"role": "assistant", "content": "ok"}, usage)
+    )
+    result = _chat(provider)
+    assert result.usage.prompt_tokens == 0
+    assert result.usage.completion_tokens == 0
+    assert result.usage.cached_tokens == 0
+    assert result.message.content == "ok"  # response itself stays usable
+
+
+def test_cost_nan_or_negative_rejected() -> None:
+    for bad_cost in (float("nan"), -1.0):
+        usage = {"prompt_tokens": 1000, "completion_tokens": 500, "cost": bad_cost}
+        body = {
+            "choices": [
+                {"message": {"role": "assistant", "content": "x"}, "finish_reason": "stop"}
+            ],
+            "usage": usage,
+        }
+        # httpx's json= encoder rejects NaN; stdlib dumps emits it, which is
+        # exactly the malformed-upstream scenario under test.
+        response = httpx.Response(
+            200, content=json.dumps(body), headers={"Content-Type": "application/json"}
+        )
+        provider = _provider(
+            lambda req, r=response: r,
+            pricing=Pricing(input_per_mtok=3.0, output_per_mtok=15.0),
+        )
+        expected = (1000 * 3.0 + 500 * 15.0) / 1_000_000
+        assert _chat(provider).usage.cost_usd == pytest.approx(expected)
+        provider = _provider(lambda req, r=response: r)
+        assert _chat(provider).usage.cost_usd is None
+
+
+def test_total_tokens_fallback_and_cached_clamp() -> None:
+    usage = {
+        "prompt_tokens": 100,
+        "completion_tokens": 40,
+        "prompt_tokens_details": {"cached_tokens": 500},
+    }
+    provider = _provider(
+        lambda req: _ok_response({"role": "assistant", "content": "x"}, usage)
+    )
+    result = _chat(provider)
+    assert result.usage.total_tokens == 140  # omitted total -> prompt + completion
+    assert result.usage.cached_tokens == 100  # clamped to prompt_tokens
+
+
+def test_retry_after_naive_date_assumed_utc() -> None:
+    future = datetime.now(UTC) + timedelta(seconds=60)
+    asctime = future.strftime("%a %b %d %H:%M:%S %Y")  # legacy tz-less format
+    provider = _provider(
+        lambda req: _error_response(429, "slow", headers={"Retry-After": asctime})
+    )
+    with pytest.raises(RateLimitError) as exc:
+        _chat(provider)
+    assert exc.value.retry_after is not None and 0 < exc.value.retry_after <= 60
+
+
+def test_registry_preset_name_override() -> None:
+    registry = default_provider_registry()
+    provider = registry.create(
+        "openai-compatible", api_key="sk-x", model="m", name="deepseek", vendor="deepseek"
+    )
+    assert provider.name == "deepseek"
+
+
+def test_base_url_validation() -> None:
+    def handler(req: httpx.Request) -> httpx.Response:
+        return _ok_response({"role": "assistant", "content": "x"})
+
+    for bad_url in ("", "ftp://api.test", "api.test/v1"):
+        with pytest.raises(ValueError, match="base_url"):
+            _provider(handler, base_url=bad_url)
+
+
+def test_context_manager_closes_client() -> None:
+    with _provider(lambda req: _ok_response({"role": "assistant", "content": "ok"})) as p:
+        assert _chat(p).message.content == "ok"
+    assert p._client.is_closed
+
+
+def test_agent_loop_with_real_provider(tmp_path: Path) -> None:
+    # Line A + line B assembly smoke: real AgentLoop over a MockTransport provider.
+    usage = {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
+    provider = _provider(
+        lambda req: _ok_response({"role": "assistant", "content": "All done."}, usage)
+    )
+    workdir = tmp_path / "w"
+    workdir.mkdir()
+    output_dir = tmp_path / "outputs"
+    policy = PathPolicy.from_dirs(workdir, output_dir=output_dir)
+    ctx = ToolContext(workdir=workdir, policy=policy, output_dir=output_dir)
+    profile = Profile(
+        name="assisted", prompt_name="assisted.md", enabled_tools=[], enable_status_line=False
+    )
+    agent = AgentLoop(
+        provider=provider,
+        tools=ToolRegistry([]),
+        tool_ctx=ctx,
+        profile=profile,
+        system_prompt="SYS",
+    )
+    result = agent.run("Hello")
+    assert result.status == "completed"
+    assert result.final_text == "All done."
+    assert result.usage.total_tokens == 15
+    provider.close()

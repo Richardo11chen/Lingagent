@@ -27,8 +27,12 @@ class ProviderRegistry:
             raise ValueError(f"Duplicate provider name: {name}")
         self._factories[name] = factory
 
-    def create(self, name: str, **kwargs: Any) -> Provider:
-        """Instantiate a registered provider; unknown names fail fast."""
+    def create(self, name: str, /, **kwargs: Any) -> Provider:
+        """Instantiate a registered provider; unknown names fail fast.
+
+        The registry name is positional-only so kwargs can carry a provider
+        kwarg also called ``name`` (e.g. overriding a preset's display name).
+        """
         factory = self._factories.get(name)
         if factory is None:
             available = ", ".join(sorted(self._factories)) or "(none)"
@@ -46,6 +50,7 @@ def default_provider_registry() -> ProviderRegistry:
     registry.register("openai", OpenAIChatProvider)
     registry.register(
         "openai-compatible",
-        lambda **kwargs: OpenAIChatProvider(name="openai-compatible", **kwargs),
+        # Dict merge lets callers override the preset name without a kwarg clash.
+        lambda **kwargs: OpenAIChatProvider(**{"name": "openai-compatible", **kwargs}),
     )
     return registry

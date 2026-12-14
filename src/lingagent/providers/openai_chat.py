@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import UTC
 from email.utils import parsedate_to_datetime
 import math
 import re
@@ -82,6 +83,8 @@ class OpenAIChatProvider:
             raise ValueError("api_key must be a non-empty string")
         if not model:
             raise ValueError("model must be a non-empty string")
+        if not base_url.startswith(("http://", "https://")):
+            raise ValueError(f"base_url must start with http:// or https://, got {base_url!r}")
         if isinstance(timeout_s, bool) or not math.isfinite(timeout_s) or timeout_s <= 0:
             raise ValueError(f"timeout_s must be a finite number > 0, got {timeout_s}")
         self.name = name
@@ -96,6 +99,12 @@ class OpenAIChatProvider:
     def close(self) -> None:
         """Release the underlying HTTP connection pool."""
         self._client.close()
+
+    def __enter__(self) -> OpenAIChatProvider:
+        return self
+
+    def __exit__(self, *exc_info: object) -> None:
+        self.close()
 
     def chat(
         self,
@@ -131,8 +140,12 @@ class OpenAIChatProvider:
             )
         except httpx.TimeoutException as exc:
             raise ProviderRequestError(None, True, f"Request timed out: {exc}") from exc
-        except (httpx.NetworkError, httpx.RemoteProtocolError) as exc:
+        except (httpx.NetworkError, httpx.RemoteProtocolError, httpx.ProxyError) as exc:
             raise ProviderRequestError(None, True, f"Network error: {exc}") from exc
+        except httpx.HTTPError as exc:
+            # Seal the boundary by base class: DecodingError, TooManyRedirects,
+            # LocalProtocolError, ... must never escape the ProviderError contract.
+            raise ProviderRequestError(None, False, f"HTTP client error: {exc}") from exc
         if response.status_code != 200:
             raise self._translate_error(response)
         try:
@@ -157,7 +170,7 @@ class OpenAIChatProvider:
             return AuthError(message)
         if status == 429:
             return RateLimitError(_parse_retry_after(response.headers.get("Retry-After")), message)
-        if status == 413 or _OVERFLOW_RE.search(haystack):
+        if status == 413 or (status in (400, 422) and _OVERFLOW_RE.search(haystack)):
             return ContextOverflowError(message)
         if status in (400, 422) and _TRANSCRIPT_RE.search(haystack):
             return InvalidTranscriptError(message)
@@ -201,29 +214,56 @@ def _parse_retry_after(value: str | None) -> float | None:
         seconds = float(value)
     except ValueError:
         try:
-            seconds = parsedate_to_datetime(value).timestamp() - time.time()
+            dt = parsedate_to_datetime(value)
         except (TypeError, ValueError, OverflowError):
             return None
+        if dt.tzinfo is None:
+            # Legacy tz-less formats (e.g. asctime) are GMT by HTTP spec.
+            dt = dt.replace(tzinfo=UTC)
+        seconds = dt.timestamp() - time.time()
     if not math.isfinite(seconds) or seconds < 0:
         return None
     return seconds
+
+
+def _safe_token_count(value: Any) -> int:
+    """Lenient token parse: upstream fields may be strings/NaN/negative; fall back to 0.
+
+    Usage is accounting side-channel; one malformed field must not discard an
+    otherwise valid response. Cost is stricter (see _parse_usage).
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return 0
+    if not math.isfinite(value) or value < 0:
+        return 0
+    return int(value)
 
 
 def _parse_usage(raw: Any, pricing: Pricing | None) -> Usage:
     if not isinstance(raw, dict):
         raw = {}
     usage = Usage(
-        prompt_tokens=int(raw.get("prompt_tokens") or 0),
-        completion_tokens=int(raw.get("completion_tokens") or 0),
-        total_tokens=int(raw.get("total_tokens") or 0),
+        prompt_tokens=_safe_token_count(raw.get("prompt_tokens")),
+        completion_tokens=_safe_token_count(raw.get("completion_tokens")),
+        total_tokens=_safe_token_count(raw.get("total_tokens")),
     )
+    if usage.total_tokens == 0:
+        # Some compatible endpoints omit total_tokens.
+        usage.total_tokens = usage.prompt_tokens + usage.completion_tokens
     details = raw.get("prompt_tokens_details")
     cached = details.get("cached_tokens") if isinstance(details, dict) else None
     if cached is None:
         cached = raw.get("prompt_cache_hit_tokens")  # DeepSeek flavor
-    usage.cached_tokens = int(cached or 0)
+    usage.cached_tokens = min(_safe_token_count(cached), usage.prompt_tokens)
     reported_cost = raw.get("cost")  # e.g. OpenRouter includes it in the response
-    if isinstance(reported_cost, (int, float)) and not isinstance(reported_cost, bool):
+    # NaN/negative cost would poison the loop's budget ledger (NaN comparisons
+    # are always False, silently disabling max_cost_usd), so reject strictly.
+    if (
+        isinstance(reported_cost, (int, float))
+        and not isinstance(reported_cost, bool)
+        and math.isfinite(reported_cost)
+        and reported_cost >= 0
+    ):
         usage.cost_usd = float(reported_cost)
     elif pricing is not None:
         cached_price = (
