@@ -11,9 +11,9 @@
 
 ---
 
-## 2. 工具输出截断预算最小值约束（待实施）
+## 2. 工具输出截断预算最小值约束（已实施 — Step 0）
 
-> **状态：待实施（方案已记录，尚未修改代码）**
+> **状态：已在 `feat/s2-contracts`（Step 0）实施**
 
 ### 2.1 背景问题
 1. Stage 1 遗留的 `Profile.tool_output_max_chars`（`core/types.py`，默认 `40_000`）与 `ToolContext.tool_output_max_chars`（`tools/registry.py`）尚未做下限校验。
@@ -37,3 +37,37 @@
      - `test_zero_max_chars_never_spills`（L231，当前测 `tool_output_max_chars = 0` 不落盘），应改为验证非法值（`0`、负数、小于最小值）在构造/注册期抛出 `ValueError`。
    - 同步补充 `Profile` / `ToolContext` / `ToolRegistry` 的下限校验单测；同步更新 `ARCHITECTURE.md`、`src/lingagent/core/__init__.py` 与 `src/lingagent/__init__.py` 的 `__all__`。
    - 在独立分支开发，交付前跑通 `ruff`、`pyright`、`pytest`。
+
+---
+
+## 3. Step 0 冻结契约与 `BashTool` 超时上限配置化（已实施 — Step 0）
+
+- **`core/types.py`**：
+  - 新增 `RunStatus`、`CompactionResult`、`AgentRunResult`；
+  - `Profile` 新增正交字段 `bash_max_timeout_s: int | None = 600`（`None` 表示不设硬上限），并在 `__post_init__` 对 `tool_output_max_chars`、`max_turns`、`max_cost_usd`、`bash_max_timeout_s` 做构造期 Fail Fast 校验（同时拒收 `bool`）。
+- **`core/protocols.py`**：一次性冻结 `Provider`、`TraceSink`、`TranscriptStore`、`ContextStrategy` 4 个 `@runtime_checkable` Protocol（不提前创建 `context/`、`trace/` 实现目录）。
+- **`tools/bash.py`**：`BashTool.__init__(backend, *, default_timeout_s=120, max_timeout_s=600)` 校验参数合法性并将 `self.parameters` 改为实例级字典，避免同进程多 Profile 实例相互污染；`execute()` 始终拦截 `timeout_s < 1`，仅当 `max_timeout_s is not None` 时拦截超上限。
+
+---
+
+## 4. Stage 2 核心模块待实施细则（并行线 A / 并行线 B / 收口线 C）
+
+### 4.1 `providers/openai_chat.py`（并行线 A）
+- **`_vendor` 标签隔离**：构造参数 `vendor: str | None = None`（默认回退 `self.name`）；出站调用 `msg.to_dict(vendor=self._vendor)`；入站非标准字段打上 `"_vendor": self._vendor` 存入 `Message.raw_extra`。
+- **5 种异常归一化**：`401/403 -> AuthError`、`429 -> RateLimitError(retry_after)`、`413` 或超限报错 `-> ContextOverflowError`、消息结构/配对报错 `-> InvalidTranscriptError`、`408/409/5xx` 及 `httpx.TimeoutException`/`NetworkError`/`RemoteProtocolError -> ProviderRequestError(retryable=True)`，其余 `4xx -> ProviderRequestError(retryable=False)`。
+- **缓存 token 与计费**：兼容 `usage.prompt_tokens_details.cached_tokens`（OpenAI）与 `usage.prompt_cache_hit_tokens`（DeepSeek）写入 `Usage.cached_tokens`；优先读响应 `usage.cost`，否则按可选本地定价表估算，未配置时 `cost_usd = None`。
+- **`ProviderRegistry`**：按名称注册工厂/预设，无全局可变会话状态，支持同进程多实例。
+
+### 4.2 `core/agent.py`（并行线 B）
+- **调用形态**：同一 `AgentLoop` 实例支持多次调用 `agent.run(user_input) -> AgentRunResult`，并暴露 `agent.compact(focus: str | None = None)`；Stage 2 内置极简 `InMemoryTranscriptStore` 作为默认 `store`（不提前建 `context/`）。
+- **`status_line` 注入位置**：仅在当轮发给 Provider 的请求视图末条 `user` / `tool` 消息末尾临时附加，**绝不拼到 `system` prompt**，也不回写持久化历史，以保护 Prefix Cache。
+- **`ToolCall.parse_error` 短路自愈**：发现 `parse_error is not None` 时跳过 `tools.dispatch()`，直接生成带 `tool_call_id` 的 `role="tool"` 错误消息，避免下一轮孤儿 `tool_call` 400。
+- **重试与异常恢复**：指数退避重试（默认 `max_retries=3`、`base_delay=1.0s`，优先尊重封顶后的 `RateLimitError.retry_after`），退避期间统一走 `cancel.wait(delay)`；`ContextOverflowError` 在存在 `strategy` 时单轮最多自动触发 1 次强制压缩并重试；`InvalidTranscriptError` 在 `store.rollback_to_last_good()` 成功时单轮最多反馈并重试 1 次；工具循环中途被取消/达上限时补齐剩余未执行 `tool_call` 占位消息，防止残留孤儿记录。
+- **`AgentEvent.type` 约定**：`run_start`、`turn_start`、`retry`、`llm_response`、`tool_start`、`tool_end`、`context_compacted`、`error`、`run_end`。
+
+### 4.3 `prompts/assisted.md` 与 `cli/main.py`（收口线 C）
+- **`prompts/assisted.md`**：新增 `src/lingagent/prompts/__init__.py` 与 `assisted.md`，通过 `importlib.resources.files("lingagent.prompts")` 加载；以简洁英文说明工具使用纪律（优先 `read_file`/`edit_file`、`write_file` 仅用于新建/整文件重写、改前先读、遵循自愈报错）。
+- **配置优先级**：基于标准库 `tomllib` 支持用户级（`~/.lingagent/config.toml` / `~/.lingagent/lingagent.toml`）与项目级（`<workdir>/lingagent.toml`）配置，优先级：`CLI 参数 > 环境变量 > 项目级 toml > 用户级 toml > 默认值`。
+- **交互形态与目录**：支持 `-p` 单次非交互与 REPL（`/compact [focus]`、`/status`、`/help`、`/exit`）；默认 `session_dir = ~/.lingagent/sessions/<session_id>`、`output_dir = session_dir / "log" / "outputs"`（遵守物理分离不变量）。
+- **工具装配约定**：组装 `BashTool` 时若 `profile.bash_max_timeout_s is not None`，自动传入 `default_timeout_s=min(120, profile.bash_max_timeout_s)` 与 `max_timeout_s=profile.bash_max_timeout_s`，防止配置 `bash_max_timeout_s < 120` 时因默认 `default_timeout_s=120` 触发 `ValueError`。
+- **防误触退出语义**：运行中按 1 次 `Ctrl+C` 触发 `cancel.set()` 中断当前任务；**空闲态按 1 次 `Ctrl+C` 仅提示再次按下退出（如 2s 内连续两次才退出），避免复制文本误触；`Ctrl+D` 一次直接退出**。

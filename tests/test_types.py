@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 import json
 from pathlib import Path
 import threading
@@ -9,11 +10,24 @@ from typing import Any
 
 import pytest
 
-from lingagent.core.protocols import ShellBackend, Tool, ToolContext, ToolDispatcher, ToolHook
+from lingagent.core.protocols import (
+    ContextStrategy,
+    Provider,
+    ShellBackend,
+    Tool,
+    ToolContext,
+    ToolDispatcher,
+    ToolHook,
+    TraceSink,
+    TranscriptStore,
+)
 from lingagent.core.types import (
+    MIN_TOOL_OUTPUT_MAX_CHARS,
     AgentEvent,
+    AgentRunResult,
     AuthError,
     CancelledError,
+    CompactionResult,
     ContextOverflowError,
     HookDecision,
     InvalidTranscriptError,
@@ -271,6 +285,7 @@ def test_other_models_and_profile_defaults() -> None:
         prompt_name="assisted.md",
         enabled_tools=["read_file", "write_file", "edit_file", "bash"],
     )
+    assert MIN_TOOL_OUTPUT_MAX_CHARS == 1_000
     assert profile.context_strategy == "pass_through"
     assert profile.expose_transcript_path is False
     assert profile.enable_status_line is True
@@ -278,6 +293,52 @@ def test_other_models_and_profile_defaults() -> None:
     assert profile.max_cost_usd is None
     assert profile.tool_output_max_chars == 40_000
     assert profile.allow_outside_workdir is False
+    assert profile.bash_max_timeout_s == 600
+
+    freehand = Profile(
+        name="freehand",
+        prompt_name="freehand.md",
+        enabled_tools=["bash"],
+        bash_max_timeout_s=None,
+    )
+    assert freehand.bash_max_timeout_s is None
+
+    compact_res = CompactionResult(new_items=[{"role": "system", "content": "s"}], kind="micro")
+    assert compact_res.before_tokens == 0
+    assert compact_res.after_tokens == 0
+    assert compact_res.archived_path is None
+    assert compact_res.usage is None
+
+    run_res = AgentRunResult(status="completed", final_text="ok", turns=2)
+    assert run_res.status == "completed"
+    assert run_res.final_text == "ok"
+    assert run_res.turns == 2
+    assert run_res.usage == Usage()
+    assert run_res.cost_usd is None
+    assert run_res.error is None
+
+
+def test_profile_validation_fail_fast() -> None:
+    base = {"name": "assisted", "prompt_name": "assisted.md", "enabled_tools": ["bash"]}
+
+    for bad_chars in (0, -1, 999, True):
+        with pytest.raises(ValueError, match="tool_output_max_chars"):
+            Profile(**base, tool_output_max_chars=bad_chars)  # type: ignore[arg-type]
+
+    for bad_turns in (0, -5, True):
+        with pytest.raises(ValueError, match="max_turns"):
+            Profile(**base, max_turns=bad_turns)  # type: ignore[arg-type]
+
+    for bad_cost in (-0.01, float("nan"), float("inf"), float("-inf"), True):
+        with pytest.raises(ValueError, match="max_cost_usd"):
+            Profile(**base, max_cost_usd=bad_cost)  # type: ignore[arg-type]
+
+    for bad_timeout in (0, -10, True):
+        with pytest.raises(ValueError, match="bash_max_timeout_s"):
+            Profile(**base, bash_max_timeout_s=bad_timeout)  # type: ignore[arg-type]
+
+    zero_cost = Profile(**base, max_cost_usd=0.0, tool_output_max_chars=1_000, bash_max_timeout_s=1)
+    assert zero_cost.max_cost_usd == 0.0
 
 
 def test_exception_hierarchy() -> None:
@@ -378,3 +439,85 @@ def test_stage1_protocols_runtime_checkable() -> None:
     assert isinstance(ctx, ToolContext)
     # Dummy implementations above keep ctx: Any on purpose — protocol parameter
     # contravariance means wider implementations still satisfy the tightened signature.
+
+
+def test_stage2_and_stage3_protocols_runtime_checkable() -> None:
+    class DummyProvider:
+        name = "openai"
+
+        def chat(
+            self,
+            system: str,
+            messages: list[Message],
+            tools: list[dict[str, Any]],
+            *,
+            cancel: threading.Event | None = None,
+            on_wire_request: Callable[[dict[str, Any], str], None] | None = None,
+        ) -> LLMResponse:
+            return LLMResponse(message=Message(role="assistant", content="ok"))
+
+    class DummyTraceSink:
+        def on_wire_request(self, body: dict[str, Any], messages_key: str) -> None:
+            return None
+
+        def on_response(self, response: LLMResponse) -> None:
+            return None
+
+        def on_edit(
+            self,
+            kind: str,
+            before: list[dict[str, Any]],
+            after: list[dict[str, Any]],
+            meta: dict[str, Any] | None = None,
+        ) -> None:
+            return None
+
+        def on_event(self, event: AgentEvent) -> None:
+            return None
+
+    class DummyTranscriptStore:
+        def load(self) -> list[dict[str, Any]]:
+            return []
+
+        def repair_orphans(self) -> int:
+            return 0
+
+        def sync_external_edits(self) -> bool:
+            return False
+
+        def append(self, items: list[dict[str, Any]]) -> None:
+            return None
+
+        def commit_good(self) -> None:
+            return None
+
+        def rollback_to_last_good(self) -> bool:
+            return False
+
+        def apply_replacement(self, new_items: list[dict[str, Any]]) -> None:
+            return None
+
+    class DummyContextStrategy:
+        name = "pass_through"
+
+        def maybe_compact(
+            self,
+            items: list[dict[str, Any]],
+            *,
+            context_tokens: int,
+            context_window: int | None,
+            provider: Provider,
+            force: bool = False,
+            focus: str | None = None,
+        ) -> CompactionResult | None:
+            return None
+
+    provider: Provider = DummyProvider()
+    trace: TraceSink = DummyTraceSink()
+    store: TranscriptStore = DummyTranscriptStore()
+    strategy: ContextStrategy = DummyContextStrategy()
+
+    assert isinstance(provider, Provider)
+    assert isinstance(trace, TraceSink)
+    assert isinstance(store, TranscriptStore)
+    assert isinstance(strategy, ContextStrategy)

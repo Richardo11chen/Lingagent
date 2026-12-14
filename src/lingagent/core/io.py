@@ -111,6 +111,8 @@ def truncate_middle(content: str, max_chars: int, *, full_path: Path | None = No
     while True:  # marker length depends on digit count of omitted; converges in <=2 passes
         marker = build_marker(omitted)
         if len(marker) >= max_chars:
+            if max_chars >= 4:
+                return content[: max_chars - 3] + "..."
             return content[:max_chars]
         available = max_chars - len(marker)
         actual = len(content) - available
