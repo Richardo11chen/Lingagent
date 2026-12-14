@@ -112,7 +112,10 @@ class ReadFileTool:
                 is_error=True,
             )
         if not lines:
-            ctx.note_file_state(path)
+            # Only an empty file counts as "seen" here; a beyond-EOF offset on a
+            # non-empty file showed the model nothing and must not mark it fresh.
+            if last_lineno == 0:
+                ctx.note_file_state(path)
             return ToolResult(
                 content=f"[No lines to show: offset {offset} is beyond end of file.]",
             )
@@ -197,7 +200,10 @@ class EditFileTool:
         "type": "object",
         "properties": {
             "path": {"type": "string", "description": "File path, relative to the workdir."},
-            "old_text": {"type": "string", "description": "Exact text to replace; must be unique."},
+            "old_text": {
+                "type": "string",
+                "description": "Exact text to replace (must be unique unless replace_all=true).",
+            },
             "new_text": {"type": "string", "description": "Replacement text."},
             "replace_all": {
                 "type": "boolean",

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 import threading
 
@@ -344,7 +345,11 @@ def test_edit_rejects_stale_file_until_reread(ctx: ToolContext) -> None:
 def test_edit_stale_even_when_size_unchanged(ctx: ToolContext) -> None:
     target = _write(ctx.workdir, "a.txt", b"aaaa\n")
     _read(ctx, "a.txt")
+    before_mtime_ns = target.stat().st_mtime_ns
     target.write_bytes(b"bbbb\n")  # same size; mtime_ns must still catch it
+    # Advance mtime explicitly: coarse clock ticks (Linux 1-4ms, NTFS ~15.6ms)
+    # could otherwise land both writes in the same tick and flake the test.
+    os.utime(target, ns=(target.stat().st_atime_ns, before_mtime_ns + 1_000_000))
     result = EditFileTool().execute(
         {"path": "a.txt", "old_text": "aaaa", "new_text": "x"}, ctx
     )
@@ -375,7 +380,9 @@ def test_write_existing_file_requires_prior_read(ctx: ToolContext) -> None:
 def test_write_rejects_stale_file(ctx: ToolContext) -> None:
     target = _write(ctx.workdir, "a.txt", b"v1\n")
     _read(ctx, "a.txt")
-    target.write_bytes(b"v2\n")
+    before_mtime_ns = target.stat().st_mtime_ns
+    target.write_bytes(b"v2\n")  # same size; force a distinct mtime to avoid clock-tick flakes
+    os.utime(target, ns=(target.stat().st_atime_ns, before_mtime_ns + 1_000_000))
     result = WriteFileTool().execute({"path": "a.txt", "content": "rewrite"}, ctx)
     assert result.is_error
     assert "changed since" in result.content
@@ -388,3 +395,19 @@ def test_write_then_edit_without_reread(ctx: ToolContext) -> None:
     )
     assert not result.is_error
     assert (ctx.workdir / "new.txt").read_bytes() == b"world\n"
+
+
+def test_read_beyond_eof_does_not_mark_seen(ctx: ToolContext) -> None:
+    _write(ctx.workdir, "a.txt", b"l1\nl2\n")
+    result = ReadFileTool().execute({"path": "a.txt", "offset": 99}, ctx)
+    assert not result.is_error
+    assert "beyond end of file" in result.content
+    edit = EditFileTool().execute({"path": "a.txt", "old_text": "l1", "new_text": "x"}, ctx)
+    assert edit.is_error
+    assert "has not been read" in edit.content
+
+
+def test_read_empty_file_marks_seen(ctx: ToolContext) -> None:
+    _write(ctx.workdir, "empty.txt", b"")
+    assert not ReadFileTool().execute({"path": "empty.txt"}, ctx).is_error
+    assert not WriteFileTool().execute({"path": "empty.txt", "content": "x"}, ctx).is_error

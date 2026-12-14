@@ -296,3 +296,11 @@ def test_file_fingerprints_are_per_instance(ctx: ToolContext) -> None:
     assert ctx.file_state_status(target) == "stale"
     ctx.note_file_state(target)
     assert ctx.file_state_status(target) == "fresh"
+
+
+def test_file_fingerprint_keys_are_normalized(ctx: ToolContext) -> None:
+    target = ctx.workdir / "a.txt"
+    target.write_text("v1", encoding="utf-8")
+    (ctx.workdir / "sub").mkdir()
+    ctx.note_file_state(ctx.workdir / "sub" / ".." / "a.txt")
+    assert ctx.file_state_status(target) == "fresh"

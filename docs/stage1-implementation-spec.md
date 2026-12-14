@@ -49,7 +49,7 @@
 - **协议里不直接放 `policy: PathPolicy` 属性**：`PathPolicy` 定义在 `core/io.py`，而边界测试要求 `protocols.py` 只依赖 `core/types.py`。所以协议改为暴露 `check_read()` / `check_write()` 两个方法，具体实现内部再委托给 PathPolicy，原有边界保持不变。
 - **`truncate_middle` 放在 `core/io.py`**：它本质上是"保留首尾、中段换标记"的纯文本变换，和原子写盘一样属于通用 IO 工具。放在内核里，Stage 3 折叠旧工具输出时可以直接复用，不必跨扩展包引用。标记会写明真实截掉的字符数与完整输出路径，且标记本身计入 `max_chars` 预算，保证返回结果不超限。
 - **取消信号在 Stage 1 直接用 `threading.Event`**：`ShellBackend` 的签名已经如此；包一层 CancelToken 类等 Stage 2 需要重试等待语义时再做，避免提前造抽象。
-- **文件指纹方法（2026-12-14，issue #11 第一档）**：`ToolContext` 新增 `note_file_state()` 与 `file_state_status()`，把每个已读/已写文件的 `(mtime_ns, size)` 记录在实例上，供 `edit_file` / `write_file` 发现外部修改。状态挂在 ToolContext 实例而非模块级，遵守无全局可变状态的约定，同进程多会话天然隔离。core 的同名 Protocol 同步扩展这两个方法。指纹方案是一次权衡：`mtime_ns + size` 零读取成本，能抓住绝大多数外部改写，但理论上无法察觉同一时间戳内发生的等长改写；接受这一残余风险，不引入内容哈希。
+- **文件指纹方法（2026-12-14，issue #11 第一档）**：`ToolContext` 新增 `note_file_state()` 与 `file_state_status()`，把每个已读/已写文件的 `(mtime_ns, size)` 记录在实例上，供 `edit_file` / `write_file` 发现外部修改。状态挂在 ToolContext 实例而非模块级，遵守无全局可变状态的约定，同进程多会话天然隔离。字典 key 在内部统一 `resolve(strict=False)`，避免相对路径或未解析 symlink 造成 key miss。core 的同名 Protocol 同步扩展这两个方法。指纹方案是一次权衡：`mtime_ns + size` 零读取成本，能抓住绝大多数外部改写，但理论上无法察觉同一时间戳内发生的等长改写；接受这一残余风险，不引入内容哈希。测试中等长覆写场景用 `os.utime` 显式推进 mtime_ns，避免依赖系统时钟粒度（Linux coarse timer 1~4ms、NTFS 约 15.6ms）造成偶发假失败。
 - **目录默认值由接入层决定**：`log/outputs/`、`.state/` 这些默认路径属于组装时的决策，留给 Stage 2 的 `cli/main.py`。工具层只消费 ToolContext 传入的路径，测试也因此可以用 tmp_path 自由构造。
 
 ---
@@ -68,6 +68,7 @@
   - 正常截断：`[Showing lines X-Y (more lines available). Pass offset=Y+1 to continue reading.]`
   - **行号前缀（2026-12-14，issue #11 第一档）**：每行以 `行号\t内容` 输出，方便模型计算续读 `offset` 与定位报错行号；`read_file` 的描述中明确提醒不要把这些前缀复制进 `edit_file` 的 `old_text`。预算按渲染后的字节（含前缀）计算，返回页仍不超过 256 KB。
   - **单行超长截断（2026-12-14，issue #11 第一档）**：原"首行超预算即拒读"的分支（吸收自 Pi `firstLineExceedsLimit`）已移除——单行超过 2000 字符（minified JS / 内嵌 base64）时只对该行做尾部截断并附标记，报出整行真实字符数并提示用 `bash` 查看完整行，其余行照常读取，一行脏数据不再堵死整页。截断后单行渲染长度远小于 256 KB 预算，原拒读分支在实践中不可能再触发。
+  - **空窗口与已读标记（2026-12-14，PR #16 review）**：`offset` 越界返回空窗口时，只有空文件（一行都未遍历到）才记录"已读"指纹；非空文件传越界 `offset` 时模型一行未看，不得标为已读，后续编辑仍要求先真正读取。
 - **刻意不引入**：多模态图片缩放读取（依赖额外图片库，当前核心仅 `httpx` + 文本消息，留到 Stage 4 多模态再按需引入）。
 
 ### 3.2 `write_file`

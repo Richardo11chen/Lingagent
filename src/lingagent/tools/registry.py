@@ -64,16 +64,17 @@ class ToolContext:
 
     def note_file_state(self, path: Path) -> None:
         """Record (mtime_ns, size) so later edits can detect external modifications."""
+        key = path.resolve(strict=False)
         try:
             st = path.stat()
         except OSError:
-            self._file_states.pop(path, None)
+            self._file_states.pop(key, None)
             return
-        self._file_states[path] = (st.st_mtime_ns, st.st_size)
+        self._file_states[key] = (st.st_mtime_ns, st.st_size)
 
     def file_state_status(self, path: Path) -> Literal["unseen", "fresh", "stale"]:
         """Compare the current file stat against the last noted state."""
-        recorded = self._file_states.get(path)
+        recorded = self._file_states.get(path.resolve(strict=False))
         if recorded is None:
             return "unseen"
         try:
