@@ -45,6 +45,12 @@ from lingagent.core import (
 
 # ToolContext exported here is the concrete dataclass from tools; the core
 # Protocol of the same name stays available via lingagent.core.protocols.
+from lingagent.providers import (
+    OpenAIChatProvider,
+    Pricing,
+    ProviderRegistry,
+    default_provider_registry,
+)
 from lingagent.tools import (
     BashTool,
     EditFileTool,
@@ -79,12 +85,15 @@ __all__ = [
     "LLMResponse",
     "LingAgentError",
     "Message",
+    "OpenAIChatProvider",
     "PathAccessError",
     "PathPolicy",
     "PosixShellBackend",
+    "Pricing",
     "Profile",
     "Provider",
     "ProviderError",
+    "ProviderRegistry",
     "ProviderRequestError",
     "RateLimitError",
     "ReadFileTool",
@@ -106,6 +115,7 @@ __all__ = [
     "WriteFileTool",
     "atomic_write_bytes",
     "create_shell_backend",
+    "default_provider_registry",
     "normalize_msys_path",
     "resolve_path",
     "to_display_path",
