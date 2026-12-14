@@ -58,11 +58,14 @@
 - **缓存 token 与计费**：兼容 `usage.prompt_tokens_details.cached_tokens`（OpenAI）与 `usage.prompt_cache_hit_tokens`（DeepSeek）写入 `Usage.cached_tokens`；优先读响应 `usage.cost`，否则按可选本地定价表估算，未配置时 `cost_usd = None`。
 - **`ProviderRegistry`**：按名称注册工厂/预设，无全局可变会话状态，支持同进程多实例。
 
-### 4.2 `core/agent.py`（并行线 B）
-- **调用形态**：同一 `AgentLoop` 实例支持多次调用 `agent.run(user_input) -> AgentRunResult`，并暴露 `agent.compact(focus: str | None = None)`；Stage 2 内置极简 `InMemoryTranscriptStore` 作为默认 `store`（不提前建 `context/`）。
-- **`status_line` 注入位置**：仅在当轮发给 Provider 的请求视图末条 `user` / `tool` 消息末尾临时附加，**绝不拼到 `system` prompt**，也不回写持久化历史，以保护 Prefix Cache。
-- **`ToolCall.parse_error` 短路自愈**：发现 `parse_error is not None` 时跳过 `tools.dispatch()`，直接生成带 `tool_call_id` 的 `role="tool"` 错误消息，避免下一轮孤儿 `tool_call` 400。
-- **重试与异常恢复**：指数退避重试（默认 `max_retries=3`、`base_delay=1.0s`，优先尊重封顶后的 `RateLimitError.retry_after`），退避期间统一走 `cancel.wait(delay)`；`ContextOverflowError` 在存在 `strategy` 时单轮最多自动触发 1 次强制压缩并重试；`InvalidTranscriptError` 在 `store.rollback_to_last_good()` 成功时单轮最多反馈并重试 1 次；工具循环中途被取消/达上限时补齐剩余未执行 `tool_call` 占位消息，防止残留孤儿记录。
+### 4.2 `core/agent.py`（并行线 B — 已实施）
+- **调用形态**：同一 `AgentLoop` 实例支持多次顺序调用 `agent.run(user_input) -> AgentRunResult`，并暴露 `agent.compact(focus: str | None = None)`；Stage 2 内置 `InMemoryTranscriptStore` 作为默认 `store`（不提前建 `context/`，且不进入顶层 `lingagent.__all__`），同进程多实例完全独立并发安全。
+- **`status_line` 注入位置**：仅在当轮发给 Provider 的请求视图末条 `user` / `tool` 克隆消息末尾临时附加，**绝不拼到 `system` prompt**，也不回写持久化历史，以保护 Prefix Cache。
+- **`ToolCall.parse_error` 短路自愈**：循环头部先检查取消状态；若未取消且 `parse_error is not None`，跳过 `tools.dispatch()`，直接生成带 `tool_call_id` 的 `role="tool"` 错误消息并配对发射 `tool_start`/`tool_end`。
+- **`commit_good()` 与热编辑同步落点**：纯文本回复在 `append([assistant])` 之后 `commit_good()`；含 `tool_calls` 轮次**仅在 `append([assistant])` 之前 `commit_good()`**（紧接检查 `max_cost_usd` 熔断，零孤儿退出），工具执行完后**先 `sync_external_edits()` 再 `append(tool_msgs)`**，且绝不在工具执行后提前 `commit_good()`。
+- **`tool_ctx.cancel` 同步与清理**：`run(..., cancel=...)` 临时把有效 `cancel` 同步进 `tool_ctx.cancel` 并在 `finally` 还原；入口在 `append(user_msg)` 前先调 `repair_orphans()` 并记录 `trace.on_edit`；工具循环中途取消先 `sync_external_edits()` 再为当前及剩余未执行 `tool_call` 补齐占位消息后 `append`，绝不留孤儿。
+- **重试、回滚与异常收口**：指数退避重试（默认 `max_retries=3`、`base_delay=1.0s`，尊重有限非负且封顶的 `RateLimitError.retry_after`），退避期间走 `cancel.wait(delay)`；`ContextOverflowError` 在存在 `strategy` 时单轮最多强制压缩 1 次并重试（并发热编辑优先让步）；`Message.from_dict()` 的 `ValueError` 统一转为 `InvalidTranscriptError`，在 `store.rollback_to_last_good()` 返回 `True` 时记 `trace.on_edit("rollback", ...)` 并回注反馈（`turn == 1` 同时保留 `user_input`）重试 1 次（从未 `commit_good()` 时返回 `False` 零重试终止）；`run()` 顶层捕获压缩/请求阶段的所有 `ProviderError` 发射 `error` + `run_end` 返回 `status="error"`，而外部直接调用 `agent.compact()` 遇 `ProviderError` 直接上抛。
+- **预算与计费口径**：`max_turns` 按单次 `run()` 计数，`max_cost_usd` 按整会话累计 `total_cost_usd` 判定（在带 `tool_calls` 响应后触发熔断且不 append 孤儿；最终纯文本答复已付费则仍返回 `completed`）；`Usage.cost_usd` 与 `AgentRunResult.cost_usd` / `total_cost_usd` 始终保持一致（全 `None` 维持 `None`，有任意数值则累加 `float`）。
 - **`AgentEvent.type` 约定**：`run_start`、`turn_start`、`retry`、`llm_response`、`tool_start`、`tool_end`、`context_compacted`、`error`、`run_end`。
 
 ### 4.3 `prompts/assisted.md` 与 `cli/main.py`（收口线 C）

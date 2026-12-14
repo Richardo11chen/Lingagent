@@ -5,6 +5,7 @@ from __future__ import annotations
 from lingagent.core import (
     MIN_TOOL_OUTPUT_MAX_CHARS,
     AgentEvent,
+    AgentLoop,
     AgentRunResult,
     AuthError,
     CancelledError,
@@ -63,6 +64,7 @@ __all__ = [
     "__version__",
     "MIN_TOOL_OUTPUT_MAX_CHARS",
     "AgentEvent",
+    "AgentLoop",
     "AgentRunResult",
     "AuthError",
     "BashTool",
