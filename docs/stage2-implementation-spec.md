@@ -52,11 +52,28 @@
 
 ## 4. Stage 2 核心模块待实施细则（并行线 A / 并行线 B / 收口线 C）
 
-### 4.1 `providers/openai_chat.py`（并行线 A）
+### 4.1 `providers/openai_chat.py`（并行线 A — 已实施）
 - **`_vendor` 标签隔离**：构造参数 `vendor: str | None = None`（默认回退 `self.name`）；出站调用 `msg.to_dict(vendor=self._vendor)`；入站非标准字段打上 `"_vendor": self._vendor` 存入 `Message.raw_extra`。
 - **5 种异常归一化**：`401/403 -> AuthError`、`429 -> RateLimitError(retry_after)`、`413` 或超限报错 `-> ContextOverflowError`、消息结构/配对报错 `-> InvalidTranscriptError`、`408/409/5xx` 及 `httpx.TimeoutException`/`NetworkError`/`RemoteProtocolError -> ProviderRequestError(retryable=True)`，其余 `4xx -> ProviderRequestError(retryable=False)`。
 - **缓存 token 与计费**：兼容 `usage.prompt_tokens_details.cached_tokens`（OpenAI）与 `usage.prompt_cache_hit_tokens`（DeepSeek）写入 `Usage.cached_tokens`；优先读响应 `usage.cost`，否则按可选本地定价表估算，未配置时 `cost_usd = None`。
 - **`ProviderRegistry`**：按名称注册工厂/预设，无全局可变会话状态，支持同进程多实例。
+- **实现说明（2026-12-14）**：
+  - **400/422 分流用关键词表**：超限类命中 `context_length_exceeded` / "maximum context" / "too many tokens" 等归 `ContextOverflowError`；结构类命中 `tool_call_id` / "must be followed by" / "invalid message" 等归 `InvalidTranscriptError`；**未识别的 400/422 落 `ProviderRequestError(retryable=False)`**——宁可让主循环当普通错误处理，也不误触发压缩或回滚。关键词表集中在模块级两个正则，便于按厂商报错扩充。
+  - **Retry-After 解析**：支持 delta-seconds 与 HTTP-date 两种格式；非法、负值或过去时间返回 `None`，封顶由 AgentLoop 负责。
+  - **wire 回调保护在 provider 侧**：`on_wire_request(body, "messages")` 在请求体拼好、发送之前调用；回调抛异常被吞掉（trace 故障不应打断真实请求）。
+  - **定价形态**：极简 frozen dataclass `Pricing(input_per_mtok, output_per_mtok, cached_input_per_mtok=None)`，构造期校验有限非负（拒 bool）；响应自带 `usage.cost` 优先；cached token 按 cached 单价估算（未设则回退 input 单价）；未配定价保持 `cost_usd=None`。
+  - **测试缝与追踪**：构造器留 `transport: httpx.BaseTransport | None` 注入口供 `httpx.MockTransport` 全离线测试；`LLMResponse.raw_response` 填完整响应 JSON 供 Stage 3 追踪；`close()` 释放连接池。
+  - **诚实取消边界**：cancel 仅在入口检查（置位则不发请求直接抛 `CancelledError`），在途同步 post 不打断，与契约 §2.2 一致。
+  - **坏响应防御**：响应非 JSON、缺 choices、message 角色非法等一律 `ProviderRequestError(retryable=False)`；模型回传的坏 JSON 工具参数由 `ToolCall.from_dict()` 记 `parse_error`，不抛异常。
+  - **Registry 无模块级单例**：`default_provider_registry()` 每次返回新实例，内置 `openai` / `openai-compatible` 两个预设；重复注册与未知名称均 Fail Fast。
+- **Review 修复（2026-12-14，第二轮）**：
+  - **超限关键词限定状态码**：`ContextOverflowError` 只在 `413` 或 `400/422 且命中超限关键词` 时归类。此前关键词单独成立即归类，网关 `5xx/404` 响应体碰巧含 "token limit" 等词会误触发上下文压缩而非退避重试；现在与 `InvalidTranscriptError` 的状态码门槛对称。
+  - **异常边界按 httpx 基类封底**：可重试组扩入 `httpx.ProxyError`（生产代理失败属瞬时故障），并新增 `except httpx.HTTPError` 兜底转 `ProviderRequestError(retryable=False)`——`DecodingError`/`TooManyRedirects`/`LocalProtocolError` 等未枚举子类不再可能击穿 AgentLoop 的 `except ProviderError` 边界。
+  - **usage 数值防御分两档**：token 字段走宽松 safe-parse（非数值/NaN/负值置 0）——usage 是记账旁路，一个坏字段不应废掉整条正常回复；`usage.cost` 走严格校验（有限且非负才采纳，否则回退定价估算或 `None`）——NaN 进累计账本后比较恒 False，会让 `max_cost_usd` 预算熔断静默失效。另兼容省略 `total_tokens` 的端点（回退 prompt+completion），`cached_tokens` 裁剪到 `prompt_tokens` 上限。
+  - **Retry-After 无时区日期按 UTC**：`parsedate_to_datetime` 对 asctime 等旧格式返回 naive datetime，按 HTTP 规范视为 GMT，避免按本地时区计算偏差。
+  - **预设工厂允许覆盖 name**：`openai-compatible` 预设改为字典合并（`Cls(**{"name": ..., **kwargs})`），`ProviderRegistry.create` 的注册名参数改为 positional-only，调用方可传 `name=` 覆盖预设显示名而不触发关键字冲突。
+  - **构造期校验与资源管理**：`base_url` 必须以 `http://`/`https://` 开头；补充 `__enter__`/`__exit__` 供接入层 `with` 释放连接池。
+  - **A/B 联动冒烟测试**：真实 `AgentLoop` + `OpenAIChatProvider(MockTransport)` 跑通单轮完整路径，提前验证两条独立交付线的拼装无摩擦。
 
 ### 4.2 `core/agent.py`（并行线 B — 已实施）
 - **调用形态**：同一 `AgentLoop` 实例支持多次顺序调用 `agent.run(user_input) -> AgentRunResult`，并暴露 `agent.compact(focus: str | None = None)`；Stage 2 内置 `InMemoryTranscriptStore` 作为默认 `store`（不提前建 `context/`，且不进入顶层 `lingagent.__all__`），同进程多实例完全独立并发安全。
