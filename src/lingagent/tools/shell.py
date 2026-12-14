@@ -16,12 +16,14 @@ from lingagent.core.types import LingAgentError, ShellRunResult
 _POLL_INTERVAL_S = 0.2
 _PREVIEW_EDGE_BYTES = 2 * 1024 * 1024
 
-# Headless guardrails: git/ssh/credential managers may bypass stdin=DEVNULL and
-# open /dev/tty or pop a desktop auth dialog; pagers wait for keypresses. Forcing
-# these turns a 120s hang into an immediate, self-healable error.
+# Headless guardrails: git/credential managers may bypass stdin=DEVNULL and open
+# /dev/tty or pop a desktop auth dialog, ssh may invoke an askpass helper, and
+# pagers wait for keypresses. Forcing these turns a 120s hang into an immediate,
+# self-healable error.
 _HEADLESS_ENV = {
     "GIT_TERMINAL_PROMPT": "0",
     "GCM_INTERACTIVE": "never",
+    "SSH_ASKPASS_REQUIRE": "never",
     "PAGER": "cat",
     "GIT_PAGER": "cat",
     "NO_COLOR": "1",
@@ -29,9 +31,10 @@ _HEADLESS_ENV = {
 }
 
 _ANSI_ESCAPE_RE = re.compile(
-    r"\x1b\[[0-9;?]*[ -/]*[@-~]"  # CSI sequences (colors, cursor control)
-    r"|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)"  # OSC sequences (window titles etc.)
-    r"|\x1b[@-Z\\-_]"  # other two-character escapes
+    r"\x1b\[[0-9:;<=>?]*[ -/]*[@-~]"  # CSI; ECMA-48 parameter bytes 0x30-0x3F incl. ':'
+    r"|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)"  # OSC, terminated by BEL or ST
+    r"|\x1b[()][A-Z0-9]"  # charset switching, e.g. ESC ( B
+    r"|\x1b[@-Z\\^_]"  # other Fe escapes; explicitly excludes [ (CSI) and ] (OSC)
 )
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import threading
 
@@ -296,3 +297,50 @@ def test_posix_backend_fails_fast_on_missing_bash(tmp_path: Path) -> None:
 def test_posix_backend_default_init_succeeds() -> None:
     backend = PosixShellBackend()
     assert backend.os_name == "posix"
+
+
+def test_clean_preview_crlf_keeps_content() -> None:
+    assert shell_mod._clean_preview("a\r\nb\r\n") == "a\nb\n"
+
+
+def test_clean_preview_osc_both_terminators() -> None:
+    assert shell_mod._clean_preview("\x1b]0;title\x07ok") == "ok"
+    assert shell_mod._clean_preview("\x1b]0;title\x1b\\ok") == "ok"
+
+
+def test_clean_preview_ansi_with_cr_progress() -> None:
+    assert shell_mod._clean_preview("\x1b[32m10%\x1b[0m\r\x1b[32m100%\x1b[0m\n") == "100%\n"
+
+
+def test_clean_preview_pure_cr_empty_line() -> None:
+    assert shell_mod._clean_preview("\r\r\n") == "\n"
+
+
+def test_clean_preview_truecolor_colon_sgr() -> None:
+    assert shell_mod._clean_preview("\x1b[38:2::255:0:0mred\x1b[0m") == "red"
+
+
+def test_clean_preview_charset_switch() -> None:
+    assert shell_mod._clean_preview("\x1b(Bplain") == "plain"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX permission bits are Unix-specific")
+def test_posix_backend_rejects_non_executable_file(tmp_path: Path) -> None:
+    fake = tmp_path / "bash"
+    fake.write_text("#!/bin/sh\n", encoding="utf-8")
+    fake.chmod(0o644)
+    with pytest.raises(ShellBackendError, match="not found or not executable"):
+        PosixShellBackend(bash_path=fake)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="custom bash execution test is POSIX-specific")
+def test_posix_backend_runs_with_custom_bash_path(tmp_path: Path) -> None:
+    bash = shutil.which("bash")
+    if bash is None:
+        pytest.skip("bash not on PATH")
+    backend = PosixShellBackend(bash_path=Path(bash))
+    result = backend.run(
+        "echo custom-ok", cwd=tmp_path, output_file=tmp_path / "o.log", timeout_s=10
+    )
+    assert result.exit_code == 0
+    assert "custom-ok" in result.output_preview
