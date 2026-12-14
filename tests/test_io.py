@@ -231,9 +231,7 @@ def test_path_policy_direct_constructor_resolves_roots(
     assert policy.workdir == workdir.resolve(strict=False)
     assert policy.allowed_read_roots[0] == workdir.resolve(strict=False)
     assert policy.allowed_read_roots[1] == (tmp_path / "output").resolve(strict=False)
-    assert policy.check_write("src/app.py") == (workdir / "src" / "app.py").resolve(
-        strict=False
-    )
+    assert policy.check_write("src/app.py") == (workdir / "src" / "app.py").resolve(strict=False)
     with pytest.raises(PathAccessError):
         policy.check_write(tmp_path / "output" / "run.log")
     assert policy.check_read(tmp_path / "session" / "transcript.json") == (
@@ -249,9 +247,7 @@ def test_path_policy_direct_constructor_resolves_roots(
         allowed_read_roots=(Path("."),),
         allowed_write_roots=(),
     )
-    assert readonly.check_read("src/app.py") == (workdir / "src" / "app.py").resolve(
-        strict=False
-    )
+    assert readonly.check_read("src/app.py") == (workdir / "src" / "app.py").resolve(strict=False)
     with pytest.raises(PathAccessError):
         readonly.check_write("src/app.py")
 

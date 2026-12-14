@@ -91,9 +91,7 @@ class OpenAIChatProvider:
         self._vendor = vendor if vendor is not None else name
         self._model = model
         self._pricing = pricing
-        self._client = httpx.Client(
-            base_url=base_url, timeout=timeout_s, transport=transport
-        )
+        self._client = httpx.Client(base_url=base_url, timeout=timeout_s, transport=transport)
         self._api_key = api_key
 
     def close(self) -> None:

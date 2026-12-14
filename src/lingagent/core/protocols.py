@@ -58,9 +58,7 @@ class Tool(Protocol):
 class ToolHook(Protocol):
     """Lifecycle hook called before and after tool execution."""
 
-    def before_tool(
-        self, name: str, args: dict[str, Any], ctx: ToolContext
-    ) -> HookDecision: ...
+    def before_tool(self, name: str, args: dict[str, Any], ctx: ToolContext) -> HookDecision: ...
 
     def after_tool(
         self, name: str, args: dict[str, Any], result: ToolResult, ctx: ToolContext
@@ -73,9 +71,7 @@ class ToolDispatcher(Protocol):
 
     def specs(self, enabled: list[str]) -> list[dict[str, Any]]: ...
 
-    def dispatch(
-        self, name: str, args: dict[str, Any], ctx: ToolContext
-    ) -> ToolResult: ...
+    def dispatch(self, name: str, args: dict[str, Any], ctx: ToolContext) -> ToolResult: ...
 
 
 @runtime_checkable

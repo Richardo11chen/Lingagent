@@ -298,6 +298,7 @@ def test_transport_errors_are_retryable_without_status() -> None:
         httpx.ConnectError("refused"),
         httpx.RemoteProtocolError("bad chunk"),
     ):
+
         def handler(req: httpx.Request, f: Exception = failure) -> httpx.Response:
             raise f
 
@@ -390,9 +391,7 @@ def test_constructor_and_pricing_validation() -> None:
 
 def test_registry_register_create_and_fail_fast() -> None:
     def factory(**kwargs: Any) -> OpenAIChatProvider:
-        return _provider(
-            lambda req: _ok_response({"role": "assistant", "content": "x"}), **kwargs
-        )
+        return _provider(lambda req: _ok_response({"role": "assistant", "content": "x"}), **kwargs)
 
     registry = ProviderRegistry()
     registry.register("mock", factory)
@@ -483,9 +482,7 @@ def test_malformed_usage_fields_parse_to_zero() -> None:
         "total_tokens": None,
         "prompt_tokens_details": {"cached_tokens": "x"},
     }
-    provider = _provider(
-        lambda req: _ok_response({"role": "assistant", "content": "ok"}, usage)
-    )
+    provider = _provider(lambda req: _ok_response({"role": "assistant", "content": "ok"}, usage))
     result = _chat(provider)
     assert result.usage.prompt_tokens == 0
     assert result.usage.completion_tokens == 0
@@ -523,9 +520,7 @@ def test_total_tokens_fallback_and_cached_clamp() -> None:
         "completion_tokens": 40,
         "prompt_tokens_details": {"cached_tokens": 500},
     }
-    provider = _provider(
-        lambda req: _ok_response({"role": "assistant", "content": "x"}, usage)
-    )
+    provider = _provider(lambda req: _ok_response({"role": "assistant", "content": "x"}, usage))
     result = _chat(provider)
     assert result.usage.total_tokens == 140  # omitted total -> prompt + completion
     assert result.usage.cached_tokens == 100  # clamped to prompt_tokens
@@ -534,9 +529,7 @@ def test_total_tokens_fallback_and_cached_clamp() -> None:
 def test_retry_after_naive_date_assumed_utc() -> None:
     future = datetime.now(UTC) + timedelta(seconds=60)
     asctime = future.strftime("%a %b %d %H:%M:%S %Y")  # legacy tz-less format
-    provider = _provider(
-        lambda req: _error_response(429, "slow", headers={"Retry-After": asctime})
-    )
+    provider = _provider(lambda req: _error_response(429, "slow", headers={"Retry-After": asctime}))
     with pytest.raises(RateLimitError) as exc:
         _chat(provider)
     assert exc.value.retry_after is not None and 0 < exc.value.retry_after <= 60
