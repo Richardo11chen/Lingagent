@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from lingagent.core.agent import AgentLoop
 from lingagent.core.io import (
     PathAccessError,
     PathPolicy,
@@ -50,6 +51,7 @@ from lingagent.core.types import (
 __all__ = [
     "MIN_TOOL_OUTPUT_MAX_CHARS",
     "AgentEvent",
+    "AgentLoop",
     "AgentRunResult",
     "AuthError",
     "CancelledError",

@@ -78,8 +78,10 @@ def ctx(tmp_path: Path) -> ToolContext:
 
 def test_protocol_conformance(ctx: ToolContext) -> None:
     registry = ToolRegistry([FakeTool()])
-    assert isinstance(ctx, CoreToolContext)
-    assert isinstance(registry, ToolDispatcher)
+    core_ctx: CoreToolContext = ctx
+    dispatcher: ToolDispatcher = registry
+    assert isinstance(core_ctx, CoreToolContext)
+    assert isinstance(dispatcher, ToolDispatcher)
 
 
 def test_specs_shape_and_unknown_enabled(ctx: ToolContext) -> None:

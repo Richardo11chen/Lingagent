@@ -10,6 +10,7 @@ from typing import Any
 
 from lingagent.core.io import PathPolicy, atomic_write_bytes, truncate_middle
 from lingagent.core.protocols import Tool, ToolHook
+from lingagent.core.protocols import ToolContext as CoreToolContext
 from lingagent.core.types import MIN_TOOL_OUTPUT_MAX_CHARS, CancelledError, ToolResult
 
 _JSON_TYPE_MAP: dict[str, type | tuple[type, ...]] = {
@@ -122,7 +123,7 @@ class ToolRegistry:
             for name in enabled
         ]
 
-    def dispatch(self, name: str, args: dict[str, Any], ctx: ToolContext) -> ToolResult:
+    def dispatch(self, name: str, args: dict[str, Any], ctx: CoreToolContext) -> ToolResult:
         if ctx.cancel is not None and ctx.cancel.is_set():
             raise CancelledError(f"Cancelled before tool '{name}'")
         tool = self._tools.get(name)
