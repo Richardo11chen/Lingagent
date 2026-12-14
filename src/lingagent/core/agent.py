@@ -435,9 +435,7 @@ class AgentLoop:
                     },
                     turn=turn,
                 )
-                tool_msgs.append(
-                    {"role": "tool", "tool_call_id": tc.id, "content": result.content}
-                )
+                tool_msgs.append({"role": "tool", "tool_call_id": tc.id, "content": result.content})
                 continue
 
             self._emit(
@@ -573,14 +571,8 @@ class AgentLoop:
                 self._emit("turn_start", {"turn": turn}, turn=turn)
 
                 edited = self._store.sync_external_edits()
-                if (
-                    not edited
-                    and self._strategy is not None
-                    and self._last_prompt_tokens > 0
-                ):
-                    self._run_compaction(
-                        force=False, focus=None, run_usage=run_usage, turn=turn
-                    )
+                if not edited and self._strategy is not None and self._last_prompt_tokens > 0:
+                    self._run_compaction(force=False, focus=None, run_usage=run_usage, turn=turn)
                     if self._is_cost_exceeded():
                         return finish("max_cost")
 

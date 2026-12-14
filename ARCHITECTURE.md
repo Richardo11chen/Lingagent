@@ -117,17 +117,17 @@ dev = ["pytest>=8.0", "pyright>=1.1", "ruff>=0.8"]
     ```python
     @dataclass
     class Profile:
-        name: str                                    # 仅作标识/报表，core/agent.py 严禁按 name 分支
-        prompt_name: str                             # "assisted.md" | "freehand.md"
-        enabled_tools: list[str]                     # ["read_file", "write_file", "edit_file", "bash"] 或 ["bash"]
-        context_strategy: str = "pass_through"       # "pass_through" | "batch_threshold"
-        expose_transcript_path: bool = False         # True 时注入路径并精准放行 transcript.json 单文件写权限
+        name: str  # 仅作标识/报表，core/agent.py 严禁按 name 分支
+        prompt_name: str  # "assisted.md" | "freehand.md"
+        enabled_tools: list[str]  # ["read_file", "write_file", "edit_file", "bash"] 或 ["bash"]
+        context_strategy: str = "pass_through"  # "pass_through" | "batch_threshold"
+        expose_transcript_path: bool = False  # True 时注入路径并精准放行 transcript.json 单文件写权限
         enable_status_line: bool = True
         max_turns: int = 100
         max_cost_usd: float | None = None
         tool_output_max_chars: int = 40_000
         allow_outside_workdir: bool = False
-        bash_max_timeout_s: int | None = 600         # None 表示不设单命令超时硬上限
+        bash_max_timeout_s: int | None = 600  # None 表示不设单命令超时硬上限
     ```
   - **统一异常体系**（供 Stage 1～3 使用，提前定型在 `types.py`）：
     - 基类：`LingAgentError`、取消信号 `CancelledError(LingAgentError)`、协议异常基类 `ProviderError(LingAgentError)`；
@@ -141,6 +141,7 @@ dev = ["pytest>=8.0", "pyright>=1.1", "ruff>=0.8"]
       cancel: threading.Event | None
       api_key_env: str | None
       tool_output_max_chars: int
+
       def check_read(self, raw_path: str | Path) -> Path: ...
       def check_write(self, raw_path: str | Path) -> Path: ...
       def next_output_path(self) -> Path: ...
@@ -149,25 +150,41 @@ dev = ["pytest>=8.0", "pyright>=1.1", "ruff>=0.8"]
       def note_file_state(self, path: Path) -> None: ...
       def file_state_status(self, path: Path) -> Literal["unseen", "fresh", "stale"]: ...
 
+
   class Tool(Protocol):
       name: str
       description: str
       parameters: dict[str, Any]
       max_output_chars: int | None
+
       def execute(self, args: dict[str, Any], ctx: ToolContext) -> ToolResult: ...
+
 
   class ToolHook(Protocol):
       def before_tool(self, name: str, args: dict[str, Any], ctx: ToolContext) -> HookDecision: ...
-      def after_tool(self, name: str, args: dict[str, Any], result: ToolResult, ctx: ToolContext) -> None: ...
+      def after_tool(
+          self, name: str, args: dict[str, Any], result: ToolResult, ctx: ToolContext
+      ) -> None: ...
+
 
   class ToolDispatcher(Protocol):
       def specs(self, enabled: list[str]) -> list[dict[str, Any]]: ...
       def dispatch(self, name: str, args: dict[str, Any], ctx: ToolContext) -> ToolResult: ...
 
+
   class ShellBackend(Protocol):
       os_name: str
-      def run(self, command: str, *, cwd: Path, output_file: Path, timeout_s: int,
-              cancel: threading.Event | None = None, redact_env_keys: set[str] | None = None) -> ShellRunResult: ...
+
+      def run(
+          self,
+          command: str,
+          *,
+          cwd: Path,
+          output_file: Path,
+          timeout_s: int,
+          cancel: threading.Event | None = None,
+          redact_env_keys: set[str] | None = None,
+      ) -> ShellRunResult: ...
   ```
 
 ### 1.3 跨平台原子写盘与路径/双白名单（`core/io.py`）
@@ -238,6 +255,7 @@ dev = ["pytest>=8.0", "pyright>=1.1", "ruff>=0.8"]
 ```python
 class Provider(Protocol):
     name: str
+
     def chat(
         self,
         system: str,
@@ -247,6 +265,7 @@ class Provider(Protocol):
         cancel: threading.Event | None = None,
         on_wire_request: Callable[[dict[str, Any], str], None] | None = None,
     ) -> LLMResponse: ...
+
 
 class TraceSink(Protocol):
     def on_wire_request(self, body: dict[str, Any], messages_key: str) -> None: ...
@@ -296,11 +315,11 @@ class TraceSink(Protocol):
 ```python
 class TranscriptStore(Protocol):
     def load(self) -> list[dict[str, Any]]: ...
-    def repair_orphans(self) -> int: ...             # 崩溃续跑修补孤儿 tool_call
-    def sync_external_edits(self) -> bool: ...       # 检测热编辑、合并 tail、挂 edited_pending
+    def repair_orphans(self) -> int: ...  # 崩溃续跑修补孤儿 tool_call
+    def sync_external_edits(self) -> bool: ...  # 检测热编辑、合并 tail、挂 edited_pending
     def append(self, items: list[dict[str, Any]]) -> None: ...
-    def commit_good(self) -> None: ...               # API 成功后刷入 .state/transcript.last_good.json
-    def rollback_to_last_good(self) -> bool: ...     # InvalidTranscriptError 时回滚
+    def commit_good(self) -> None: ...  # API 成功后刷入 .state/transcript.last_good.json
+    def rollback_to_last_good(self) -> bool: ...  # InvalidTranscriptError 时回滚
     def apply_replacement(self, new_items: list[dict[str, Any]]) -> None: ...
 ```
 - **统一权威格式**：磁盘 `transcript.json` 直接存标准 OpenAI Chat 消息数组 `{"items": [...]}`，写盘统一走 `core/io.py` 的 `atomic_write_bytes`。
@@ -311,15 +330,16 @@ class TranscriptStore(Protocol):
 ```python
 class ContextStrategy(Protocol):
     name: str
+
     def maybe_compact(
         self,
-        items: list[dict[str, Any]],                 # 全程与 TranscriptStore 统一使用 OpenAI Chat dict 列表
+        items: list[dict[str, Any]],  # 全程与 TranscriptStore 统一使用 OpenAI Chat dict 列表
         *,
         context_tokens: int,
         context_window: int | None,
         provider: Provider,
         force: bool = False,
-        focus: str | None = None,                    # 手动 /compact [focus] 时传入聚焦提示
+        focus: str | None = None,  # 手动 /compact [focus] 时传入聚焦提示
     ) -> CompactionResult | None: ...
 ```
 - **`freehand` Profile → `PassThroughStrategy`**：关闭自动压缩，完全由前沿模型结合 `status_line` 自主热改 `transcript.json`；但**保留用户手动 `/compact [focus]` 权力**。

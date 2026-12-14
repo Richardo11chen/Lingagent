@@ -57,9 +57,7 @@ class ReadFileTool:
         if not path.exists():
             return ToolResult(content=f"File not found: {display}", is_error=True)
         if path.is_dir():
-            return ToolResult(
-                content=f"Path is a directory, not a file: {display}", is_error=True
-            )
+            return ToolResult(content=f"Path is a directory, not a file: {display}", is_error=True)
         offset = args.get("offset", 1)
         limit = args.get("limit", _DEFAULT_READ_LIMIT)
         if offset < 1 or limit < 1:
@@ -157,9 +155,7 @@ class WriteFileTool:
         target = ctx.check_write(args["path"])
         display = to_display_path(target, ctx.workdir)
         if target.is_dir():
-            return ToolResult(
-                content=f"Path is a directory, not a file: {display}", is_error=True
-            )
+            return ToolResult(content=f"Path is a directory, not a file: {display}", is_error=True)
         if target.exists():
             status = ctx.file_state_status(target)
             if status == "unseen":
@@ -224,9 +220,7 @@ class EditFileTool:
         if not target.exists():
             return ToolResult(content=f"File not found: {display}", is_error=True)
         if target.is_dir():
-            return ToolResult(
-                content=f"Path is a directory, not a file: {display}", is_error=True
-            )
+            return ToolResult(content=f"Path is a directory, not a file: {display}", is_error=True)
         raw = target.read_bytes()
         if _sniff_binary(raw[:_BINARY_SNIFF_BYTES]):
             return ToolResult(

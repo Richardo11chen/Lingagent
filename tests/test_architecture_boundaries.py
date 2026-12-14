@@ -53,9 +53,7 @@ def _extract_imported_modules_from_source(
 
 
 def _extract_imported_modules(py_file: Path) -> list[str]:
-    return _extract_imported_modules_from_source(
-        py_file.read_text(encoding="utf-8"), py_file
-    )
+    return _extract_imported_modules_from_source(py_file.read_text(encoding="utf-8"), py_file)
 
 
 def test_core_only_imports_stdlib_and_core() -> None:
@@ -63,10 +61,9 @@ def test_core_only_imports_stdlib_and_core() -> None:
     for py_file in core_dir.rglob("*.py"):
         for mod in _extract_imported_modules(py_file):
             top_level = mod.split(".", 1)[0]
-            assert (
-                top_level in sys.stdlib_module_names
-                or _is_subpackage(mod, "lingagent.core")
-            ), f"{py_file} must only import stdlib or lingagent.core.*, got {mod}"
+            assert top_level in sys.stdlib_module_names or _is_subpackage(mod, "lingagent.core"), (
+                f"{py_file} must only import stdlib or lingagent.core.*, got {mod}"
+            )
 
 
 def test_core_types_only_imports_stdlib() -> None:
@@ -82,9 +79,8 @@ def test_core_protocols_only_imports_stdlib_and_core_types() -> None:
     protocols_file = SRC_ROOT / "core" / "protocols.py"
     for mod in _extract_imported_modules(protocols_file):
         top_level = mod.split(".", 1)[0]
-        assert (
-            top_level in sys.stdlib_module_names
-            or _is_subpackage(mod, "lingagent.core.types")
+        assert top_level in sys.stdlib_module_names or _is_subpackage(
+            mod, "lingagent.core.types"
         ), f"core/protocols.py must only import stdlib or lingagent.core.types, got {mod}"
 
 
@@ -94,15 +90,13 @@ def test_extension_packages_do_not_cross_import() -> None:
         if not pkg_dir.exists():
             continue
         forbidden_targets = tuple(
-            f"lingagent.{other}"
-            for other in (*EXTENSION_PACKAGES, *ENTRY_PACKAGES)
-            if other != pkg
+            f"lingagent.{other}" for other in (*EXTENSION_PACKAGES, *ENTRY_PACKAGES) if other != pkg
         )
         for py_file in pkg_dir.rglob("*.py"):
             for mod in _extract_imported_modules(py_file):
-                assert not any(
-                    _is_subpackage(mod, target) for target in forbidden_targets
-                ), f"{py_file} must not import {mod}"
+                assert not any(_is_subpackage(mod, target) for target in forbidden_targets), (
+                    f"{py_file} must not import {mod}"
+                )
 
 
 def test_import_extractor_catches_relative_top_level_and_third_party() -> None:

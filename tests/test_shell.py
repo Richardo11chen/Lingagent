@@ -165,9 +165,7 @@ def test_wsl_bash_override_rejected(tmp_path: Path, monkeypatch: pytest.MonkeyPa
         GitBashShellBackend()
 
 
-def test_missing_bash_override_fails_fast(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_missing_bash_override_fails_fast(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("LINGAGENT_BASH", str(tmp_path / "nope" / "bash.exe"))
     with pytest.raises(ShellBackendError, match="unusable"):
         GitBashShellBackend()
@@ -178,6 +176,7 @@ def test_git_bash_discovered_on_windows() -> None:
     backend = create_shell_backend()
     assert isinstance(backend, GitBashShellBackend)
     assert backend.os_name == "windows"
+
 
 class FakeProc:
     def __init__(self, wait_exc: BaseException | None = None) -> None:

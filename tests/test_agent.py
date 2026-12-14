@@ -414,9 +414,7 @@ def test_real_tool_registry_and_hook_integration(tmp_path: Path) -> None:
                 return HookDecision(allow=False, reason="policy forbids")
             return HookDecision()
 
-        def after_tool(
-            self, name: str, args: dict[str, Any], result: ToolResult, ctx: Any
-        ) -> None:
+        def after_tool(self, name: str, args: dict[str, Any], result: ToolResult, ctx: Any) -> None:
             return None
 
     registry = ToolRegistry([DemoTool()], hooks=[GuardHook()])
@@ -570,9 +568,7 @@ def test_context_overflow_recovery_and_compaction_provider_error(tmp_path: Path)
             CompactionResult(new_items=compacted_items, kind="summary"),
         ]
     )
-    provider2 = FakeProvider(
-        [ContextOverflowError("still too big"), ContextOverflowError("nope")]
-    )
+    provider2 = FakeProvider([ContextOverflowError("still too big"), ContextOverflowError("nope")])
     agent2 = AgentLoop(
         provider=provider2,
         tools=FakeTools(),
@@ -801,9 +797,7 @@ def test_cancellation_syncs_tool_ctx_breaks_backoff_and_fills_placeholders(
         provider=FakeProvider(
             [
                 LLMResponse(
-                    message=Message(
-                        role="assistant", content=None, tool_calls=[tc1, tc2, tc3]
-                    )
+                    message=Message(role="assistant", content=None, tool_calls=[tc1, tc2, tc3])
                 )
             ]
         ),

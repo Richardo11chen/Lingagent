@@ -80,9 +80,7 @@ class RateLimitError(ProviderError):
             self.retry_after: float | None = None
         else:
             try:
-                self.retry_after = require_finite_float(
-                    retry_after, "retry_after", min_value=0.0
-                )
+                self.retry_after = require_finite_float(retry_after, "retry_after", min_value=0.0)
             except ValueError:
                 self.retry_after = None
         self.message = message
@@ -115,9 +113,7 @@ class InvalidTranscriptError(ProviderError):
 class ProviderRequestError(ProviderError):
     """Raised for other HTTP or transport errors from a provider."""
 
-    def __init__(
-        self, status: int | None, retryable: bool, message: str = ""
-    ) -> None:
+    def __init__(self, status: int | None, retryable: bool, message: str = "") -> None:
         super().__init__(message)
         self.status = status
         self.retryable = retryable
@@ -177,8 +173,7 @@ class ToolCall:
                         arguments = parsed
                     else:
                         parse_error = (
-                            "Tool arguments must be a JSON object, "
-                            f"got {type(parsed).__name__}"
+                            f"Tool arguments must be a JSON object, got {type(parsed).__name__}"
                         )
         elif raw_args is not None:
             raw_arguments = str(raw_args)
@@ -255,9 +250,7 @@ class Message:
 
         content = data.get("content")
         if content is not None and not isinstance(content, str):
-            raise ValueError(
-                f"Message content must be str or None, got {type(content).__name__}"
-            )
+            raise ValueError(f"Message content must be str or None, got {type(content).__name__}")
 
         raw_tool_calls = data.get("tool_calls")
         tool_calls: list[ToolCall] | None = None
