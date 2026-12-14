@@ -58,9 +58,7 @@ class RecordingHook:
         self.before.append(name)
         return self.decision
 
-    def after_tool(
-        self, name: str, args: dict[str, Any], result: ToolResult, ctx: Any
-    ) -> None:
+    def after_tool(self, name: str, args: dict[str, Any], result: ToolResult, ctx: Any) -> None:
         self.after.append((name, result))
 
 

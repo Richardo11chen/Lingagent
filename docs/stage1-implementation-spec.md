@@ -26,7 +26,7 @@
       name: str
       arguments: dict[str, Any]
       raw_arguments: str | None = None
-      parse_error: str | None = None   # 仅内存标记，to_dict() 不输出
+      parse_error: str | None = None  # 仅内存标记，to_dict() 不输出
   ```
   - `raw_arguments` 保留模型原始参数字符串；`parse_error` 仅用于内存错误标记，`to_dict()` 必须严格输出标准 OpenAI Chat `tool_calls` 字典，绝不泄露 `parse_error`。
 - **`Message.from_dict()` 严格反序列化**：

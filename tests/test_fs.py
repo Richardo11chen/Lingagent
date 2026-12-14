@@ -133,9 +133,7 @@ def test_write_creates_parents_and_reports_summary(ctx: ToolContext) -> None:
 
 def test_write_outside_whitelist_denied(ctx: ToolContext) -> None:
     with pytest.raises(PathAccessError):
-        WriteFileTool().execute(
-            {"path": str(ctx.workdir.parent / "evil.txt"), "content": "x"}, ctx
-        )
+        WriteFileTool().execute({"path": str(ctx.workdir.parent / "evil.txt"), "content": "x"}, ctx)
 
 
 # --- edit_file ---
@@ -197,9 +195,7 @@ def test_edit_not_found_with_nearest_line_hint(ctx: ToolContext) -> None:
 def test_edit_multiple_matches_reports_lines(ctx: ToolContext) -> None:
     _write(ctx.workdir, "a.txt", b"dup\nmid\ndup\nend\ndup\n")
     _read(ctx, "a.txt")
-    result = EditFileTool().execute(
-        {"path": "a.txt", "old_text": "dup", "new_text": "x"}, ctx
-    )
+    result = EditFileTool().execute({"path": "a.txt", "old_text": "dup", "new_text": "x"}, ctx)
     assert result.is_error
     assert "Found 3 matches at lines 1, 3, 5" in result.content
     assert "replace_all=true" in result.content
@@ -208,9 +204,7 @@ def test_edit_multiple_matches_reports_lines(ctx: ToolContext) -> None:
 def test_edit_noop_guards(ctx: ToolContext) -> None:
     _write(ctx.workdir, "a.txt", b"content\n")
     _read(ctx, "a.txt")
-    assert EditFileTool().execute(
-        {"path": "a.txt", "old_text": "", "new_text": "x"}, ctx
-    ).is_error
+    assert EditFileTool().execute({"path": "a.txt", "old_text": "", "new_text": "x"}, ctx).is_error
     result = EditFileTool().execute(
         {"path": "a.txt", "old_text": "content", "new_text": "content"}, ctx
     )
@@ -220,18 +214,18 @@ def test_edit_noop_guards(ctx: ToolContext) -> None:
 
 def test_edit_rejects_binary_non_utf8_and_missing(ctx: ToolContext) -> None:
     _write(ctx.workdir, "bin.dat", b"\x00abc")
-    assert EditFileTool().execute(
-        {"path": "bin.dat", "old_text": "abc", "new_text": "x"}, ctx
-    ).is_error
-    _write(ctx.workdir, "gbk.txt", "中文".encode("gbk"))
-    result = EditFileTool().execute(
-        {"path": "gbk.txt", "old_text": "x", "new_text": "y"}, ctx
+    assert (
+        EditFileTool()
+        .execute({"path": "bin.dat", "old_text": "abc", "new_text": "x"}, ctx)
+        .is_error
     )
+    _write(ctx.workdir, "gbk.txt", "中文".encode("gbk"))
+    result = EditFileTool().execute({"path": "gbk.txt", "old_text": "x", "new_text": "y"}, ctx)
     assert result.is_error
     assert "UTF-8" in result.content
-    assert EditFileTool().execute(
-        {"path": "nope.txt", "old_text": "a", "new_text": "b"}, ctx
-    ).is_error
+    assert (
+        EditFileTool().execute({"path": "nope.txt", "old_text": "a", "new_text": "b"}, ctx).is_error
+    )
 
 
 def test_edit_outside_whitelist_denied(ctx: ToolContext) -> None:
@@ -240,6 +234,7 @@ def test_edit_outside_whitelist_denied(ctx: ToolContext) -> None:
             {"path": str(ctx.workdir.parent / "evil.txt"), "old_text": "a", "new_text": "b"},
             ctx,
         )
+
 
 def test_edit_crlf_only_change_is_noop(ctx: ToolContext) -> None:
     _write(ctx.workdir, "win.txt", b"a\r\nb\r\n")
@@ -317,9 +312,7 @@ def test_edit_replace_all_preserves_crlf_and_bom(ctx: ToolContext) -> None:
 
 def test_edit_requires_prior_read(ctx: ToolContext) -> None:
     _write(ctx.workdir, "a.txt", b"content\n")
-    result = EditFileTool().execute(
-        {"path": "a.txt", "old_text": "content", "new_text": "x"}, ctx
-    )
+    result = EditFileTool().execute({"path": "a.txt", "old_text": "content", "new_text": "x"}, ctx)
     assert result.is_error
     assert "has not been read" in result.content
     assert (ctx.workdir / "a.txt").read_bytes() == b"content\n"
@@ -330,9 +323,7 @@ def test_edit_rejects_stale_file_until_reread(ctx: ToolContext) -> None:
     _read(ctx, "a.txt")
     # Simulate bash / an external process rewriting the file behind the model's back.
     target.write_bytes(b"v2 changed\n")
-    result = EditFileTool().execute(
-        {"path": "a.txt", "old_text": "v1", "new_text": "x"}, ctx
-    )
+    result = EditFileTool().execute({"path": "a.txt", "old_text": "v1", "new_text": "x"}, ctx)
     assert result.is_error
     assert "changed since it was last read" in result.content
     _read(ctx, "a.txt")
@@ -350,9 +341,7 @@ def test_edit_stale_even_when_size_unchanged(ctx: ToolContext) -> None:
     # Advance mtime explicitly: coarse clock ticks (Linux 1-4ms, NTFS ~15.6ms)
     # could otherwise land both writes in the same tick and flake the test.
     os.utime(target, ns=(target.stat().st_atime_ns, before_mtime_ns + 1_000_000))
-    result = EditFileTool().execute(
-        {"path": "a.txt", "old_text": "aaaa", "new_text": "x"}, ctx
-    )
+    result = EditFileTool().execute({"path": "a.txt", "old_text": "aaaa", "new_text": "x"}, ctx)
     assert result.is_error
     assert "changed since" in result.content
 
@@ -360,12 +349,16 @@ def test_edit_stale_even_when_size_unchanged(ctx: ToolContext) -> None:
 def test_successive_edits_stay_fresh(ctx: ToolContext) -> None:
     _write(ctx.workdir, "a.txt", b"one two\n")
     _read(ctx, "a.txt")
-    assert not EditFileTool().execute(
-        {"path": "a.txt", "old_text": "one", "new_text": "1"}, ctx
-    ).is_error
-    assert not EditFileTool().execute(
-        {"path": "a.txt", "old_text": "two", "new_text": "2"}, ctx
-    ).is_error
+    assert (
+        not EditFileTool()
+        .execute({"path": "a.txt", "old_text": "one", "new_text": "1"}, ctx)
+        .is_error
+    )
+    assert (
+        not EditFileTool()
+        .execute({"path": "a.txt", "old_text": "two", "new_text": "2"}, ctx)
+        .is_error
+    )
     assert (ctx.workdir / "a.txt").read_bytes() == b"1 2\n"
 
 

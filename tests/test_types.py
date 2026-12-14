@@ -168,9 +168,7 @@ def test_message_openai_chat_round_trip() -> None:
     assert Message.from_dict(tool_wire) == tool_msg
 
     # Empty tool_calls list normalizes to None so round-trip stays identical
-    empty_tc_msg = Message.from_dict(
-        {"role": "assistant", "content": "hi", "tool_calls": []}
-    )
+    empty_tc_msg = Message.from_dict({"role": "assistant", "content": "hi", "tool_calls": []})
     assert empty_tc_msg.tool_calls is None
     assert "tool_calls" not in empty_tc_msg.to_dict()
     assert Message.from_dict(empty_tc_msg.to_dict()) == empty_tc_msg
@@ -184,9 +182,7 @@ def test_message_from_dict_validation() -> None:
         Message.from_dict({"role": "hacker", "content": "bad role"})
 
     with pytest.raises(ValueError, match="content"):
-        Message.from_dict(
-            {"role": "user", "content": [{"type": "text", "text": "multimodal"}]}
-        )
+        Message.from_dict({"role": "user", "content": [{"type": "text", "text": "multimodal"}]})
 
     with pytest.raises(ValueError, match="content"):
         Message.from_dict({"role": "user", "content": 123})
@@ -405,9 +401,7 @@ def test_stage1_protocols_runtime_checkable() -> None:
         def before_tool(self, name: str, args: dict[str, Any], ctx: Any) -> HookDecision:
             return HookDecision()
 
-        def after_tool(
-            self, name: str, args: dict[str, Any], result: ToolResult, ctx: Any
-        ) -> None:
+        def after_tool(self, name: str, args: dict[str, Any], result: ToolResult, ctx: Any) -> None:
             return None
 
     class DummyDispatcher:
