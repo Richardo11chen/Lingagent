@@ -119,6 +119,7 @@
   - ANSI 正则按 ECMA-48 收紧：CSI 参数字节集扩为 `0x30–0x3F`（覆盖真彩色冒号写法 `38:2::r:g:b` 与私有前缀 `<=>`），Fe 双字符转义类明确排除 `[`（CSI）与 `]`（OSC），并覆盖字符集切换序列（如 `ESC ( B`）。
   - headless 名单补充 `SSH_ASKPASS_REQUIRE=never`（OpenSSH 8.4+），堵住 ssh 调 askpass 助手弹框的路径；注释措辞相应收敛。
   - **磁盘写上限**：轮询循环每 tick 检查输出文件大小，超过 100 MB（模块常量 `_MAX_OUTPUT_BYTES`）即杀进程树并置 `ShellRunResult.output_limit_exceeded`。这是独立新标志而非复用现有字段：复用 `cancelled` 会被 BashTool 转为 `CancelledError` 误杀整轮循环，复用 `timed_out` 会误导模型调大超时重试再写爆。`BashTool` 对该标志返回专门的自愈错误（报出已写字节数，建议管道接 head/tail 收窄输出）。检查优先级：取消 > 磁盘超限 > 超时。
+  - **轮询查大小用 `os.fstat(out.fileno()).st_size`（第二轮 review）**：对已打开的写入句柄做 fstat，在 Windows NTFS 上获取正在写入文件的实时大小更可靠，省去每 0.2 秒一次的路径解析，输出文件被意外移走时也不会抛 `FileNotFoundError`。
 - **Review 修复补记（2026-12-13，PR #3）**：
   - 轮询期间若发生 `KeyboardInterrupt` 等异常，先杀进程树再向上抛出，不允许子进程泄漏；taskkill 带 5 秒超时，失败降级 `proc.kill()`；杀树后的 `wait()` 也有 5 秒上限，超时再补一次 kill。
   - `bash_path=` 显式传入时同样做 `is_file()` 与 WSL 校验；bash.exe 可能位于 `<root>/bin` 或 `<root>/usr/bin`，`usr/bin` 按实际位置推导，避免拼出 `usr/usr/bin`。

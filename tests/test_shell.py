@@ -144,10 +144,12 @@ def test_headless_env_forced_on_both_platforms(monkeypatch: pytest.MonkeyPatch) 
     monkeypatch.setenv("PAGER", "less")
     monkeypatch.setenv("GIT_TERMINAL_PROMPT", "1")
     monkeypatch.setenv("TERM", "xterm-256color")
+    monkeypatch.setenv("SSH_ASKPASS_REQUIRE", "force")
     for windows in (True, False):
         env = _build_env(None, windows=windows)
         assert env["GIT_TERMINAL_PROMPT"] == "0"
         assert env["GCM_INTERACTIVE"] == "never"
+        assert env["SSH_ASKPASS_REQUIRE"] == "never"
         assert env["PAGER"] == "cat"
         assert env["GIT_PAGER"] == "cat"
         assert env["NO_COLOR"] == "1"

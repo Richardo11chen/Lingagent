@@ -225,7 +225,9 @@ def _run_shell(
                 except subprocess.TimeoutExpired:
                     if cancel is not None and cancel.is_set():
                         cancelled = True
-                    elif output_file.stat().st_size > _MAX_OUTPUT_BYTES:
+                    elif os.fstat(out.fileno()).st_size > _MAX_OUTPUT_BYTES:
+                        # fstat on the open handle: live size on NTFS, no path
+                        # lookup per tick, and immune to the file being moved.
                         output_limit_exceeded = True
                     elif time.monotonic() >= deadline:
                         timed_out = True
