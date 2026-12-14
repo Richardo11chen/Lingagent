@@ -1,4 +1,5 @@
 # `lingagent` 整体软件架构设计
+
 > **定位**：面向 Python 3.12+、原生跨 Windows / Linux、采用 **“稳定内核 + 按扩展轴分包 + 独立接入层”** 结构的 Agent Harness，同时服务 **当下中级模型（极简护栏 + 业界标准记忆）** 与 **未来前沿模型（极简自治释放上限）**。
 >
 
@@ -7,6 +8,7 @@
 ## 全局总览（30 秒速览）
 
 ### 四条不可打破的全局不变量
+
 1. **一套主循环，双模式 Profile 驱动**：`core/agent.py` 严禁按 `profile.name` 分支，永远只读声明式 `Profile` 的正交能力字段；Profile 在会话启动时锁定。
 2. **稳定内核 + 依赖倒置**：`core/` 只依赖 `core/types.py` 与 `core/protocols.py`，**绝不导入** `providers/`、`tools/`、`context/`、`trace/` 的任何具体实现；四大扩展包之间**彼此零互引**。
 3. **极简护栏**：只保留不加真会炸的底线保护（极简参数校验、异常转文本、防 OOM 落盘截断、读写双白名单、子进程剔除 `*_API_KEY`），不堆砌重框架；`ToolHook` 仅留默认空挂钩位。
@@ -86,6 +88,7 @@ lingagent/
 > **阶段目标**：造好结实的“船体”——建起终态包骨架、`core/` 基础层与跨 Windows/Linux 的 4 个内置工具（`read_file` / `write_file` / `edit_file` / `bash`）和统一中间件。本阶段**不接任何大模型 API**，所有逻辑 100% 离线 `pytest` + `pyright` 验证通过。
 
 ### 1.1 `pyproject.toml` 与依赖分层
+
 ```toml
 [project]
 name = "lingagent"
@@ -108,12 +111,18 @@ dev = ["pytest>=8.0", "pyright>=1.1", "ruff>=0.8"]
 ```
 
 ### 1.2 核心数据类型与协议（`core/types.py` & `core/protocols.py`）
+
 - **`core/types.py`**（零内部依赖）：
   - `MIN_TOOL_OUTPUT_MAX_CHARS = 1_000`（工具输出截断预算统一下限常量）；
+
   - `ToolCall(id, name, arguments, raw_arguments=None, parse_error=None)`（`parse_error` 仅作内存标记，`to_dict()` 不输出）、`ToolResult(content, is_error=False, output_file: Path | None = None)`、`ShellRunResult`；
+
   - `Message(role, content, tool_calls, tool_call_id, raw_extra)`，提供 `to_dict()` / `from_dict()` 1:1 映射 OpenAI Chat dict（`raw_extra` 约定含 `"_vendor"` 标签）；
+
   - `LLMResponse`、`Usage`（含 `cached_tokens`）、`AgentEvent`、`HookDecision`、`CompactionResult`、`AgentRunResult`（`status: RunStatus`）；
+
   - `Profile` 声明式配置数据类（`__post_init__` 校验 `tool_output_max_chars >= MIN_TOOL_OUTPUT_MAX_CHARS`、`max_turns >= 1`、`max_cost_usd >= 0`、`bash_max_timeout_s >= 1`）：
+
     ```python
     @dataclass
     class Profile:
@@ -129,10 +138,13 @@ dev = ["pytest>=8.0", "pyright>=1.1", "ruff>=0.8"]
         allow_outside_workdir: bool = False
         bash_max_timeout_s: int | None = 600  # None 表示不设单命令超时硬上限
     ```
+
   - **统一异常体系**（供 Stage 1～3 使用，提前定型在 `types.py`）：
     - 基类：`LingAgentError`、取消信号 `CancelledError(LingAgentError)`、协议异常基类 `ProviderError(LingAgentError)`；
     - 5 种协议异常：`RateLimitError(retry_after, message)`、`ContextOverflowError(message)`、`AuthError(message)`、`InvalidTranscriptError(message)`、`ProviderRequestError(status: int | None, retryable, message)`（无 HTTP 响应的传输/超时错误 `status=None`）。
+
 - **`core/protocols.py`（Stage 1 协议子集）**：
+
   ```python
   class ToolContext(Protocol):
       # S1 子集：路径守卫以方法暴露（具体实现内部委托 PathPolicy），
@@ -188,6 +200,7 @@ dev = ["pytest>=8.0", "pyright>=1.1", "ruff>=0.8"]
   ```
 
 ### 1.3 跨平台原子写盘与路径/双白名单（`core/io.py`）
+
 - **居中截断 `truncate_middle(content, max_chars, *, full_path=None)`**：保留首尾、中段替换为含真实截断字符数与完整输出路径提示的标记；标记自身计入 `max_chars` 预算，返回串绝不超预算（供 `tools/registry.py` 统一调用，S3 折叠旧工具输出亦可复用）。
 - **原子写盘 `atomic_write_bytes(target: Path, data: bytes)`**（供 `write_file`、`edit_file` 与 Stage 3 `TranscriptStore` 复用）：
   1. 在 `target.parent` 同目录创建随机临时文件 `.{target.name}.{uuid4().hex[:8]}.tmp`；
@@ -207,6 +220,7 @@ dev = ["pytest>=8.0", "pyright>=1.1", "ruff>=0.8"]
   - **边界声明**：此白名单仅是防中级模型手滑误改项目外文件的极简护栏，**不是 OS 级安全沙箱**。
 
 ### 1.4 跨平台 `ShellBackend` 与后台进程边界（`tools/shell.py` & `tools/bash.py`）
+
 - **Linux / macOS**：`/bin/bash -lc`，`start_new_session=True`，超时/取消调用 `os.killpg(pid, SIGKILL)`；构造期校验 bash 存在且可执行（默认 `/bin/bash`，可经 `bash_path` 显式指定），缺失即 Fail Fast。
 - **Windows（强制要求 Git Bash，不降级 PowerShell）**：
   - 按 `LINGAGENT_BASH` 环境变量 → `git --exec-path` 反推 → 常见默认目录（如 `C:\Program Files\Git\bin\bash.exe`）依次定位真正的 Git Bash（严防撞车 WSL 的 `System32\bash.exe`）；找不到时**启动即快速失败（Fail Fast）**并打印清晰安装指引；
@@ -220,6 +234,7 @@ dev = ["pytest>=8.0", "pyright>=1.1", "ruff>=0.8"]
   - **Windows**：明确提示避免跨轮次脱管后台进程，测试本地服务时在单条命令内完成“启动 → 探测 → 关闭”闭环（如 `trap "kill $PID 2>/dev/null" EXIT`）。
 
 ### 1.5 文件工具与统一中间件（`tools/fs.py` & `tools/registry.py`）
+
 - **`tools/fs.py`**（3 个内置文件工具）：
   - **`read_file`**：按行流式读取，支持 `offset` / `limit` 分页与单次上限（默认 200 行或 256 KB），严防大文件 OOM；每行带"行号 + Tab"前缀（描述中明确提醒勿将前缀复制进 `old_text`），超过 2000 字符的单行做尾部截断并附标记，避免一行脏数据堵死整页；
   - **`write_file`**：走写白名单 + `atomic_write_bytes`；已存在的文件须先经 `read_file` 读取，且自上次读取后被外部修改（`(mtime_ns, size)` 指纹不符）时拒绝重写；
@@ -232,6 +247,7 @@ dev = ["pytest>=8.0", "pyright>=1.1", "ruff>=0.8"]
   5. **零重复落盘 + 居中截断 + 构造期预算校验**：`ToolContext` 与显式配置 `tool.max_output_chars` 均在构造/注册期 Fail Fast 校验 `>= MIN_TOOL_OUTPUT_MAX_CHARS`（`1_000`）；运行期若 `len(result.content) > max_chars`，仅当 `result.output_file is None` 时将其落盘至 `ctx.next_output_path()`，再统一执行 `truncate_middle(content, max_chars, full_path=result.output_file)`。
 
 ### Stage 1 验收测试清单（全部离线可跑）
+
 - [x] Windows `/d/...` 路径归一化、越界与软链接拦截、未装 Git Bash 时 Fail Fast 报错清晰；
 - [x] `output_dir` 可读不可写、`expose_transcript_path=True` 时仅 `transcript.json` 单文件可写（`.state/transcript.last_good.json` 仍受保护）；
 - [x] `read_file` 流式分页不 OOM；`edit_file` 保留 CRLF/BOM、拒改二进制、非 UTF-8 明确报错、非唯一匹配报错；Linux 下 `atomic_write_bytes` 保留 `+x`；
@@ -245,6 +261,7 @@ dev = ["pytest>=8.0", "pyright>=1.1", "ruff>=0.8"]
 > **阶段目标**：基于 Stage 1 底座，接入可拓展 `Provider` 协议层（先实现 `OpenAIChatProvider`）、纯净 `core/agent.py` 主循环与 `cli/main.py` 组装入口，接真实中级模型跑通端到端多轮读改测任务。
 
 ### 2.1 新增/补齐文件
+
 - `core/protocols.py`（补齐冻结 `Provider`、`TraceSink`、`TranscriptStore`、`ContextStrategy` 4 个 Protocol；`context/` 与 `trace/` 具体实现仍于 Stage 3 再建）
 - `providers/__init__.py`（`ProviderRegistry`）、`providers/openai_chat.py`
 - `core/agent.py`（`AgentLoop`）
@@ -252,6 +269,7 @@ dev = ["pytest>=8.0", "pyright>=1.1", "ruff>=0.8"]
 - `cli/main.py`（Composition Root）
 
 ### 2.2 协议接口与异常归一化（`providers/openai_chat.py`）
+
 ```python
 class Provider(Protocol):
     name: str
@@ -279,12 +297,14 @@ class TraceSink(Protocol):
     ) -> None: ...
     def on_event(self, event: AgentEvent) -> None: ...
 ```
+
 - **5 种异常翻译**：`OpenAIChatProvider` 负责把所有 HTTP 状态码与厂商错误体翻译为 `RateLimitError` / `ContextOverflowError` / `AuthError` / `InvalidTranscriptError` / `ProviderRequestError`，`core/agent.py` 绝不碰原始 HTTP 错误码。
 - **`raw_extra` 的 `_vendor` 隔离铁律**：序列化 HTTP 请求时，每个 Provider **仅解包与自己 `_vendor` 匹配的 `raw_extra` 字段**（如 DeepSeek 的 `reasoning_content`），不认识的字段发包时自动忽略但磁盘原样保留，避免跨厂商切换模型报 400。
 - **无环字节级追踪回调**：拼好真实 HTTP JSON 后调用 `on_wire_request(body, "messages")`，`providers/` 完全不导入 `trace/`。
 - **同步 `httpx.Client.post()` 与 `CancelToken` 诚实边界**：Stage 2～3 采用同步 `httpx.Client.post()`，`CancelToken` 负责立即中断重试等待（`cancel.wait(backoff_s)`）与正在执行的 `bash` 进程树；等待远端回包的同步 HTTP 调用暂不毫秒级打断（留待 Stage 4 切流式时自然解决）。
 
 ### 2.3 纯净主循环与接入层（`core/agent.py` & `cli/main.py`）
+
 - **`core/agent.py`（`AgentLoop`）**：
   - **只导入 `core/types.py` 与 `core/protocols.py`**，通过构造函数注入 `provider`、`tools`、`store`（Stage 2 可先用极简内存/直通实现，Stage 3 无缝换入完整 `TranscriptStore`）、`strategy`、`trace`、`on_event`；
   - 严禁判断 `profile.name`，只读正交能力字段；
@@ -293,6 +313,7 @@ class TraceSink(Protocol):
 - **`cli/main.py`**：唯一的 Composition Root，读取命令行与配置、按 `--profile` 组装具体插件注入 `AgentLoop`、打印人类可读事件流并支持 `/compact [focus]`。
 
 ### Stage 2 验收测试清单
+
 - [x] 使用 `httpx.MockTransport` 离线测完 5 种异常归一化、退避重试、`CancelToken` 中断重试等待，以及跨厂商 `raw_extra` 不透传；
 - [x] 静态检查 `core/` 零导入 `providers/` / `tools/` / `cli/`；
 - [x] 验证 `ToolHook` 可拦截工具调用且不崩主循环；
@@ -305,6 +326,7 @@ class TraceSink(Protocol):
 > **阶段目标**：把 Stage 2 的内存历史升级为可热编辑、可回滚的 `transcript.json` 文件记忆引擎，落地业界标准“3 入口 + Step A/B”上下文压缩，补齐物理隔离字节级 `CallTrace` 与 `run_summary.json` 成绩单，完整跑通 `assisted` vs `freehand` 双模式对比。
 
 ### 3.1 新增/补齐文件
+
 - `core/protocols.py`（`TranscriptStore`、`ContextStrategy` Protocol 已于 Stage 2 Step 0 冻结；本阶段重点落地 `context/` 与 `trace/` 实现）
 - `context/store.py`（`TranscriptStore`）
 - `context/compaction.py`（`PassThroughStrategy` + `BatchThresholdStrategy`）
@@ -312,6 +334,7 @@ class TraceSink(Protocol):
 - `prompts/freehand.md`（~200 词极简环境说明）
 
 ### 3.2 `TranscriptStore`：热编辑、回滚与孤儿修补（`context/store.py`）
+
 ```python
 class TranscriptStore(Protocol):
     def load(self) -> list[dict[str, Any]]: ...
@@ -322,11 +345,13 @@ class TranscriptStore(Protocol):
     def rollback_to_last_good(self) -> bool: ...  # InvalidTranscriptError 时回滚
     def apply_replacement(self, new_items: list[dict[str, Any]]) -> None: ...
 ```
+
 - **统一权威格式**：磁盘 `transcript.json` 直接存标准 OpenAI Chat 消息数组 `{"items": [...]}`，写盘统一走 `core/io.py` 的 `atomic_write_bytes`。
 - **热编辑 + `tail` 合并 + 两级回滚**：维护 `saved_sha` 与 `saved_len`；每轮调用前与工具执行后检查 SHA256，检测到外部修改即保留本轮内存增量 `tail = items[saved_len:]` 合并，并挂 `edited_pending = True`；仅当 `Provider.chat()` 成功后刷新 `.state/transcript.last_good.json`；若抛 `InvalidTranscriptError` 且 `edited_pending == True`，自动回滚到 `last_good` 并把报错反馈给模型继续执行。
 - **崩溃孤儿修补**：启动续跑前扫描 `items`，若存在只有 `assistant(tool_calls)` 却缺少对应 `tool(tool_call_id)` 的半截记录，自动补一条 `[Interrupted before tool finished]`，避免发 API 直接 400。
 
 ### 3.3 上下文压缩：业界标准“3 入口 + Step A/B”（`context/compaction.py`）
+
 ```python
 class ContextStrategy(Protocol):
     name: str
@@ -342,6 +367,7 @@ class ContextStrategy(Protocol):
         focus: str | None = None,  # 手动 /compact [focus] 时传入聚焦提示
     ) -> CompactionResult | None: ...
 ```
+
 - **`freehand` Profile → `PassThroughStrategy`**：关闭自动压缩，完全由前沿模型结合 `status_line` 自主热改 `transcript.json`；但**保留用户手动 `/compact [focus]` 权力**。
 - **`assisted` Profile → `BatchThresholdStrategy`**：
   1. **3 入口合一**：
@@ -354,10 +380,12 @@ class ContextStrategy(Protocol):
   3. **防与热编辑冲突 + 归档**：压缩前先查磁盘 SHA（若检测到并发热编辑，热编辑优先、放弃本次自动压缩）；旧历史归档到 `log/outputs/compaction-XXXX.json`，再经 `TranscriptStore.apply_replacement()` 原子落盘并刷新 `saved_sha`/`saved_len`，同时记 `CallTrace.edit()` 与 `context_compacted` 事件。
 
 ### 3.4 物理隔离黑匣子与实验成绩单（`trace/`）
+
 - **`trace/calltrace.py`**：存放在会话目录外的 `.trace/<session_id>/`，避免模型读取自己删掉的上下文；采用内容寻址 `blobs.jsonl` + 前缀增量 `requests.jsonl`，通过 `on_wire_request` 100% 字节级无损记录真实 HTTP 请求、响应与每次上下文编辑 Diff。
 - **`trace/summary.py`**：运行结束自动输出 `run_summary.json`（记录 `profile`、`provider`、`model`、`os`、`status`、`turns`、`tool_calls`、`tool_errors`、`transcript_edits`、`compactions`、`tokens`、`cache_hit_ratio`、`cost_usd`、`elapsed_s`），方便跨模型与双模式拉表对比。
 
 ### Stage 3 验收测试清单
+
 - [ ] 模型热改 `transcript.json` 保留本轮 `tail`、写坏自动回滚 `last_good`、崩溃孤儿 `tool_call` 自动补齐；
 - [ ] 自动阈值优先走 Step A 折叠（降回安全线即省去 LLM 摘要）；仍超线或手动 `/compact [focus]` 走 Step B 滚动摘要；`ContextOverflowError` 自动强制压缩重试；全程绝不拆散 `tool_call`/`tool_result` 配对；并发热编辑优先；
 - [ ] `CallTrace` 能从 `blobs.jsonl` + `requests.jsonl` 字节级无损还原真实 HTTP body；

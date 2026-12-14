@@ -16,11 +16,13 @@
 > **状态：已在 `feat/s2-contracts`（Step 0）实施**
 
 ### 2.1 背景问题
+
 1. Stage 1 遗留的 `Profile.tool_output_max_chars`（`core/types.py`，默认 `40_000`）与 `ToolContext.tool_output_max_chars`（`tools/registry.py`）尚未做下限校验。
 2. 若配置值过小（`< len(marker)`），`core/io.py:truncate_middle()` 会静默退化为 `content[:max_chars]`，丢失截断标记与 `full_path` 提示。
 3. 若配置值 `<= 0`，`tools/registry.py`（L143）会直接跳过截断逻辑，存在误填 `0` 撑爆上下文的风险。
 
 ### 2.2 建议方案（实施前需先核对 `ARCHITECTURE.md`）
+
 1. **定义统一最小值常量**：
    - 在 `src/lingagent/core/types.py` 定义 `MIN_TOOL_OUTPUT_MAX_CHARS = 1_000`（已拍板），确保扣掉截断标记和较长 `full_path` 后仍能保留有效头尾正文；同步更新 `ARCHITECTURE.md` 与 `__all__`。
 2. **在构造/注册期 Fail Fast 校验（不要放到 `truncate_middle()` 里抛错）**：
@@ -53,6 +55,7 @@
 ## 4. Stage 2 核心模块待实施细则（并行线 A / 并行线 B / 收口线 C）
 
 ### 4.1 `providers/openai_chat.py`（并行线 A — 已实施）
+
 - **`_vendor` 标签隔离**：构造参数 `vendor: str | None = None`（默认回退 `self.name`）；出站调用 `msg.to_dict(vendor=self._vendor)`；入站非标准字段打上 `"_vendor": self._vendor` 存入 `Message.raw_extra`。
 - **5 种异常归一化**：`401/403 -> AuthError`、`429 -> RateLimitError(retry_after)`、`413` 或超限报错 `-> ContextOverflowError`、消息结构/配对报错 `-> InvalidTranscriptError`、`408/409/5xx` 及 `httpx.TimeoutException`/`NetworkError`/`RemoteProtocolError -> ProviderRequestError(retryable=True)`，其余 `4xx -> ProviderRequestError(retryable=False)`。
 - **缓存 token 与计费**：兼容 `usage.prompt_tokens_details.cached_tokens`（OpenAI）与 `usage.prompt_cache_hit_tokens`（DeepSeek）写入 `Usage.cached_tokens`；优先读响应 `usage.cost`，否则按可选本地定价表估算，未配置时 `cost_usd = None`。
@@ -76,6 +79,7 @@
   - **A/B 联动冒烟测试**：真实 `AgentLoop` + `OpenAIChatProvider(MockTransport)` 跑通单轮完整路径，提前验证两条独立交付线的拼装无摩擦。
 
 ### 4.2 `core/agent.py`（并行线 B — 已实施）
+
 - **调用形态**：同一 `AgentLoop` 实例支持多次顺序调用 `agent.run(user_input) -> AgentRunResult`，并暴露 `agent.compact(focus: str | None = None)`；Stage 2 内置 `InMemoryTranscriptStore` 作为默认 `store`（不提前建 `context/`，且不进入顶层 `lingagent.__all__`），同进程多实例完全独立并发安全。
 - **`status_line` 注入位置**：仅在当轮发给 Provider 的请求视图末条 `user` / `tool` 克隆消息末尾临时附加，**绝不拼到 `system` prompt**，也不回写持久化历史，以保护 Prefix Cache。
 - **`ToolCall.parse_error` 短路自愈**：循环头部先检查取消状态；若未取消且 `parse_error is not None`，跳过 `tools.dispatch()`，直接生成带 `tool_call_id` 的 `role="tool"` 错误消息并配对发射 `tool_start`/`tool_end`。
@@ -86,6 +90,7 @@
 - **`AgentEvent.type` 约定**：`run_start`、`turn_start`、`retry`、`llm_response`、`tool_start`、`tool_end`、`context_compacted`、`error`、`run_end`。
 
 ### 4.3 `prompts/assisted.md` 与 `cli/main.py`（收口线 C）
+
 - **`prompts/assisted.md`**：新增 `src/lingagent/prompts/__init__.py` 与 `assisted.md`，通过 `importlib.resources.files("lingagent.prompts")` 加载；以简洁英文说明工具使用纪律（优先 `read_file`/`edit_file`、`write_file` 仅用于新建/整文件重写、改前先读、遵循自愈报错）。
 - **配置优先级**：基于标准库 `tomllib` 支持用户级（`~/.lingagent/config.toml` / `~/.lingagent/lingagent.toml`）与项目级（`<workdir>/lingagent.toml`）配置，优先级：`CLI 参数 > 环境变量 > 项目级 toml > 用户级 toml > 默认值`。
 - **交互形态与目录**：支持 `-p` 单次非交互与 REPL（`/compact [focus]`、`/status`、`/help`、`/exit`）；默认 `session_dir = ~/.lingagent/sessions/<session_id>`、`output_dir = session_dir / "log" / "outputs"`（遵守物理分离不变量）。

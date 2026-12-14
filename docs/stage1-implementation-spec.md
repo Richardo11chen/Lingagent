@@ -14,11 +14,14 @@
 ## 2. 稳定内核细则（`core/`）
 
 ### 2.1 `core/types.py`
+
 - **异常继承层次**：
   - 统一基类 `LingAgentError(Exception)`；
   - 取消信号异常 `CancelledError(LingAgentError)`（供 `CancelToken` 中断传播，`ToolRegistry.dispatch()` 严禁吞掉）；
   - 协议异常基类 `ProviderError(LingAgentError)`，5 种协议异常（`RateLimitError`、`ContextOverflowError`、`AuthError`、`InvalidTranscriptError`、`ProviderRequestError`）均继承自 `ProviderError`；其中 `ProviderRequestError.status` 为 `int | None`（超时/断连等无 HTTP 响应的传输错误传 `None`）。
+
 - **`ToolCall` 结构与序列化**：
+
   ```python
   @dataclass
   class ToolCall:
@@ -28,13 +31,17 @@
       raw_arguments: str | None = None
       parse_error: str | None = None  # 仅内存标记，to_dict() 不输出
   ```
+
   - `raw_arguments` 保留模型原始参数字符串；`parse_error` 仅用于内存错误标记，`to_dict()` 必须严格输出标准 OpenAI Chat `tool_calls` 字典，绝不泄露 `parse_error`。
+
 - **`Message.from_dict()` 严格反序列化**：
   - 显式校验 `role` 必须属于 `{"system", "user", "assistant", "tool"}`、`content` 必须为 `str | None`（禁止静默 `str()` 强转）、`tool_call_id` 为 `str | None`，非法时统一抛 `ValueError`；
   - `tool_calls: []` 归一化为 `None`，保证 `Message.from_dict(msg.to_dict()) == msg` 且不向外发送空 `tool_calls` 数组。
+
 - **`Usage` 预留字段**：包含 `cached_tokens: int = 0`，用于 Stage 3 `run_summary.json` 计算 `cache_hit_ratio`。
 
 ### 2.2 `core/io.py`
+
 - **`PathPolicy` 纯白名单与物理分离不变量**：
   - **物理分离前置校验（Fail Fast）**：`PathPolicy.from_dirs()` 要求 `output_dir`、`session_dir` 各自与 `workdir` 互不重叠、互不嵌套（`_overlaps(a, b)`）；允许 `output_dir` 作为 `session_dir` 的子目录（如 `session_dir/log/outputs`），但禁止 `output_dir` 等于/包含 `session_dir` 或与 `session_dir/.state` 重叠，且 `expose_transcript_path=True` 必须传入 `session_dir`。违反时一律直接抛 `ValueError`（即使 `allow_outside_workdir=True` 亦强制校验），从根源上避免黑名单补丁并防止污染 `git status` 与 Stage 4 `/rewind` 快照；
   - **5 字段纯白名单 + 两端解析**：`PathPolicy` 仅保留 `workdir`、`allowed_read_roots`、`allowed_write_roots`、`allowed_write_files`、`allow_outside_workdir` 5 个字段，`__post_init__` 对 `workdir` 与 3 个白名单字段统一执行 `resolve()`；
@@ -57,6 +64,7 @@
 ## 3. 内置工具实现细则（`tools/fs.py` & `tools/bash.py`）
 
 ### 3.1 `read_file`
+
 - **参数与预算**：`path: str`、`offset: int = 1`（1-based 起始行）、`limit: int = 200`（单次上限 `200` 行或 `256 KB`）。
 - **二进制拦截**：打开读取前先嗅探前 `8 KB` 是否包含 `\x00`，若包含则明确报错拒读。
 - **流式窗口采样（防 OOM）**：
@@ -72,12 +80,14 @@
 - **刻意不引入**：多模态图片缩放读取（依赖额外图片库，当前核心仅 `httpx` + 文本消息，留到 Stage 4 多模态再按需引入）。
 
 ### 3.2 `write_file`
+
 - **极简 Schema**：仅 `path: str`、`content: str`（在 `prompts/assisted.md` 中约定仅用于新建文件或整文件重写）。
 - **自动建父目录**：经 `PathPolicy.check_write()` 校验通过后，自动执行 `target.parent.mkdir(parents=True, exist_ok=True)`，省去额外一轮 `bash mkdir -p`。
 - **原子落盘 + 精简返回**：统一调用 `core/io.py` 的 `atomic_write_bytes()`（保留既有文件权限 + Windows 瞬时文件锁重试），返回精简摘要：`Wrote {n} bytes to {rel_posix_path}`。
 - **先读后写与过期读拒绝（2026-12-14，issue #11 第一档）**：已存在的文件必须先在本会话经 `read_file` 读取才允许整文件重写；若文件的 `(mtime_ns, size)` 指纹与最近一次读/写记录不符（说明 `bash` 或外部进程改写过），拒绝重写并要求重读。新建文件不受影响。写入成功后会刷新指纹，因此紧接着的 `edit_file` 无需重读。
 
 ### 3.3 `edit_file`
+
 - **参数名**：`path: str`、`old_text: str`、`new_text: str`、`replace_all: bool = False`（2026-12-14，issue #11 第一档新增；为 `true` 时替换全部匹配，默认仍严格要求唯一匹配）。
 - **格式保真流水线**：
   1. 走 `PathPolicy.check_write()` 校验；
@@ -104,6 +114,7 @@
 | 批量 `edits[]` 区间重叠（若后续扩展批量编辑） | 明确指出是 `edits[i]` 与 `edits[j]` 区间重叠，提示合并为一个 edit。 |
 
 ### 3.4 `bash`
+
 - **参数与超时**：`command: str`、可选 `timeout_s: int`（默认 `120` 秒，允许上限 `600` 秒）。
 - **克制的退出码语义**：只要 `exit_code != 0`，统一追加 `Command exited with code {exit_code}` 并标记 `is_error=True`，**绝不对 `grep` 返回 1 等做启发式特判**。
 - **整棵进程树清理**：

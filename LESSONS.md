@@ -117,7 +117,7 @@
 - **准则 / 防呆做法**：Trace 采样经 `_safe_load_for_trace()` 降级保护（非 `dict` 元素在 store 加载与 `repair_orphans()` 中防御性转错或跳过）；工具取消时先配对发射 `tool_end(is_error=True, cancelled=True)` 再补写占位消息返回。
 - **参考**：`src/lingagent/core/agent.py`、`tests/test_agent.py` / PR #15
 
-### [Stage 2 · 并行线 A · providers/openai_chat.py & providers/__init__.py] Provider 严守 `ProviderError` 边界、400/422 状态码限定与预设工厂参数覆写
+### [Stage 2 · 并行线 A · providers/openai_chat.py & `providers/__init__.py`] Provider 严守 `ProviderError` 边界、400/422 状态码限定与预设工厂参数覆写
 
 - **触发场景**：（1）上游网关返回 `500`/`404` 报错体偶发含 `"token limit"` 等词；（2）`httpx.ProxyError`/`DecodingError` 等网络/解码异常未捕获；（3）调用 `registry.create("openai-compatible", name="deepseek", ...)` 报 `TypeError`。
 - **根因**：未限定状态码会导致 `5xx`/`404` 误触发上下文压缩而非退避重试；只捕获部分 `httpx` 子类会让未捕获异常击穿 `AgentLoop` 的 `except ProviderError:`；预设 lambda 若写 `Provider(name="preset", **kwargs)` 会与调用方显式传的 `name` 冲突。
