@@ -6,7 +6,7 @@ from collections.abc import Callable
 import json
 from pathlib import Path
 import threading
-from typing import Any
+from typing import Any, Literal
 
 import pytest
 
@@ -385,6 +385,12 @@ def test_stage1_protocols_runtime_checkable() -> None:
 
         def next_output_path(self) -> Path:
             return Path("out.log")
+
+        def note_file_state(self, path: Path) -> None:
+            return None
+
+        def file_state_status(self, path: Path) -> Literal["unseen", "fresh", "stale"]:
+            return "fresh"
 
     class DummyTool:
         name = "dummy"

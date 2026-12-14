@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from pathlib import Path
 import threading
-from typing import Any, Protocol, runtime_checkable
+from typing import Any, Literal, Protocol, runtime_checkable
 
 from lingagent.core.types import (
     AgentEvent,
@@ -36,6 +36,10 @@ class ToolContext(Protocol):
     def check_write(self, raw_path: str | Path) -> Path: ...
 
     def next_output_path(self) -> Path: ...
+
+    def note_file_state(self, path: Path) -> None: ...
+
+    def file_state_status(self, path: Path) -> Literal["unseen", "fresh", "stale"]: ...
 
 
 @runtime_checkable

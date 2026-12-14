@@ -6,7 +6,7 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 import threading
-from typing import Any
+from typing import Any, Literal
 
 from lingagent.core.io import PathPolicy, atomic_write_bytes, truncate_middle
 from lingagent.core.protocols import Tool, ToolHook
@@ -39,6 +39,7 @@ class ToolContext:
     api_key_env: str | None = None
     tool_output_max_chars: int = 40_000
     _output_counter: int = field(default=0, init=False, repr=False)
+    _file_states: dict[Path, tuple[int, int]] = field(default_factory=dict, init=False, repr=False)
 
     def __post_init__(self) -> None:
         if (
@@ -60,6 +61,26 @@ class ToolContext:
         self._output_counter += 1
         self.output_dir.mkdir(parents=True, exist_ok=True)
         return self.output_dir / f"output-{self._output_counter:04d}.log"
+
+    def note_file_state(self, path: Path) -> None:
+        """Record (mtime_ns, size) so later edits can detect external modifications."""
+        try:
+            st = path.stat()
+        except OSError:
+            self._file_states.pop(path, None)
+            return
+        self._file_states[path] = (st.st_mtime_ns, st.st_size)
+
+    def file_state_status(self, path: Path) -> Literal["unseen", "fresh", "stale"]:
+        """Compare the current file stat against the last noted state."""
+        recorded = self._file_states.get(path)
+        if recorded is None:
+            return "unseen"
+        try:
+            st = path.stat()
+        except OSError:
+            return "stale"
+        return "fresh" if (st.st_mtime_ns, st.st_size) == recorded else "stale"
 
 
 def _validate_args(name: str, args: dict[str, Any], parameters: dict[str, Any]) -> str | None:
