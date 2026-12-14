@@ -163,6 +163,7 @@ class ShellRunResult:
     output_preview: str
     timed_out: bool = False
     cancelled: bool = False
+    output_limit_exceeded: bool = False
     elapsed_s: float = 0.0
     total_bytes: int = 0
 

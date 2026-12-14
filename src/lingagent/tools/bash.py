@@ -97,6 +97,14 @@ class BashTool:
         if result.cancelled:
             raise CancelledError("bash command cancelled")
         content = result.output_preview
+        if result.output_limit_exceeded:
+            # Distinct from timeout: telling the model to raise timeout_s would
+            # just let it fill the disk again.
+            content += (
+                f"\nCommand output exceeded the size limit (wrote {result.total_bytes} bytes); "
+                "the process tree was killed. Narrow the output, e.g. pipe to head or tail."
+            )
+            return ToolResult(content=content, is_error=True, output_file=output_file)
         if result.timed_out:
             content += f"\nCommand timed out after {timeout_s}s; the process tree was killed."
             return ToolResult(content=content, is_error=True, output_file=output_file)

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+import re
 import signal
 import subprocess
 import threading
@@ -14,6 +15,31 @@ from lingagent.core.types import LingAgentError, ShellRunResult
 
 _POLL_INTERVAL_S = 0.2
 _PREVIEW_EDGE_BYTES = 2 * 1024 * 1024
+# Runaway-output guard: a command like `yes` could fill the disk long before its
+# timeout; the polling loop kills the tree once the output file passes this cap.
+_MAX_OUTPUT_BYTES = 100 * 1024 * 1024
+
+# Headless guardrails: git/credential managers may bypass stdin=DEVNULL and open
+# /dev/tty or pop a desktop auth dialog, ssh may invoke an askpass helper, and
+# pagers wait for keypresses. Forcing these turns a 120s hang into an immediate,
+# self-healable error.
+_HEADLESS_ENV = {
+    "GIT_TERMINAL_PROMPT": "0",
+    "GCM_INTERACTIVE": "never",
+    "SSH_ASKPASS_REQUIRE": "never",
+    "PAGER": "cat",
+    "GIT_PAGER": "cat",
+    "NO_COLOR": "1",
+    "TERM": "dumb",
+}
+
+_ANSI_ESCAPE_RE = re.compile(
+    r"\x1b\[[0-9:;<=>?]*[ -/]*[@-~]"  # CSI; ECMA-48 parameter bytes 0x30-0x3F incl. ':'
+    r"|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)"  # OSC, terminated by BEL or ST
+    r"|\x1b[()][A-Z0-9]"  # charset switching, e.g. ESC ( B
+    r"|\x1b[@-Z\\^_]"  # other Fe escapes; explicitly excludes [ (CSI) and ] (OSC)
+)
+_CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 
 
 class ShellBackendError(LingAgentError):
@@ -68,7 +94,7 @@ def _find_git_bash() -> Path:
 def _build_env(
     redact_env_keys: set[str] | None, *, windows: bool, usr_bin: Path | None = None
 ) -> dict[str, str]:
-    """Copy the environment, strip API keys, and inject MSYS/UTF-8 settings on Windows."""
+    """Copy the environment, strip API keys, force headless settings, add MSYS on Windows."""
     env = os.environ.copy()
     redact_exact = redact_env_keys or set()
     # Windows uppercases all environment keys; match redactions case-insensitively there.
@@ -79,6 +105,7 @@ def _build_env(
             del env[key]
         elif key in redact_exact or (windows and upper in redact_upper):
             del env[key]
+    env.update(_HEADLESS_ENV)
     if windows:
         env["MSYS_NO_PATHCONV"] = "1"
         env["PYTHONUTF8"] = "1"
@@ -118,6 +145,24 @@ def _wait_reaped(proc: subprocess.Popen[bytes]) -> None:
         proc.wait(timeout=5)
 
 
+def _clean_preview(text: str) -> str:
+    """Strip ANSI escapes, fold \\r progress overwrites, drop stray control chars.
+
+    Only the model-facing preview is cleaned; the on-disk log stays byte-exact.
+    """
+    text = _ANSI_ESCAPE_RE.sub("", text)
+    if "\r" in text:
+        lines = []
+        for line in text.split("\n"):
+            if "\r" in line:
+                # Progress bars rewrite one line via \r; keep the final state only.
+                segments = [seg for seg in line.split("\r") if seg]
+                line = segments[-1] if segments else ""
+            lines.append(line)
+        text = "\n".join(lines)
+    return _CONTROL_CHARS_RE.sub("", text)
+
+
 def _read_preview(output_file: Path, total_bytes: int) -> str:
     """Read at most 2 MB from each edge of the output file; never load it all."""
     with output_file.open("rb") as fh:
@@ -128,7 +173,7 @@ def _read_preview(output_file: Path, total_bytes: int) -> str:
             fh.seek(-_PREVIEW_EDGE_BYTES, os.SEEK_END)
             tail = fh.read()
             data = head + b"\n[... middle bytes omitted ...]\n" + tail
-    return data.decode("utf-8", errors="replace")
+    return _clean_preview(data.decode("utf-8", errors="replace"))
 
 
 def _run_shell(
@@ -149,6 +194,7 @@ def _run_shell(
     start = time.monotonic()
     timed_out = False
     cancelled = False
+    output_limit_exceeded = False
     with output_file.open("wb") as out:
         if os.name == "nt":
             proc = subprocess.Popen(
@@ -179,6 +225,10 @@ def _run_shell(
                 except subprocess.TimeoutExpired:
                     if cancel is not None and cancel.is_set():
                         cancelled = True
+                    elif os.fstat(out.fileno()).st_size > _MAX_OUTPUT_BYTES:
+                        # fstat on the open handle: live size on NTFS, no path
+                        # lookup per tick, and immune to the file being moved.
+                        output_limit_exceeded = True
                     elif time.monotonic() >= deadline:
                         timed_out = True
                     else:
@@ -198,6 +248,7 @@ def _run_shell(
         output_preview=_read_preview(output_file, total_bytes),
         timed_out=timed_out,
         cancelled=cancelled,
+        output_limit_exceeded=output_limit_exceeded,
         elapsed_s=time.monotonic() - start,
         total_bytes=total_bytes,
     )
@@ -245,9 +296,17 @@ class GitBashShellBackend:
 
 
 class PosixShellBackend:
-    """Linux/macOS backend: /bin/bash -lc with session-group cleanup."""
+    """Linux/macOS backend: bash -lc with session-group cleanup; fail fast if absent."""
 
     os_name = "posix"
+
+    def __init__(self, bash_path: Path | None = None) -> None:
+        self._bash = bash_path if bash_path is not None else Path("/bin/bash")
+        if not self._bash.is_file() or not os.access(self._bash, os.X_OK):
+            raise ShellBackendError(
+                f"bash not found or not executable: {self._bash}. "
+                "Install bash (e.g. apk add bash on Alpine) or pass bash_path explicitly."
+            )
 
     def run(
         self,
@@ -261,7 +320,7 @@ class PosixShellBackend:
     ) -> ShellRunResult:
         env = _build_env(redact_env_keys, windows=False)
         return _run_shell(
-            ["/bin/bash", "-lc", command],
+            [str(self._bash), "-lc", command],
             cwd=cwd,
             output_file=output_file,
             timeout_s=timeout_s,
@@ -271,7 +330,7 @@ class PosixShellBackend:
 
 
 def create_shell_backend() -> ShellBackend:
-    """Pick the backend for the current OS; fail fast if Windows lacks Git Bash."""
+    """Pick the backend for the current OS; fail fast if no usable shell exists."""
     if os.name == "nt":
         return GitBashShellBackend()
     return PosixShellBackend()
