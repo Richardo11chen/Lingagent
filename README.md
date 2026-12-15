@@ -15,7 +15,7 @@ Minimal, cross-platform Python 3.12+ Agent Harness with a stable core and orthog
 
 - **Stage 1** (`core/` foundations + built-in `tools/`): Completed
 - **Stage 2** (`providers/openai_chat.py`, `core/agent.py`, `cli/main.py`): Completed
-- **Stage 3** (`context/`, `trace/`, dual-mode `assisted` & `freehand` CLI): In progress (`v0.3.0` milestone)
+- **Stage 3** (`context/`, `trace/`, dual-mode `assisted` & `freehand` CLI): Completed (`v0.3.0`)
 - **Stage 4** (streaming, multimodal, `tui/` / `web/`, `/rewind`, `/btw`): Planned
 
 ## Development
