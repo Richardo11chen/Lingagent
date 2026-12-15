@@ -24,6 +24,8 @@ Requires Python 3.12+ and [uv](https://docs.astral.sh/uv/):
 
 ```bash
 uv sync
+uv run rumdl check .
+uv run ruff format --check .
 uv run ruff check .
 uv run pyright
 uv run pytest
