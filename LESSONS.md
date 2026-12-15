@@ -235,6 +235,47 @@
 
 <!-- 模块参考：context/、trace/、prompts/freehand.md -->
 
+### [Stage 3 · Step 0 & 并行线 A1 · core/agent.py & context/store.py] 在同步点前写盘或当场抛错会击穿热编辑与自动回滚链路
+
+- **场景**：工具执行期或 REPL 轮间空闲期外部修改/写坏 `transcript.json`，随后进入 `AgentLoop.run()` 或 REPL 辅助命令。
+- **原因**：同步前调用 `append()` 会用旧内存覆写磁盘；在 `sync_external_edits()` 或轮前压缩直接抛 `InvalidTranscriptError` 会绕过主循环回滚；只读命令误调 `sync_external_edits()` 会吃掉 SHA 变更导致漏记 `external_edit`。
+- **准则**：`run()` 入口在 `repair_orphans()` 和 `append(user_msg)` 之前先执行 `_sync_external_edits()`；`FileTranscriptStore.sync_external_edits()` 遇坏盘只置 `_disk_corrupt = True` 延迟至 `load()` 抛错，轮前自动压缩捕获 `InvalidTranscriptError` 跳过并交由回滚循环处理；`/fork` 等只读命令直接只读解析磁盘文件，不触碰 store 的外部编辑状态机。
+- **参考**：`src/lingagent/core/agent.py`、`src/lingagent/context/store.py`、`src/lingagent/cli/main.py` / PR #27、PR #28、PR #32
+
+### [Stage 3 · 并行线 A2 · context/compaction.py] 小窗口下独立按比例算出的微压缩目标线会高于触发线
+
+- **场景**：在 32k 或更小 `context_window` 下，`trigger_threshold = min(w * 0.80, w - 16_000)` 被 `reserve_tokens` 压低，但 Step A 目标线按 `w * 0.55` 独立计算时反而高于触发线（凡 `w < 35_556` 均倒挂）。
+- **原因**：只钳制触发线而未等比钳制微压缩目标线，导致 Step A 短路返回后水位仍高于触发线、连续多轮反复触发。
+- **准则**：Step A 短路安全目标线必须联动 `trigger_threshold` 钳制（`min(w * micro_safe_ratio, trigger_threshold * (micro_safe_ratio / trigger_ratio), max(0, trigger_threshold - 1))`），确保短路返回后显著低于触发线。
+- **参考**：`src/lingagent/context/compaction.py`、`tests/test_compaction.py` / PR #29
+
+### [Stage 3 · 并行线 A2 · context/compaction.py] 滚动摘要的贪心尾部保留会吸干全部新 Turn 导致二次压缩空转
+
+- **场景**：历史为 `[prev_summary, turn1, turn2]` 且已触发自动压缩或 `ContextOverflowError`（`force=True, focus=None`），但 `turn1 + turn2 <= effective_keep`。
+- **原因**：从后往前贪心保留后缀会把全部新 Turn 留在后缀、切点落在 `cut_idx = 1`（前缀仅剩旧 `<summary>`），随后误判为“无新内容”返回 `None`，导致自动压缩空转或超限兜底击穿主循环。
+- **准则**：当前缀仅含已有 `<summary>` 且 `cut_idx` 之后仍存在安全边界 `< len(items)` 时，强制推进切点纳入至少一个新安全 Turn 合并摘要；仅当整段历史只剩 `[prev_summary, 唯一不可再分尾部]` 且无 `focus` 时才返回 `None`。
+- **参考**：`src/lingagent/context/compaction.py`、`tests/test_compaction.py` / PR #29
+
+### [Stage 3 · 收口线 C · cli/main.py] 配置合并预填默认值会抢占按 Profile 区分的字段
+
+- **场景**：合并字典预先填入 `"bash_max_timeout_s": 600` 后，用户选 `--profile freehand`（预设不限超时 `None`）且未显式覆盖，仍被 `600` 抢占。
+- **原因**：把单个 Profile 的默认值当成全局初始值参与多层合并，下游无法区分“显式配置”与“预填默认”。
+- **准则**：依赖 Profile 预设的字段在多层合并前不预填常量；待确定最终 `profile` 后，再按「显式 CLI / 环境变量 / TOML > Profile 预设默认」回填。
+- **参考**：`src/lingagent/cli/main.py`、`tests/test_cli.py` / PR #32
+
+### [Stage 3 · 收口线 C · cli/main.py] 相对会话产物锚定进 workdir 会产出不可 `--resume` 的坏命令并污染工作区
+
+- **场景**：REPL `/clone <rel>` 或 `/fork <idx> <rel>` 按 `workdir` 解析相对目标，在工作区内落盘 `transcript.json` 并提示 `lingagent --resume <workdir>/<rel>`。
+- **原因**：`PathPolicy.from_dirs()` 禁止 `session_dir` 与 `workdir` 重叠，导致提示命令在当前工作区执行必报 `ConfigError` 并污染 Git 工作树。
+- **准则**：会话克隆/分叉的相对目标统一锚定至 `~/.lingagent/sessions`，落盘前校验目标不得与 `workdir` 或 `trace_dir` 重叠；测试对产物目录实跑一次 `--resume` 接缝验证，不止于断言文件存在。
+- **参考**：`src/lingagent/cli/main.py`、`tests/test_cli.py` / PR #32
+
+### [Stage 3 · 收口线 C · cli/main.py] 落盘早于目录隔离校验会残留半成品目录，且 `--resume` 提前解析 JSON 会阻断坏盘自愈
+
+- **场景**：非法重叠或文件型 `--session-dir`/`--trace-dir`、含损坏中间行的复用 `--trace-dir`，或在 `load_config()` 阶段提前解析 `--resume` 目标 JSON。
+- **准则**：路径重叠与“已存在路径不得为普通文件”校验必须早于 `FileTranscriptStore` / `CallTrace` / `RunSummaryCollector` 实例化，且构造期 `(OSError, ValueError)` 统一转抛 `ConfigError`；`--resume` 入口仅检查 `transcript.json` 存在，将坏盘交由 `FileTranscriptStore` + `AgentLoop` 回滚自愈。
+- **参考**：`src/lingagent/cli/main.py`、`tests/test_cli.py` / PR #32
+
 ---
 
 ## Stage 4：生态扩展与交互升级
