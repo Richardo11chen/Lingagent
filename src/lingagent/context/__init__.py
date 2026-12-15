@@ -1,7 +1,13 @@
-"""Dual-mode context storage, session cloning/forking, and safe turn helpers."""
+"""Dual-mode context storage, compaction strategies, and session cloning/forking."""
 
 from __future__ import annotations
 
+from lingagent.context.compaction import (
+    BatchThresholdStrategy,
+    PassThroughStrategy,
+    estimate_message_tokens,
+    estimate_messages_tokens,
+)
 from lingagent.context.store import (
     FileTranscriptStore,
     clone_session,
@@ -11,8 +17,12 @@ from lingagent.context.store import (
 )
 
 __all__ = [
+    "BatchThresholdStrategy",
     "FileTranscriptStore",
+    "PassThroughStrategy",
     "clone_session",
+    "estimate_message_tokens",
+    "estimate_messages_tokens",
     "find_safe_turn_boundaries",
     "fork_session",
     "repair_orphan_tool_calls",
