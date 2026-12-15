@@ -10,6 +10,7 @@ from pathlib import Path
 import sys
 from typing import Any
 
+from lingagent.core.io import atomic_write_bytes
 from lingagent.core.protocols import TraceSink
 from lingagent.core.types import AgentEvent, LLMResponse
 
@@ -44,12 +45,37 @@ def _append_jsonl(path: Path, record: dict[str, Any]) -> None:
         fh.write(json.dumps(record, ensure_ascii=False, default=_json_default) + "\n")
 
 
-def _read_jsonl(path: Path) -> list[dict[str, Any]]:
+def _read_jsonl(path: Path, *, repair_torn_tail: bool = False) -> list[dict[str, Any]]:
+    """Read an append-only JSONL log, tolerating a torn final line from a crash mid-append.
+
+    A malformed earlier line still raises: only the tail may be crash damage. With
+    ``repair_torn_tail`` the valid prefix is atomically rewritten (with a trailing
+    newline) so later appends cannot glue onto the damaged tail.
+    """
     if not path.is_file():
         return []
-    return [
-        json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()
-    ]
+    data = path.read_bytes()
+    lines = data.splitlines(keepends=True)
+    records: list[dict[str, Any]] = []
+    valid_end = 0
+    for idx, raw in enumerate(lines):
+        if not raw.strip():
+            valid_end += len(raw)
+            continue
+        try:
+            record = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            if idx == len(lines) - 1:
+                break  # Torn tail: earlier records stay valid.
+            raise ValueError(f"{path.name}: corrupt record at line {idx + 1}") from exc
+        records.append(record)
+        valid_end += len(raw)
+    if repair_torn_tail:
+        if valid_end != len(data):
+            atomic_write_bytes(path, data[:valid_end])
+        elif data and not data.endswith(b"\n"):
+            atomic_write_bytes(path, data + b"\n")
+    return records
 
 
 def _resolve_message_hashes(entry: dict[str, Any], requests: Sequence[dict[str, Any]]) -> list[str]:
@@ -74,10 +100,13 @@ class CallTrace:
     def __init__(self, trace_dir: Path) -> None:
         self._dir = trace_dir
         self._dir.mkdir(parents=True, exist_ok=True)
+        # Repair crash-damaged tails on every log before appending to it again.
         self._blob_hashes: set[str] = {
-            blob["hash"] for blob in _read_jsonl(self._dir / _BLOBS_FILE)
+            blob["hash"] for blob in _read_jsonl(self._dir / _BLOBS_FILE, repair_torn_tail=True)
         }
-        requests = _read_jsonl(self._dir / _REQUESTS_FILE)
+        requests = _read_jsonl(self._dir / _REQUESTS_FILE, repair_torn_tail=True)
+        for name in (_RESPONSES_FILE, _EDITS_FILE, _EVENTS_FILE):
+            _read_jsonl(self._dir / name, repair_torn_tail=True)
         self._seq = len(requests)
         self._prev_seq: int | None = None
         self._prev_hashes: list[str] | None = None

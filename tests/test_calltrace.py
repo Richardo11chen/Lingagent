@@ -276,3 +276,79 @@ def test_optional_wire_fields_roundtrip(tmp_path: Path) -> None:
     body = _body([_msg("user", "x")], stream=False, max_tokens=None, n=1)
     trace.on_wire_request(body, "messages")
     assert reconstruct_request(trace_dir, 0) == body
+
+
+def test_torn_tail_tolerated_by_readonly_reconstruct(tmp_path: Path) -> None:
+    trace_dir = tmp_path / "trace"
+    trace = CallTrace(trace_dir)
+    body = _body([_msg("user", "a")])
+    trace.on_wire_request(body, "messages")
+    requests = trace_dir / "requests.jsonl"
+    before = requests.read_bytes()
+    # Simulate a crash mid-append: partial JSON without a trailing newline.
+    requests.write_bytes(before + b'{"seq": 1, "messages_key": "mess')
+    assert reconstruct_request(trace_dir, 0) == body
+    assert requests.read_bytes() != before, "pure reader must not modify the log"
+
+
+def test_init_repairs_torn_tail_and_appends_stay_parseable(tmp_path: Path) -> None:
+    trace_dir = tmp_path / "trace"
+    first = CallTrace(trace_dir)
+    m1 = _msg("system", "s")
+    first.on_wire_request(_body([m1]), "messages")
+    for name in ("blobs.jsonl", "requests.jsonl", "responses.jsonl", "edits.jsonl", "events.jsonl"):
+        path = trace_dir / name
+        existing = path.read_bytes() if path.exists() else b""
+        path.write_bytes(existing + b'{"torn": tru')
+    resumed = CallTrace(trace_dir)
+    m2 = _msg("user", "u1")
+    resumed.on_wire_request(_body([m1, m2]), "messages")
+    resumed.on_event(AgentEvent(type="run_start"))
+    entries = _read_lines(trace_dir / "requests.jsonl")
+    assert entries[1]["seq"] == 1
+    assert entries[1]["prev_seq"] == 0
+    assert reconstruct_request(trace_dir, 1) == _body([m1, m2])
+    assert len(_read_lines(trace_dir / "events.jsonl")) == 1
+
+
+def test_missing_trailing_newline_is_normalized_on_init(tmp_path: Path) -> None:
+    trace_dir = tmp_path / "trace"
+    first = CallTrace(trace_dir)
+    first.on_wire_request(_body([_msg("user", "a")]), "messages")
+    requests = trace_dir / "requests.jsonl"
+    # Crash after the JSON bytes but before the newline: record is complete yet unterminated.
+    requests.write_bytes(requests.read_bytes().rstrip(b"\n"))
+    resumed = CallTrace(trace_dir)
+    assert requests.read_bytes().endswith(b"\n")
+    resumed.on_wire_request(_body([_msg("user", "b")]), "messages")
+    assert len(_read_lines(requests)) == 2
+    assert reconstruct_request(trace_dir, 1) == _body([_msg("user", "b")])
+
+
+def test_corrupt_middle_line_raises_instead_of_silent_drop(tmp_path: Path) -> None:
+    trace_dir = tmp_path / "trace"
+    trace = CallTrace(trace_dir)
+    trace.on_wire_request(_body([_msg("user", "a")]), "messages")
+    trace.on_wire_request(_body([_msg("user", "b")]), "messages")
+    requests = trace_dir / "requests.jsonl"
+    lines = requests.read_bytes().splitlines(keepends=True)
+    requests.write_bytes(lines[0] + b"not json\n" + lines[1])
+    with pytest.raises(ValueError, match="corrupt record at line 2"):
+        CallTrace(trace_dir)
+
+
+def test_long_incremental_chain_reconstructs_any_seq(tmp_path: Path) -> None:
+    trace_dir = tmp_path / "trace"
+    trace = CallTrace(trace_dir)
+    messages = [_msg("system", "s")]
+    bodies = []
+    for idx in range(100):
+        messages = messages + [_msg("user", f"turn {idx}")]
+        body = _body(messages)
+        bodies.append(body)
+        trace.on_wire_request(body, "messages")
+    entries = _read_lines(trace_dir / "requests.jsonl")
+    assert all("appended_hashes" in entry for entry in entries[1:])
+    assert reconstruct_request(trace_dir, 99) == bodies[99]
+    assert reconstruct_request(trace_dir, 49) == bodies[49]
+    assert reconstruct_request(trace_dir, 0) == bodies[0]
