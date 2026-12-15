@@ -759,6 +759,7 @@ def test_commit_good_and_sync_external_edits_ordering(tmp_path: Path) -> None:
     # Tool turn: commit_good -> append:assistant -> sync_external_edits -> append:tool
     # (no commit_good after tool execution). Text turn: append:assistant -> commit_good.
     assert store.ops == [
+        "sync_external_edits",  # run() entry before repair_orphans / append:user
         "repair_orphans",
         "append:user",
         "sync_external_edits",  # turn 1 pre-request
@@ -909,7 +910,7 @@ def test_repair_orphans_runs_before_append_user_and_records_trace(tmp_path: Path
     )
     res = agent.run("continue")
     assert res.status == "completed"
-    assert store.ops[:2] == ["repair_orphans", "append:user"]
+    assert store.ops[:3] == ["sync_external_edits", "repair_orphans", "append:user"]
     assert trace.edits[0][0] == "repair_orphans"
     assert trace.edits[0][3] == {"repaired": 1}
     loaded = store.load()
@@ -1139,7 +1140,7 @@ def test_compact_method_and_auto_compaction_yields_on_hot_edit(tmp_path: Path) -
 
     # Auto compaction yields if concurrent hot edit happened while maybe_compact was running,
     # yet still accounts any LLM spend incurred during compaction.
-    concurrent_store = RecordingStore(external_edits_sequence=[False, True])
+    concurrent_store = RecordingStore(external_edits_sequence=[False, False, True])
     compaction_spend = Usage(
         prompt_tokens=300, completion_tokens=50, total_tokens=350, cost_usd=0.02
     )
@@ -1253,3 +1254,369 @@ def test_constructor_validation_and_ast_import_boundary(tmp_path: Path) -> None:
                 "lingagent.core.types",
                 "lingagent.core.protocols",
             )
+
+
+def test_sync_external_edits_emits_external_edit_across_all_five_sites(tmp_path: Path) -> None:
+    class ScriptedHotEditStore(RecordingStore):
+        def __init__(self, patches: list[list[dict[str, Any]] | str | None]) -> None:
+            super().__init__()
+            self._patches = list(patches)
+            self._corrupt = False
+
+        def load(self) -> list[dict[str, Any]]:
+            if self._corrupt:
+                raise InvalidTranscriptError("corrupt after hot edit")
+            return super().load()
+
+        def repair_orphans(self) -> int:
+            self.ops.append("repair_orphans")
+            if self._corrupt:
+                return 0
+            return InMemoryTranscriptStore.repair_orphans(self)
+
+        def sync_external_edits(self) -> bool:
+            self.ops.append("sync_external_edits")
+            patch = self._patches.pop(0) if self._patches else None
+            if patch == "corrupt":
+                self._corrupt = True
+                return True
+            if isinstance(patch, list):
+                self._items = list(patch)
+                return True
+            return False
+
+        def append(self, items: list[dict[str, Any]]) -> None:
+            roles = ",".join(str(i.get("role")) for i in items)
+            self.ops.append(f"append:{roles}")
+            if not self._corrupt:
+                InMemoryTranscriptStore.append(self, items)
+
+        def rollback_to_last_good(self) -> bool:
+            self._corrupt = False
+            return super().rollback_to_last_good()
+
+    # Sites 2 & 3: turn pre-request (turn 1) and post-tool (before append:tool).
+    store1 = ScriptedHotEditStore(
+        [
+            None,  # site 1: run() entry
+            [{"role": "user", "content": "hot-edited pre-turn"}],  # site 2: turn 1 pre-request
+            [
+                {"role": "user", "content": "hot-edited pre-turn"},
+                {"role": "assistant", "content": "edited-during-tool"},
+            ],  # site 3: post-tool before append(tool_msgs)
+            None,  # turn 2 pre-request
+        ]
+    )
+    trace1 = RecordingTrace()
+    agent1 = AgentLoop(
+        provider=FakeProvider(
+            [
+                LLMResponse(
+                    message=Message(
+                        role="assistant",
+                        content=None,
+                        tool_calls=[ToolCall(id="c1", name="read_file", arguments={})],
+                    )
+                ),
+                LLMResponse(message=Message(role="assistant", content="done")),
+            ]
+        ),
+        tools=FakeTools(),
+        tool_ctx=_make_ctx(tmp_path, "s1"),
+        profile=_make_profile(),
+        system_prompt="SYS",
+        store=store1,
+        trace=trace1,
+    )
+    res1 = agent1.run("initial")
+    assert res1.status == "completed"
+    ext_edits1 = [e for e in trace1.edits if e[0] == "external_edit"]
+    assert len(ext_edits1) == 2
+    assert ext_edits1[0][1] == [{"role": "user", "content": "initial"}]
+    assert ext_edits1[0][2] == [{"role": "user", "content": "hot-edited pre-turn"}]
+    assert ext_edits1[0][3] is None
+    assert ext_edits1[1][1] != ext_edits1[1][2]
+    assert ext_edits1[1][2][-1] == {"role": "assistant", "content": "edited-during-tool"}
+
+    # Sites 4 & 5: auto-compaction concurrent-edit supersede + manual agent.compact().
+    store2 = ScriptedHotEditStore(
+        [
+            None,  # site 1: run() entry
+            None,  # site 2: turn 1 pre-request (not edited -> enters _run_compaction)
+            [{"role": "user", "content": "concurrent hot edit"}],  # site 4: supersede check
+            [{"role": "user", "content": "manual pre-compact edit"}],  # site 5: agent.compact()
+        ]
+    )
+    trace2 = RecordingTrace()
+    strategy2 = FakeStrategy(
+        [
+            CompactionResult(new_items=[{"role": "user", "content": "stale"}], kind="summary"),
+            CompactionResult(new_items=[{"role": "user", "content": "compacted"}], kind="manual"),
+        ]
+    )
+    agent2 = AgentLoop(
+        provider=FakeProvider([LLMResponse(message=Message(role="assistant", content="ok"))]),
+        tools=FakeTools(),
+        tool_ctx=_make_ctx(tmp_path, "s2"),
+        profile=_make_profile(),
+        system_prompt="SYS",
+        store=store2,
+        strategy=strategy2,
+        trace=trace2,
+    )
+    agent2._last_prompt_tokens = 2_000
+    res2 = agent2.run("start")
+    assert res2.status == "completed"
+    manual_res = agent2.compact()
+    assert manual_res is not None
+    ext_edits2 = [e for e in trace2.edits if e[0] == "external_edit"]
+    assert len(ext_edits2) == 2
+    assert ext_edits2[0][1] == [{"role": "user", "content": "start"}]
+    assert ext_edits2[0][2] == [{"role": "user", "content": "concurrent hot edit"}]
+    assert ext_edits2[1][2] == [{"role": "user", "content": "manual pre-compact edit"}]
+
+    # Site 1 (REPL idle edit): preserved BEFORE append(user), skipping turn-1 auto-compact.
+    repl_store = ScriptedHotEditStore(
+        [
+            None,  # run 1 entry
+            None,  # run 1 turn 1
+            [{"role": "user", "content": "idle-edited-history"}],  # run 2 entry (REPL idle edit)
+            None,  # run 2 turn 1 (disk SHA unchanged)
+        ]
+    )
+    repl_trace = RecordingTrace()
+    repl_strategy = FakeStrategy([])
+    repl_provider = FakeProvider(
+        [
+            LLMResponse(
+                message=Message(role="assistant", content="r1"),
+                usage=Usage(prompt_tokens=2_000, completion_tokens=10, total_tokens=2_010),
+            ),
+            LLMResponse(message=Message(role="assistant", content="r2")),
+        ]
+    )
+    agent_repl = AgentLoop(
+        provider=repl_provider,
+        tools=FakeTools(),
+        tool_ctx=_make_ctx(tmp_path, "s_repl"),
+        profile=_make_profile(),
+        system_prompt="SYS",
+        store=repl_store,
+        strategy=repl_strategy,
+        trace=repl_trace,
+    )
+    assert agent_repl.run("turn1").status == "completed"
+    assert agent_repl.run("turn2").status == "completed"
+    assert repl_strategy.calls == []  # skipped turn-1 auto-compaction after idle external edit
+    repl_ext = [e for e in repl_trace.edits if e[0] == "external_edit"]
+    assert len(repl_ext) == 1
+    assert repl_ext[0][1] == [
+        {"role": "user", "content": "turn1"},
+        {"role": "assistant", "content": "r1"},
+    ]
+    assert repl_ext[0][2] == [{"role": "user", "content": "idle-edited-history"}]
+    assert [m.content for m in repl_provider.calls[1]["messages"]] == [
+        "idle-edited-history",
+        "turn2",
+    ]
+
+    # Site 1 (REPL idle corruption): detected BEFORE append(user) and rolls back.
+    corrupt_store = ScriptedHotEditStore(["corrupt"])
+    corrupt_store.append(
+        [{"role": "user", "content": "good"}, {"role": "assistant", "content": "ok"}]
+    )
+    corrupt_store.commit_good()
+    corrupt_store.ops.clear()
+    trace3 = RecordingTrace()
+    agent3 = AgentLoop(
+        provider=FakeProvider(
+            [LLMResponse(message=Message(role="assistant", content="recovered"))]
+        ),
+        tools=FakeTools(),
+        tool_ctx=_make_ctx(tmp_path, "s3"),
+        profile=_make_profile(),
+        system_prompt="SYS",
+        store=corrupt_store,
+        trace=trace3,
+    )
+    res3 = agent3.run("trigger")
+    assert res3.status == "completed"
+    ext_edits3 = [e for e in trace3.edits if e[0] == "external_edit"]
+    assert len(ext_edits3) == 1
+    assert ext_edits3[0][1] == [
+        {"role": "user", "content": "good"},
+        {"role": "assistant", "content": "ok"},
+    ]
+    assert ext_edits3[0][2] == []
+    assert "rollback" in corrupt_store.ops
+    assert any(kind == "rollback" for kind, _, _, _ in trace3.edits)
+
+
+def test_corrupt_transcript_skips_pre_turn_compaction_and_rolls_back(tmp_path: Path) -> None:
+    class DeduplicatedCorruptStore(RecordingStore):
+        def __init__(self) -> None:
+            super().__init__()
+            self._corrupt = False
+            self._seen_corrupt = False
+
+        def load(self) -> list[dict[str, Any]]:
+            if self._corrupt:
+                raise InvalidTranscriptError("corrupt transcript json")
+            return super().load()
+
+        def sync_external_edits(self) -> bool:
+            self.ops.append("sync_external_edits")
+            if self._corrupt and not self._seen_corrupt:
+                self._seen_corrupt = True
+                return True
+            return False
+
+        def rollback_to_last_good(self) -> bool:
+            self._corrupt = False
+            self._seen_corrupt = False
+            return super().rollback_to_last_good()
+
+    store = DeduplicatedCorruptStore()
+    trace = RecordingTrace()
+    strategy = FakeStrategy([])
+
+    def corrupt_during_tool(name: str, args: dict[str, Any], tctx: CoreToolContext) -> ToolResult:
+        store._corrupt = True
+        return ToolResult(content="corrupted transcript.json")
+
+    agent = AgentLoop(
+        provider=FakeProvider(
+            [
+                LLMResponse(
+                    message=Message(
+                        role="assistant",
+                        content=None,
+                        tool_calls=[ToolCall(id="c1", name="bash", arguments={})],
+                    ),
+                    usage=Usage(prompt_tokens=1_500, completion_tokens=50, total_tokens=1_550),
+                ),
+                LLMResponse(message=Message(role="assistant", content="Recovered turn 2")),
+            ]
+        ),
+        tools=FakeTools(handler=corrupt_during_tool),
+        tool_ctx=_make_ctx(tmp_path),
+        profile=_make_profile(),
+        system_prompt="SYS",
+        store=store,
+        strategy=strategy,
+        trace=trace,
+    )
+
+    res = agent.run("go")
+    assert res.status == "completed"
+    assert res.final_text == "Recovered turn 2"
+    assert strategy.calls == []
+    assert "rollback" in store.ops
+    assert any(kind == "rollback" for kind, _, _, _ in trace.edits)
+
+
+def test_compaction_usage_metadata_and_superseded_event(tmp_path: Path) -> None:
+    # 1. Successful compaction populates serialized usage dict (and None when usage is absent).
+    usage1 = Usage(
+        prompt_tokens=400,
+        completion_tokens=80,
+        total_tokens=480,
+        cached_tokens=120,
+        cost_usd=0.015,
+    )
+    strategy = FakeStrategy(
+        [
+            CompactionResult(
+                new_items=[{"role": "user", "content": "c1"}],
+                kind="summary",
+                before_tokens=5_000,
+                after_tokens=900,
+                usage=usage1,
+            ),
+            CompactionResult(
+                new_items=[{"role": "user", "content": "c2"}],
+                kind="micro",
+                before_tokens=900,
+                after_tokens=600,
+                usage=None,
+            ),
+        ]
+    )
+    trace = RecordingTrace()
+    events: list[AgentEvent] = []
+    agent = AgentLoop(
+        provider=FakeProvider([]),
+        tools=FakeTools(),
+        tool_ctx=_make_ctx(tmp_path, "u1"),
+        profile=_make_profile(),
+        system_prompt="SYS",
+        strategy=strategy,
+        trace=trace,
+        on_event=events.append,
+    )
+    agent.compact("focus one")
+    agent.compact("focus two")
+
+    expected_usage = {
+        "prompt_tokens": 400,
+        "completion_tokens": 80,
+        "total_tokens": 480,
+        "cached_tokens": 120,
+        "cost_usd": 0.015,
+    }
+    compaction_edits = [e for e in trace.edits if e[0] == "compaction"]
+    compaction_events = [e for e in events if e.type == "context_compacted"]
+    assert len(compaction_edits) == 2
+    assert len(compaction_events) == 2
+    assert compaction_edits[0][3] is not None and compaction_edits[0][3]["usage"] == expected_usage
+    assert compaction_events[0].data["usage"] == expected_usage
+    assert compaction_edits[1][3] is not None and compaction_edits[1][3]["usage"] is None
+    assert compaction_events[1].data["usage"] is None
+
+    # 2. Superseded auto-compaction emits compaction_superseded with usage and skips replacement.
+    concurrent_store = RecordingStore(external_edits_sequence=[False, False, True])
+    superseded_events: list[AgentEvent] = []
+    superseded_usage = Usage(
+        prompt_tokens=250,
+        completion_tokens=40,
+        total_tokens=290,
+        cached_tokens=50,
+        cost_usd=0.01,
+    )
+    agent2 = AgentLoop(
+        provider=FakeProvider([LLMResponse(message=Message(role="assistant", content="kept"))]),
+        tools=FakeTools(),
+        tool_ctx=_make_ctx(tmp_path, "u2"),
+        profile=_make_profile(),
+        system_prompt="SYS",
+        store=concurrent_store,
+        strategy=FakeStrategy(
+            [
+                CompactionResult(
+                    new_items=[{"role": "user", "content": "stale"}],
+                    kind="summary",
+                    after_tokens=300,
+                    usage=superseded_usage,
+                )
+            ]
+        ),
+        on_event=superseded_events.append,
+    )
+    agent2._last_prompt_tokens = 2_000
+    res2 = agent2.run("hello")
+    assert res2.status == "completed"
+    assert "apply_replacement" not in concurrent_store.ops
+    sup_evts = [e for e in superseded_events if e.type == "compaction_superseded"]
+    assert len(sup_evts) == 1
+    assert sup_evts[0].data == {
+        "kind": "summary",
+        "usage": {
+            "prompt_tokens": 250,
+            "completion_tokens": 40,
+            "total_tokens": 290,
+            "cached_tokens": 50,
+            "cost_usd": 0.01,
+        },
+    }
+    assert agent2.total_cost_usd == pytest.approx(0.01)
+    assert agent2.total_usage.total_tokens == 290
