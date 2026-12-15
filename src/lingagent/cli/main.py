@@ -639,11 +639,13 @@ def _print_run_result(result: AgentRunResult, agent: AgentLoop, out: TextIO, err
 
 
 def _new_session_dir(home: Path) -> Path:
+    """Generate a unique timestamped session directory under ~/.lingagent/sessions."""
     stamp = datetime.now(UTC).strftime("%Y%m%d-%H%M%S")
     return home / ".lingagent" / "sessions" / f"{stamp}-{uuid4().hex[:8]}"
 
 
 def _paths_overlap(a: Path, b: Path) -> bool:
+    """Return True if two paths are equal or one is nested inside the other."""
     ra = a.resolve(strict=False)
     rb = b.resolve(strict=False)
     return ra.is_relative_to(rb) or rb.is_relative_to(ra)
@@ -729,6 +731,7 @@ def _read_transcript_items_readonly(session_dir: Path) -> list[dict[str, Any]]:
 
 
 def _summarize_fork_boundary(items: Sequence[dict[str, Any]], cut_idx: int) -> str:
+    """Format a concise one-line preview for a safe fork boundary index."""
     if cut_idx == 0:
         return "<empty session>"
     prev = items[cut_idx - 1]
@@ -960,6 +963,8 @@ def _run_repl(
 
 @dataclass(frozen=True)
 class _AssembledSession:
+    """Runtime bundle returned by _assemble_runtime for single-shot or REPL execution."""
+
     agent: AgentLoop
     session_dir: Path
     output_dir: Path
@@ -978,6 +983,7 @@ def _assemble_runtime(
     provider_registry: ProviderRegistry,
     shell_backend_factory: Callable[[], ShellBackend],
 ) -> _AssembledSession:
+    """Validate layout and assemble Profile, tools, store, strategy, trace, and AgentLoop."""
     if config.provider not in provider_registry.names():
         available = ", ".join(provider_registry.names()) or "(none)"
         raise ConfigError(
@@ -1144,27 +1150,6 @@ def _assemble_runtime(
         profile=profile,
         policy=policy,
     )
-
-
-def _assemble_agent(
-    config: CLIConfig,
-    *,
-    env: Mapping[str, str],
-    home: Path,
-    err: TextIO,
-    stack: contextlib.ExitStack,
-    provider_registry: ProviderRegistry,
-    shell_backend_factory: Callable[[], ShellBackend],
-) -> AgentLoop:
-    return _assemble_runtime(
-        config,
-        env=env,
-        home=home,
-        err=err,
-        stack=stack,
-        provider_registry=provider_registry,
-        shell_backend_factory=shell_backend_factory,
-    ).agent
 
 
 def main(

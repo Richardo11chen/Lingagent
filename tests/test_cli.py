@@ -18,7 +18,6 @@ import pytest
 import lingagent
 from lingagent.cli.main import (
     ConfigError,
-    _assemble_agent,
     _assemble_runtime,
     _build_arg_parser,
     _run_with_sigint_cancel,
@@ -396,7 +395,7 @@ def test_bash_timeout_clamped_and_api_key_redaction_wired(tmp_path: Path) -> Non
     backend = FakeShellBackend()
 
     with contextlib.ExitStack() as stack:
-        agent = _assemble_agent(
+        agent = _assemble_runtime(
             cfg,
             env={"CUSTOM_KEY": "sk-custom"},
             home=home,
@@ -406,11 +405,18 @@ def test_bash_timeout_clamped_and_api_key_redaction_wired(tmp_path: Path) -> Non
                 lambda req: _ok_response({"role": "assistant", "content": "ok"})
             ),
             shell_backend_factory=lambda: backend,
-        )
+        ).agent
         res = agent._tools.dispatch("bash", {"command": "echo hi"}, agent._tool_ctx)
         assert not res.is_error
         assert backend.calls[0]["timeout_s"] == 30
         assert backend.calls[0]["redact_env_keys"] == {"CUSTOM_KEY"}
+
+        res_over = agent._tools.dispatch(
+            "bash", {"command": "echo hi", "timeout_s": 999}, agent._tool_ctx
+        )
+        assert res_over.is_error
+        assert "between 1 and 30 seconds" in res_over.content
+        assert len(backend.calls) == 1
 
 
 def test_single_shot_e2e_mock_transport_and_exit_codes(tmp_path: Path) -> None:
@@ -561,7 +567,7 @@ def test_running_sigint_sets_cancel_and_restores_handler(tmp_path: Path) -> None
     err = io.StringIO()
     prev_handler = signal.getsignal(signal.SIGINT)
     with contextlib.ExitStack() as stack:
-        agent = _assemble_agent(
+        agent = _assemble_runtime(
             cfg,
             env={"OPENAI_API_KEY": "sk-test"},
             home=home,
@@ -569,7 +575,7 @@ def test_running_sigint_sets_cancel_and_restores_handler(tmp_path: Path) -> None
             stack=stack,
             provider_registry=_mock_registry(handler),
             shell_backend_factory=InterruptingBackend,
-        )
+        ).agent
         res = _run_with_sigint_cancel(agent, "run slow", err)
     assert res.status == "cancelled"
     assert "[cancelling current run...]" in err.getvalue()
@@ -581,7 +587,7 @@ def test_running_sigint_sets_cancel_and_restores_handler(tmp_path: Path) -> None
 
     def worker() -> None:
         with contextlib.ExitStack() as stack:
-            ag = _assemble_agent(
+            ag = _assemble_runtime(
                 cfg,
                 env={"OPENAI_API_KEY": "sk-test"},
                 home=home,
@@ -591,7 +597,7 @@ def test_running_sigint_sets_cancel_and_restores_handler(tmp_path: Path) -> None
                     lambda req: _ok_response({"role": "assistant", "content": "thread ok"})
                 ),
                 shell_backend_factory=FakeShellBackend,
-            )
+            ).agent
             worker_results.append(_run_with_sigint_cancel(ag, "hi", io.StringIO()).status)
 
     t = threading.Thread(target=worker)
@@ -914,6 +920,79 @@ def test_resume_and_trace_dir_validation_and_corrupt_recovery(tmp_path: Path) ->
     assert resumed_summary["tokens"]["prompt_tokens"] == 20
     assert [m["content"] for m in seen_resumed_msgs[0][1:3]] == ["first turn", "first reply"]
     assert seen_resumed_msgs[0][3]["content"].startswith("second turn")
+
+    # 4b. --resume with explicit reuse of a valid --trace-dir appends CallTrace seq
+    #     while recording only the resumed run in run_summary.json.
+    reuse_sess = tmp_path / "reuse-sess"
+    reuse_trace = tmp_path / "reuse-trace"
+    reuse_wires: list[dict[str, Any]] = []
+
+    def reuse_turn1_handler(req: httpx.Request) -> httpx.Response:
+        reuse_wires.append(json.loads(req.content))
+        return _ok_response(
+            {"role": "assistant", "content": "turn 1 ok"},
+            usage={"prompt_tokens": 11, "completion_tokens": 3, "total_tokens": 14},
+        )
+
+    def reuse_turn2_handler(req: httpx.Request) -> httpx.Response:
+        reuse_wires.append(json.loads(req.content))
+        return _ok_response(
+            {"role": "assistant", "content": "turn 2 ok"},
+            usage={"prompt_tokens": 25, "completion_tokens": 7, "total_tokens": 32},
+        )
+
+    assert (
+        main(
+            [
+                "--workdir",
+                str(workdir),
+                "--session-dir",
+                str(reuse_sess),
+                "--trace-dir",
+                str(reuse_trace),
+                "--model",
+                "gpt-test",
+                "-p",
+                "turn 1",
+            ],
+            env={"OPENAI_API_KEY": "sk-test"},
+            home=home,
+            out=io.StringIO(),
+            err=io.StringIO(),
+            provider_registry=_mock_registry(reuse_turn1_handler),
+            shell_backend_factory=FakeShellBackend,
+        )
+        == 0
+    )
+    assert (
+        main(
+            [
+                "--workdir",
+                str(workdir),
+                "--resume",
+                str(reuse_sess),
+                "--trace-dir",
+                str(reuse_trace),
+                "--model",
+                "gpt-test",
+                "-p",
+                "turn 2",
+            ],
+            env={"OPENAI_API_KEY": "sk-test"},
+            home=home,
+            out=io.StringIO(),
+            err=io.StringIO(),
+            provider_registry=_mock_registry(reuse_turn2_handler),
+            shell_backend_factory=FakeShellBackend,
+        )
+        == 0
+    )
+    assert reconstruct_request(reuse_trace, 0) == reuse_wires[0]
+    assert reconstruct_request(reuse_trace, 1) == reuse_wires[1]
+    reuse_summary = json.loads((reuse_trace / "run_summary.json").read_text(encoding="utf-8"))
+    assert reuse_summary["turns"] == 1
+    assert reuse_summary["tokens"]["prompt_tokens"] == 25
+    assert reuse_summary["tokens"]["completion_tokens"] == 7
 
     # 5. Corrupt transcript.json on disk + valid last_good must NOT block --resume startup;
     #    FileTranscriptStore + AgentLoop rolls back to last_good and recovers.
@@ -1367,6 +1446,16 @@ def test_repl_clone_and_fork_commands(tmp_path: Path) -> None:
         else sessions_root / r"clones\win_style"
     )
     assert (win_clone / "transcript.json").is_file()
+    named_entries = {
+        "already-there",
+        "forked_sub",
+        "clones" if os.name == "nt" else r"clones\win_style",
+    }
+    auto_clone_dirs = [p for p in sessions_root.iterdir() if p.name not in named_entries]
+    assert len(auto_clone_dirs) == 1
+    auto_clone_dir = auto_clone_dirs[0]
+    assert (auto_clone_dir / "transcript.json").is_file()
+    assert f"Cloned session to: {auto_clone_dir.as_posix()}" in stdout_text
     forked_dir = sessions_root / "forked_sub"
     forked_tx = json.loads((forked_dir / "transcript.json").read_text(encoding="utf-8"))
     assert len(forked_tx["items"]) == 2
