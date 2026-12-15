@@ -99,7 +99,7 @@ dependencies = [
 ]
 
 [dependency-groups]
-dev = ["pytest>=8.0", "pyright>=1.1", "ruff>=0.8"]
+dev = ["pytest>=8.0", "pyright>=1.1", "ruff>=0.8", "rumdl>=0.4"]
 
 # 下列入口与可选运行时依赖按对应 Stage 落地时再按需加回：
 # [project.scripts]                 # Stage 2 接入 cli/main.py 时添加
