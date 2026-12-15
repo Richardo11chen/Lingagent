@@ -59,6 +59,17 @@ def _clone_usage(usage: Usage) -> Usage:
     )
 
 
+def _serialize_usage(usage: Usage) -> dict[str, Any]:
+    """Serialize Usage into a JSON-friendly dictionary for trace and event metadata."""
+    return {
+        "prompt_tokens": usage.prompt_tokens,
+        "completion_tokens": usage.completion_tokens,
+        "total_tokens": usage.total_tokens,
+        "cached_tokens": usage.cached_tokens,
+        "cost_usd": usage.cost_usd,
+    }
+
+
 def _format_tokens(count: int) -> str:
     """Format a token count compactly for status lines."""
     return f"{count / 1000:.1f}k" if count >= 1_000 else str(count)
@@ -285,13 +296,20 @@ class AgentLoop:
         )
         if result is None:
             return None
+        usage_meta = _serialize_usage(result.usage) if result.usage is not None else None
         if result.usage is not None:
             # Account LLM spend even if concurrent hot edits supersede the compacted rewrite.
             _accumulate_usage(self._total_usage, result.usage)
             if run_usage is not None:
                 _accumulate_usage(run_usage, result.usage)
-        if not force and self._store.sync_external_edits():
+        if not force and self._sync_external_edits():
             # Concurrent hot edits take precedence over automatic compaction.
+            if usage_meta is not None:
+                self._emit(
+                    "compaction_superseded",
+                    {"kind": result.kind, "usage": usage_meta},
+                    turn=turn,
+                )
             return None
 
         self._store.apply_replacement(result.new_items)
@@ -304,6 +322,7 @@ class AgentLoop:
             "before_tokens": result.before_tokens,
             "after_tokens": result.after_tokens,
             "archived_path": archived,
+            "usage": usage_meta,
         }
         if self._trace is not None:
             self._trace.on_edit("compaction", before, result.new_items, meta)
@@ -365,7 +384,7 @@ class AgentLoop:
         """Manually compact the conversation history via the configured ContextStrategy."""
         if self._strategy is None:
             return None
-        self._store.sync_external_edits()
+        self._sync_external_edits()
         return self._run_compaction(force=True, focus=focus, run_usage=None, turn=None)
 
     def _safe_load_for_trace(self) -> list[dict[str, Any]]:
@@ -373,6 +392,13 @@ class AgentLoop:
             return self._store.load()
         except InvalidTranscriptError:
             return []
+
+    def _sync_external_edits(self) -> bool:
+        before = self._safe_load_for_trace() if self._trace is not None else None
+        edited = self._store.sync_external_edits()
+        if edited and self._trace is not None and before is not None:
+            self._trace.on_edit("external_edit", before, self._safe_load_for_trace(), None)
+        return edited
 
     def _load_messages_or_invalid(self) -> list[Message]:
         raw_items = self._store.load()
@@ -546,6 +572,9 @@ class AgentLoop:
             if self._is_cost_exceeded():
                 return finish("max_cost")
 
+            # Sync idle-period disk edits (between REPL turns) BEFORE repair_orphans/append.
+            entry_edited = self._sync_external_edits()
+
             before_repair = self._safe_load_for_trace() if self._trace is not None else None
             repaired = self._store.repair_orphans()
             if repaired > 0 and self._trace is not None and before_repair is not None:
@@ -570,11 +599,19 @@ class AgentLoop:
                 current_turn = turn
                 self._emit("turn_start", {"turn": turn}, turn=turn)
 
-                edited = self._store.sync_external_edits()
+                turn_edited = self._sync_external_edits()
+                edited = turn_edited or (turn == 1 and entry_edited)
                 if not edited and self._strategy is not None and self._last_prompt_tokens > 0:
-                    self._run_compaction(force=False, focus=None, run_usage=run_usage, turn=turn)
-                    if self._is_cost_exceeded():
-                        return finish("max_cost")
+                    try:
+                        self._run_compaction(
+                            force=False, focus=None, run_usage=run_usage, turn=turn
+                        )
+                    except InvalidTranscriptError:
+                        # Defer corrupted-transcript recovery to the request/rollback loop below.
+                        pass
+                    else:
+                        if self._is_cost_exceeded():
+                            return finish("max_cost")
 
                 retried_overflow = False
                 retried_invalid = False
@@ -659,7 +696,7 @@ class AgentLoop:
                 )
                 # Sync concurrent disk edits BEFORE appending new tool messages so disk
                 # modifications made during tool runs are preserved under the new tool results.
-                self._store.sync_external_edits()
+                self._sync_external_edits()
                 self._store.append(tool_msgs)
                 if was_cancelled:
                     return finish("cancelled", turns=turn)
