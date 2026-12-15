@@ -389,7 +389,7 @@ class ContextStrategy(Protocol):
 - [x] 模型热改 `transcript.json` 保留本轮 `tail`、写坏自动回滚 `last_good`、崩溃孤儿 `tool_call` 自动补齐；
 - [x] 自动阈值优先走 Step A 折叠（降回安全线即省去 LLM 摘要）；仍超线或手动 `/compact [focus]` 走 Step B 滚动摘要；`ContextOverflowError` 自动强制压缩重试；全程绝不拆散 `tool_call`/`tool_result` 配对；并发热编辑优先；
 - [x] `CallTrace` 能从 `blobs.jsonl` + `requests.jsonl` 字节级无损还原真实 HTTP body；
-- [ ] 用同一任务跑通 `assisted` vs `freehand` 双模式并生成结构化 `run_summary.json`。
+- [x] 用同一任务跑通 `assisted` vs `freehand` 双模式并生成结构化 `run_summary.json`。
 
 ---
 
