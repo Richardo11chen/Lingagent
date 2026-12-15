@@ -27,8 +27,20 @@ def _read_lines(path: Path) -> list[dict[str, Any]]:
 
 def test_reconstruct_roundtrip_single_request(tmp_path: Path) -> None:
     trace = CallTrace(tmp_path / "trace")
+    assistant = {
+        "role": "assistant",
+        "content": None,
+        "tool_calls": [
+            {"id": "t1", "type": "function", "function": {"name": "bash", "arguments": "{}"}}
+        ],
+    }
     body = _body(
-        [_msg("system", "你是助手"), _msg("user", "hello")],
+        [
+            _msg("system", "你是助手"),
+            _msg("user", "run ls"),
+            assistant,
+            {"role": "tool", "tool_call_id": "t1", "content": "ok"},
+        ],
         tools=[{"type": "function", "function": {"name": "bash"}}],
         temperature=0.7,
     )
@@ -283,16 +295,25 @@ def test_logs_are_pure_lf(tmp_path: Path) -> None:
         assert b"\r" not in (trace_dir / name).read_bytes(), f"{name} must stay pure LF"
 
 
-def test_non_dict_line_follows_torn_tail_rules(tmp_path: Path) -> None:
+def test_non_dict_tail_tolerated_and_repaired(tmp_path: Path) -> None:
     trace_dir = tmp_path / "trace"
     trace = CallTrace(trace_dir)
     trace.on_wire_request(_body([_msg("user", "a")]), "messages")
     requests = trace_dir / "requests.jsonl"
     requests.write_bytes(requests.read_bytes() + b"123\n")
     assert reconstruct_request(trace_dir, 0) == _body([_msg("user", "a")])
-    CallTrace(trace_dir)  # init repairs the non-dict tail
+    resumed = CallTrace(trace_dir)  # init repairs the non-dict tail
     assert b"123" not in requests.read_bytes()
+    resumed.on_wire_request(_body([_msg("user", "b")]), "messages")
+    assert reconstruct_request(trace_dir, 1) == _body([_msg("user", "b")])
+
+
+def test_non_dict_middle_line_raises(tmp_path: Path) -> None:
+    trace_dir = tmp_path / "trace"
+    trace = CallTrace(trace_dir)
+    trace.on_wire_request(_body([_msg("user", "a")]), "messages")
     trace.on_wire_request(_body([_msg("user", "b")]), "messages")
+    requests = trace_dir / "requests.jsonl"
     lines = requests.read_bytes().splitlines(keepends=True)
     requests.write_bytes(lines[0] + b"123\n" + lines[1])
     with pytest.raises(ValueError, match="corrupt record at line 2"):
@@ -327,22 +348,6 @@ def test_cyclic_prev_chain_raises(tmp_path: Path) -> None:
         reconstruct_request(trace_dir, 0)
 
 
-def test_wire_body_with_tool_messages_roundtrips(tmp_path: Path) -> None:
-    trace_dir = tmp_path / "trace"
-    trace = CallTrace(trace_dir)
-    assistant = {
-        "role": "assistant",
-        "content": None,
-        "tool_calls": [
-            {"id": "t1", "type": "function", "function": {"name": "bash", "arguments": "{}"}}
-        ],
-    }
-    tool_result = {"role": "tool", "tool_call_id": "t1", "content": "ok"}
-    body = _body([_msg("user", "run ls"), assistant, tool_result])
-    trace.on_wire_request(body, "messages")
-    assert reconstruct_request(trace_dir, 0) == body
-
-
 def test_optional_wire_fields_roundtrip(tmp_path: Path) -> None:
     trace_dir = tmp_path / "trace"
     trace = CallTrace(trace_dir)
@@ -357,11 +362,11 @@ def test_torn_tail_tolerated_by_readonly_reconstruct(tmp_path: Path) -> None:
     body = _body([_msg("user", "a")])
     trace.on_wire_request(body, "messages")
     requests = trace_dir / "requests.jsonl"
-    before = requests.read_bytes()
     # Simulate a crash mid-append: partial JSON without a trailing newline.
-    requests.write_bytes(before + b'{"seq": 1, "messages_key": "mess')
+    requests.write_bytes(requests.read_bytes() + b'{"seq": 1, "messages_key": "mess')
+    torn = requests.read_bytes()
     assert reconstruct_request(trace_dir, 0) == body
-    assert requests.read_bytes() != before, "pure reader must not modify the log"
+    assert requests.read_bytes() == torn, "pure reader must not modify the log"
 
 
 def test_init_repairs_torn_tail_and_appends_stay_parseable(tmp_path: Path) -> None:

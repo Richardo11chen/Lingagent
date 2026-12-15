@@ -192,6 +192,11 @@ def test_model_prefers_latest_response_over_config(tmp_path: Path) -> None:
     )
     _run(collector, turns=1)
     assert _read_summary(tmp_path)["model"] == "served-model"
+    # Empty or missing served model must not clobber the last known value.
+    collector.on_response(LLMResponse(message=Message(role="assistant", content="x"), model=""))
+    collector.on_response(LLMResponse(message=Message(role="assistant", content="x")))
+    _run(collector, turns=1)
+    assert _read_summary(tmp_path)["model"] == "served-model"
 
 
 def test_elapsed_accumulates_monotonic_run_windows(tmp_path: Path, monkeypatch: Any) -> None:
