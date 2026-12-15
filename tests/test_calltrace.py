@@ -1,0 +1,278 @@
+"""Offline tests for trace/calltrace.py: content addressing, incremental recording, fan-out."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from lingagent.core.types import AgentEvent, LLMResponse, Message, ToolCall, Usage
+from lingagent.trace.calltrace import CallTrace, CompositeTraceSink, reconstruct_request
+
+
+def _msg(role: str, content: str) -> dict[str, Any]:
+    return {"role": role, "content": content}
+
+
+def _body(messages: list[dict[str, Any]], **extra: Any) -> dict[str, Any]:
+    return {"model": "test-model", "messages": messages, **extra}
+
+
+def _read_lines(path: Path) -> list[dict[str, Any]]:
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+
+
+def test_reconstruct_roundtrip_single_request(tmp_path: Path) -> None:
+    trace = CallTrace(tmp_path / "trace")
+    body = _body(
+        [_msg("system", "你是助手"), _msg("user", "hello")],
+        tools=[{"type": "function", "function": {"name": "bash"}}],
+        temperature=0.7,
+    )
+    trace.on_wire_request(body, "messages")
+    assert reconstruct_request(tmp_path / "trace", 0) == body
+
+
+def test_blob_dedup_across_requests(tmp_path: Path) -> None:
+    trace_dir = tmp_path / "trace"
+    trace = CallTrace(trace_dir)
+    system = _msg("system", "stable system prompt")
+    trace.on_wire_request(_body([system, _msg("user", "one")]), "messages")
+    trace.on_wire_request(
+        _body([system, _msg("user", "one"), _msg("assistant", "two")]), "messages"
+    )
+    blobs = _read_lines(trace_dir / "blobs.jsonl")
+    hashes = [blob["hash"] for blob in blobs]
+    assert len(hashes) == len(set(hashes)), "identical values must be stored once"
+    # system + user one + assistant two + model string = 4 unique blobs
+    assert len(blobs) == 4
+
+
+def test_prefix_incremental_entries_and_reconstruction(tmp_path: Path) -> None:
+    trace_dir = tmp_path / "trace"
+    trace = CallTrace(trace_dir)
+    m1, m2, m3 = _msg("system", "s"), _msg("user", "u1"), _msg("assistant", "a1")
+    bodies = [_body([m1]), _body([m1, m2]), _body([m1, m2, m3])]
+    for body in bodies:
+        trace.on_wire_request(body, "messages")
+    entries = _read_lines(trace_dir / "requests.jsonl")
+    assert "message_hashes" in entries[0]
+    for idx in (1, 2):
+        assert entries[idx]["prev_seq"] == idx - 1
+        assert entries[idx]["shared_prefix_len"] == idx
+        assert len(entries[idx]["appended_hashes"]) == 1
+        assert "message_hashes" not in entries[idx]
+    for seq, body in enumerate(bodies):
+        assert reconstruct_request(trace_dir, seq) == body
+
+
+def test_prefix_change_degrades_to_full(tmp_path: Path) -> None:
+    trace_dir = tmp_path / "trace"
+    trace = CallTrace(trace_dir)
+    m1, m2 = _msg("system", "s"), _msg("user", "u1")
+    rewritten = _msg("system", "edited system")
+    bodies = [_body([m1, m2]), _body([rewritten, m2]), _body([m1])]
+    for body in bodies:
+        trace.on_wire_request(body, "messages")
+    entries = _read_lines(trace_dir / "requests.jsonl")
+    assert "message_hashes" in entries[1], "head rewrite must record a full sequence"
+    assert "message_hashes" in entries[2], "truncation must record a full sequence"
+    for seq, body in enumerate(bodies):
+        assert reconstruct_request(trace_dir, seq) == body
+
+
+def test_top_fields_are_content_addressed_and_ordered(tmp_path: Path) -> None:
+    trace_dir = tmp_path / "trace"
+    trace = CallTrace(trace_dir)
+    tools = [{"type": "function", "function": {"name": "bash"}}]
+    trace.on_wire_request(_body([_msg("user", "a")], tools=tools, temperature=0.2), "messages")
+    trace.on_wire_request(_body([_msg("user", "b")], tools=tools, temperature=0.2), "messages")
+    entries = _read_lines(trace_dir / "requests.jsonl")
+    assert entries[0]["top_fields"] == entries[1]["top_fields"]
+    assert [pair[0] for pair in entries[0]["top_fields"]] == ["model", "tools", "temperature"]
+    # model + tools + temperature + two distinct user messages = 5 blobs
+    assert len(_read_lines(trace_dir / "blobs.jsonl")) == 5
+
+
+def test_restart_continues_seq_dedup_and_prefix(tmp_path: Path) -> None:
+    trace_dir = tmp_path / "trace"
+    first = CallTrace(trace_dir)
+    m1, m2 = _msg("system", "s"), _msg("user", "u1")
+    first.on_wire_request(_body([m1]), "messages")
+    first.on_wire_request(_body([m1, m2]), "messages")
+    blob_count = len(_read_lines(trace_dir / "blobs.jsonl"))
+
+    resumed = CallTrace(trace_dir)
+    m3 = _msg("assistant", "a1")
+    resumed.on_wire_request(_body([m1, m2, m3]), "messages")
+    entries = _read_lines(trace_dir / "requests.jsonl")
+    assert entries[2]["seq"] == 2
+    assert entries[2]["prev_seq"] == 1
+    assert entries[2]["shared_prefix_len"] == 2
+    assert len(_read_lines(trace_dir / "blobs.jsonl")) == blob_count + 1
+    assert reconstruct_request(trace_dir, 2) == _body([m1, m2, m3])
+
+
+def test_responses_edits_events_serialize_non_json_objects(tmp_path: Path) -> None:
+    trace_dir = tmp_path / "trace"
+    trace = CallTrace(trace_dir)
+    response = LLMResponse(
+        message=Message(
+            role="assistant",
+            content=None,
+            tool_calls=[ToolCall(id="t1", name="bash", arguments={"command": "ls"})],
+        ),
+        usage=Usage(prompt_tokens=10, completion_tokens=2, total_tokens=12, cost_usd=0.001),
+        finish_reason="tool_calls",
+        model="test-model",
+    )
+    trace.on_response(response)
+    trace.on_edit(
+        "compaction",
+        [_msg("user", "old")],
+        [_msg("user", "new")],
+        {"archived_path": tmp_path / "archive.json", "usage": {"total_tokens": 5}},
+    )
+    trace.on_event(
+        AgentEvent(
+            type="run_end",
+            data={"status": "completed", "usage": Usage(prompt_tokens=10), "path": tmp_path},
+            turn=2,
+        )
+    )
+    responses = _read_lines(trace_dir / "responses.jsonl")
+    assert responses[0]["usage"]["cost_usd"] == 0.001
+    assert responses[0]["message"]["tool_calls"][0]["id"] == "t1"
+    edits = _read_lines(trace_dir / "edits.jsonl")
+    assert edits[0]["meta"]["archived_path"] == (tmp_path / "archive.json").as_posix()
+    events = _read_lines(trace_dir / "events.jsonl")
+    assert events[0]["data"]["usage"] == {
+        "prompt_tokens": 10,
+        "completion_tokens": 0,
+        "total_tokens": 0,
+        "cached_tokens": 0,
+        "cost_usd": None,
+    }
+    assert events[0]["data"]["path"] == tmp_path.as_posix()
+    assert events[0]["turn"] == 2
+
+
+def test_reconstruct_unknown_seq_raises(tmp_path: Path) -> None:
+    trace = CallTrace(tmp_path / "trace")
+    trace.on_wire_request(_body([_msg("user", "a")]), "messages")
+    with pytest.raises(ValueError, match="seq 7 not found"):
+        reconstruct_request(tmp_path / "trace", 7)
+
+
+class RecordingSink:
+    def __init__(self, log: list[str], name: str) -> None:
+        self._log = log
+        self._name = name
+
+    def on_wire_request(self, body: dict[str, Any], messages_key: str) -> None:
+        self._log.append(f"{self._name}:wire")
+
+    def on_response(self, response: LLMResponse) -> None:
+        self._log.append(f"{self._name}:response")
+
+    def on_edit(
+        self,
+        kind: str,
+        before: list[dict[str, Any]],
+        after: list[dict[str, Any]],
+        meta: dict[str, Any] | None = None,
+    ) -> None:
+        self._log.append(f"{self._name}:edit")
+
+    def on_event(self, event: AgentEvent) -> None:
+        self._log.append(f"{self._name}:event")
+
+
+class FailingSink(RecordingSink):
+    def __init__(self, log: list[str], name: str, exc: Exception) -> None:
+        super().__init__(log, name)
+        self._exc = exc
+
+    def on_event(self, event: AgentEvent) -> None:
+        raise self._exc
+
+
+def test_composite_forwards_all_methods_in_order() -> None:
+    log: list[str] = []
+    composite = CompositeTraceSink([RecordingSink(log, "a"), RecordingSink(log, "b")])
+    composite.on_wire_request({}, "messages")
+    composite.on_response(LLMResponse(message=Message(role="assistant", content="x")))
+    composite.on_edit("external_edit", [], [])
+    composite.on_event(AgentEvent(type="run_start"))
+    assert log == [
+        "a:wire",
+        "b:wire",
+        "a:response",
+        "b:response",
+        "a:edit",
+        "b:edit",
+        "a:event",
+        "b:event",
+    ]
+
+
+def test_composite_isolates_oserror_and_warns() -> None:
+    log: list[str] = []
+    warnings: list[str] = []
+    composite = CompositeTraceSink(
+        [
+            FailingSink(log, "bad", OSError("disk read-only")),
+            RecordingSink(log, "good"),
+        ],
+        on_warning=warnings.append,
+    )
+    composite.on_event(AgentEvent(type="run_start"))
+    assert log == ["good:event"]
+    assert len(warnings) == 1
+    assert "FailingSink.on_event" in warnings[0]
+    assert "disk read-only" in warnings[0]
+
+
+def test_composite_default_warning_goes_to_stderr(capsys: pytest.CaptureFixture[str]) -> None:
+    composite = CompositeTraceSink([FailingSink([], "bad", OSError("boom"))])
+    composite.on_event(AgentEvent(type="run_start"))
+    assert "[trace]" in capsys.readouterr().err
+
+
+def test_composite_does_not_swallow_programming_errors() -> None:
+    composite = CompositeTraceSink([FailingSink([], "bad", ValueError("bug"))])
+    with pytest.raises(ValueError, match="bug"):
+        composite.on_event(AgentEvent(type="run_start"))
+
+
+def test_calltrace_satisfies_tracesink_protocol() -> None:
+    from lingagent.core.protocols import TraceSink
+
+    assert isinstance(CallTrace(Path(".")), TraceSink)
+    assert isinstance(CompositeTraceSink([]), TraceSink)
+
+
+def test_wire_body_with_tool_messages_roundtrips(tmp_path: Path) -> None:
+    trace_dir = tmp_path / "trace"
+    trace = CallTrace(trace_dir)
+    assistant = {
+        "role": "assistant",
+        "content": None,
+        "tool_calls": [
+            {"id": "t1", "type": "function", "function": {"name": "bash", "arguments": "{}"}}
+        ],
+    }
+    tool_result = {"role": "tool", "tool_call_id": "t1", "content": "ok"}
+    body = _body([_msg("user", "run ls"), assistant, tool_result])
+    trace.on_wire_request(body, "messages")
+    assert reconstruct_request(trace_dir, 0) == body
+
+
+def test_optional_wire_fields_roundtrip(tmp_path: Path) -> None:
+    trace_dir = tmp_path / "trace"
+    trace = CallTrace(trace_dir)
+    body = _body([_msg("user", "x")], stream=False, max_tokens=None, n=1)
+    trace.on_wire_request(body, "messages")
+    assert reconstruct_request(trace_dir, 0) == body
