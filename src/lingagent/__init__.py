@@ -2,6 +2,17 @@
 
 from __future__ import annotations
 
+from lingagent.context import (
+    BatchThresholdStrategy,
+    FileTranscriptStore,
+    PassThroughStrategy,
+    clone_session,
+    estimate_message_tokens,
+    estimate_messages_tokens,
+    find_safe_turn_boundaries,
+    fork_session,
+    repair_orphan_tool_calls,
+)
 from lingagent.core import (
     MIN_TOOL_OUTPUT_MAX_CHARS,
     AgentEvent,
@@ -63,6 +74,13 @@ from lingagent.tools import (
     WriteFileTool,
     create_shell_backend,
 )
+from lingagent.trace import (
+    CallTrace,
+    CompositeTraceSink,
+    RunSummary,
+    RunSummaryCollector,
+    reconstruct_request,
+)
 
 __version__ = "0.3.0"
 
@@ -74,11 +92,15 @@ __all__ = [
     "AgentRunResult",
     "AuthError",
     "BashTool",
+    "BatchThresholdStrategy",
+    "CallTrace",
     "CancelledError",
     "CompactionResult",
+    "CompositeTraceSink",
     "ContextOverflowError",
     "ContextStrategy",
     "EditFileTool",
+    "FileTranscriptStore",
     "GitBashShellBackend",
     "HookDecision",
     "InvalidTranscriptError",
@@ -86,6 +108,7 @@ __all__ = [
     "LingAgentError",
     "Message",
     "OpenAIChatProvider",
+    "PassThroughStrategy",
     "PathAccessError",
     "PathPolicy",
     "PosixShellBackend",
@@ -99,6 +122,8 @@ __all__ = [
     "ReadFileTool",
     "Role",
     "RunStatus",
+    "RunSummary",
+    "RunSummaryCollector",
     "ShellBackend",
     "ShellBackendError",
     "ShellRunResult",
@@ -114,9 +139,16 @@ __all__ = [
     "Usage",
     "WriteFileTool",
     "atomic_write_bytes",
+    "clone_session",
     "create_shell_backend",
     "default_provider_registry",
+    "estimate_message_tokens",
+    "estimate_messages_tokens",
+    "find_safe_turn_boundaries",
+    "fork_session",
     "normalize_msys_path",
+    "reconstruct_request",
+    "repair_orphan_tool_calls",
     "resolve_path",
     "to_display_path",
     "truncate_middle",

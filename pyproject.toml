@@ -8,6 +8,11 @@ dependencies = [
     "httpx>=0.28",
 ]
 
+[project.urls]
+Homepage = "https://github.com/Richardo11chen/Lingagent"
+Repository = "https://github.com/Richardo11chen/Lingagent"
+Issues = "https://github.com/Richardo11chen/Lingagent/issues"
+
 [project.scripts]
 lingagent = "lingagent.cli.main:main"
 

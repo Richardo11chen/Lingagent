@@ -14,8 +14,8 @@ Minimal, cross-platform Python 3.12+ Agent Harness with a stable core and orthog
 ## Roadmap & Status
 
 - **Stage 1** (`core/` foundations + built-in `tools/`): Completed
-- **Stage 2** (`providers/openai_chat.py`, `core/agent.py`, `cli/main.py`): Next
-- **Stage 3** (`context/`, `trace/`): Planned (`v0.3.0` target milestone)
+- **Stage 2** (`providers/openai_chat.py`, `core/agent.py`, `cli/main.py`): Completed
+- **Stage 3** (`context/`, `trace/`, dual-mode `assisted` & `freehand` CLI): In progress (`v0.3.0` milestone)
 - **Stage 4** (streaming, multimodal, `tui/` / `web/`, `/rewind`, `/btw`): Planned
 
 ## Development
@@ -33,8 +33,8 @@ uv run pytest
 
 ## Documentation
 
-- [ARCHITECTURE.md](ARCHITECTURE.md) — Sole architectural contract
-- [Stage 1 Spec](docs/stage1-implementation-spec.md)
-- [Stage 2 Spec](docs/stage2-implementation-spec.md)
-- [Stage 3 Spec](docs/stage3-implementation-spec.md)
-- [Stage 4 Spec](docs/stage4-implementation-spec.md)
+- [ARCHITECTURE.md](https://github.com/Richardo11chen/Lingagent/blob/main/ARCHITECTURE.md) — Sole architectural contract
+- [Stage 1 Spec](https://github.com/Richardo11chen/Lingagent/blob/main/docs/stage1-implementation-spec.md)
+- [Stage 2 Spec](https://github.com/Richardo11chen/Lingagent/blob/main/docs/stage2-implementation-spec.md)
+- [Stage 3 Spec](https://github.com/Richardo11chen/Lingagent/blob/main/docs/stage3-implementation-spec.md)
+- [Stage 4 Spec](https://github.com/Richardo11chen/Lingagent/blob/main/docs/stage4-implementation-spec.md)

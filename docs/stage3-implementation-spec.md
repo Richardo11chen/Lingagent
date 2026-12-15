@@ -122,7 +122,7 @@
 
 ### 5.2 `CallTrace`（`trace/calltrace.py`）
 
-- **物理隔离存储**：写入独立 `trace_dir`（默认 `~/.lingagent/traces/<session_id>`），不混入 `workdir` 或 `session_dir`。
+- **物理隔离存储**：写入独立 `trace_dir`（默认 `~/.lingagent/traces/<session_id>`），不混入 `workdir` 或 `session_dir`。初始化时自动扫描并原子修复崩溃残留的 JSONL 半截末行；同一 `trace_dir` 被显式复用时，`CallTrace` 会在修复坏尾后继续追加记录并延续 `seq` 增量链。
 - **内容寻址去重（`blobs.jsonl` + `requests.jsonl`）**：
   - `on_wire_request(body, messages_key)`：
     - 将 `body[messages_key]` 中每条消息 canonical JSON 序列化并按 SHA256 存入 `blobs.jsonl`（内存维护已写 hash 集合去重）；
@@ -161,7 +161,7 @@
    - `freehand`：`prompt_name="freehand.md"`、`enabled_tools=["read_file", "write_file", "edit_file", "bash"]`、`context_strategy="pass_through"`、`expose_transcript_path=True`、`bash_max_timeout_s=None`。
    - 根据 `profile.context_strategy` 选择实例化 `PassThroughStrategy()` 或 `BatchThresholdStrategy(output_dir=output_dir)`；注入 `FileTranscriptStore(session_dir)` 与 `CompositeTraceSink([CallTrace(trace_dir), RunSummaryCollector(...)])`。
 3. **目录隔离与新增 CLI / TOML 选项**：
-   - `trace_dir` 默认 `~/.lingagent/traces/<session_id>`，支持 `--trace-dir` 显式覆盖；`cli/main.py` 入口校检 `trace_dir` 不得与 `workdir`、`session_dir`、`output_dir` 重叠嵌套，且绝不加入 `PathPolicy` 白名单；同步更新 [../ARCHITECTURE.md](../ARCHITECTURE.md) §3.4 中 `.trace/<session_id>/` 的表述。
+   - `trace_dir` 默认 `~/.lingagent/traces/<session_id>`，支持 `--trace-dir` 显式覆盖；`--resume <session_dir>` 默认新建 `~/.lingagent/traces/<session_id>-resume-<stamp>-<hex>` 避免覆写原会话的 `run_summary.json`（显式复用同一 `--trace-dir` 时，`CallTrace` 续写日志而 `run_summary.json` 记录本次恢复运行的成绩单）。`cli/main.py` 入口校检 `trace_dir` 不得与 `workdir`、`session_dir`、`output_dir` 重叠嵌套，且绝不加入 `PathPolicy` 白名单；同步更新 [../ARCHITECTURE.md](../ARCHITECTURE.md) §3.4 中 `.trace/<session_id>/` 的表述。
    - 新增 `--resume <session_dir>`：要求目标 `<session_dir>/transcript.json` **必须已存在**（不存在直接报 `ConfigError`），且与 `--session-dir` 互斥（同时传入报 `ConfigError`）。
    - TOML 顶层配置白名单开放 `"profile"`（校验值属于已支持集合 `"assisted"` / `"freehand"`）。
 4. **REPL 新命令**：

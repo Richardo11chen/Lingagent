@@ -7,6 +7,7 @@ from collections.abc import Callable, Mapping, Sequence
 import contextlib
 from dataclasses import dataclass
 from datetime import UTC, datetime
+import json
 import os
 from pathlib import Path
 import signal
@@ -17,13 +18,22 @@ import tomllib
 from typing import Any, TextIO
 from uuid import uuid4
 
+from lingagent.context import (
+    BatchThresholdStrategy,
+    FileTranscriptStore,
+    PassThroughStrategy,
+    clone_session,
+    find_safe_turn_boundaries,
+    fork_session,
+)
 from lingagent.core.agent import AgentLoop
 from lingagent.core.io import PathPolicy, resolve_path
-from lingagent.core.protocols import ShellBackend
+from lingagent.core.protocols import ContextStrategy, ShellBackend, Tool
 from lingagent.core.types import (
     MIN_TOOL_OUTPUT_MAX_CHARS,
     AgentEvent,
     AgentRunResult,
+    InvalidTranscriptError,
     LingAgentError,
     Profile,
     ProviderError,
@@ -43,10 +53,38 @@ from lingagent.tools import (
     WriteFileTool,
     create_shell_backend,
 )
+from lingagent.trace import CallTrace, CompositeTraceSink, RunSummaryCollector
 
-_SUPPORTED_PROFILES: frozenset[str] = frozenset({"assisted"})
+
+@dataclass(frozen=True)
+class _ProfilePreset:
+    prompt_name: str
+    enabled_tools: tuple[str, ...]
+    context_strategy: str
+    expose_transcript_path: bool
+    default_bash_max_timeout_s: int | None
+
+
+_PROFILE_PRESETS: dict[str, _ProfilePreset] = {
+    "assisted": _ProfilePreset(
+        prompt_name="assisted.md",
+        enabled_tools=("read_file", "write_file", "edit_file", "bash"),
+        context_strategy="batch_threshold",
+        expose_transcript_path=False,
+        default_bash_max_timeout_s=600,
+    ),
+    "freehand": _ProfilePreset(
+        prompt_name="freehand.md",
+        enabled_tools=("read_file", "write_file", "edit_file", "bash"),
+        context_strategy="pass_through",
+        expose_transcript_path=True,
+        default_bash_max_timeout_s=None,
+    ),
+}
+_SUPPORTED_PROFILES: frozenset[str] = frozenset(_PROFILE_PRESETS)
 _ALLOWED_TOP_LEVEL_KEYS: frozenset[str] = frozenset(
     {
+        "profile",
         "provider",
         "model",
         "base_url",
@@ -94,6 +132,8 @@ class CLIConfig:
     workdir: Path
     session_dir: Path | None
     prompt: str | None
+    resume: bool = False
+    trace_dir: Path | None = None
 
 
 def _require_nonempty_str(value: object, name: str, *, source: str) -> str:
@@ -169,7 +209,7 @@ def _load_toml_file(path: Path) -> dict[str, Any]:
         )
 
     parsed: dict[str, Any] = {}
-    for key in ("provider", "model", "base_url", "api_key_env", "vendor"):
+    for key in ("profile", "provider", "model", "base_url", "api_key_env", "vendor"):
         if key in data:
             parsed[key] = _require_nonempty_str(data[key], key, source=source)
 
@@ -231,7 +271,11 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         description="Minimal, cross-platform Python Agent Harness CLI.",
     )
     parser.add_argument("-p", "--prompt", default=None, help="Run a single prompt and exit.")
-    parser.add_argument("--profile", default=None, help="Execution profile (default: assisted).")
+    parser.add_argument(
+        "--profile",
+        default=None,
+        help="Execution profile: assisted or freehand (default: assisted).",
+    )
     parser.add_argument(
         "--provider",
         default=None,
@@ -283,6 +327,23 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         "--session-dir",
         default=None,
         help="Runtime session directory (must not overlap workdir).",
+    )
+    parser.add_argument(
+        "--resume",
+        default=None,
+        help=(
+            "Resume an existing session directory containing transcript.json "
+            "(mutually exclusive with --session-dir)."
+        ),
+    )
+    parser.add_argument(
+        "--trace-dir",
+        default=None,
+        help=(
+            "Physically isolated trace directory (default: ~/.lingagent/traces/<session_id>, "
+            "or <session_id>-resume-<stamp> on --resume; reusing a trace dir appends CallTrace "
+            "logs and writes this run's run_summary.json)."
+        ),
     )
     return parser
 
@@ -366,9 +427,27 @@ def load_config(
     if not workdir.exists() or not workdir.is_dir():
         raise ConfigError(f"workdir does not exist or is not a directory: {workdir}")
 
-    session_dir: Path | None = (
-        resolve_path(_require_nonempty_str(ns.session_dir, "--session-dir", source="CLI"), base_cwd)
-        if ns.session_dir is not None
+    if ns.resume is not None and ns.session_dir is not None:
+        raise ConfigError("--resume and --session-dir are mutually exclusive.")
+
+    resume = ns.resume is not None
+    session_dir: Path | None = None
+    if ns.resume is not None:
+        session_dir = resolve_path(
+            _require_nonempty_str(ns.resume, "--resume", source="CLI"), base_cwd
+        )
+        if not session_dir.is_dir() or not (session_dir / "transcript.json").is_file():
+            raise ConfigError(
+                f"Cannot resume session: {session_dir / 'transcript.json'} does not exist."
+            )
+    elif ns.session_dir is not None:
+        session_dir = resolve_path(
+            _require_nonempty_str(ns.session_dir, "--session-dir", source="CLI"), base_cwd
+        )
+
+    trace_dir: Path | None = (
+        resolve_path(_require_nonempty_str(ns.trace_dir, "--trace-dir", source="CLI"), base_cwd)
+        if ns.trace_dir is not None
         else None
     )
     prompt: str | None = (
@@ -389,7 +468,6 @@ def load_config(
         "max_cost_usd": None,
         "context_window": None,
         "tool_output_max_chars": 40_000,
-        "bash_max_timeout_s": 600,
         "allow_outside_workdir": False,
         "pricing": None,
     }
@@ -409,6 +487,12 @@ def load_config(
     if profile_name not in _SUPPORTED_PROFILES:
         supported = ", ".join(sorted(_SUPPORTED_PROFILES))
         raise ConfigError(f"Unsupported profile '{profile_name}'. Supported profiles: {supported}")
+    preset = _PROFILE_PRESETS[profile_name]
+    bash_max_timeout_s = (
+        merged["bash_max_timeout_s"]
+        if "bash_max_timeout_s" in merged
+        else preset.default_bash_max_timeout_s
+    )
 
     model = merged["model"]
     if not model:
@@ -439,12 +523,14 @@ def load_config(
         max_cost_usd=merged["max_cost_usd"],
         context_window=merged["context_window"],
         tool_output_max_chars=int(merged["tool_output_max_chars"]),
-        bash_max_timeout_s=merged["bash_max_timeout_s"],
+        bash_max_timeout_s=bash_max_timeout_s,
         allow_outside_workdir=bool(merged["allow_outside_workdir"]),
         pricing=merged["pricing"],
         workdir=workdir,
         session_dir=session_dir,
         prompt=prompt,
+        resume=resume,
+        trace_dir=trace_dir,
     )
 
 
@@ -552,6 +638,115 @@ def _print_run_result(result: AgentRunResult, agent: AgentLoop, out: TextIO, err
         err.flush()
 
 
+def _new_session_dir(home: Path) -> Path:
+    stamp = datetime.now(UTC).strftime("%Y%m%d-%H%M%S")
+    return home / ".lingagent" / "sessions" / f"{stamp}-{uuid4().hex[:8]}"
+
+
+def _paths_overlap(a: Path, b: Path) -> bool:
+    ra = a.resolve(strict=False)
+    rb = b.resolve(strict=False)
+    return ra.is_relative_to(rb) or rb.is_relative_to(ra)
+
+
+def _resolve_session_target(
+    raw_target: str,
+    *,
+    home: Path,
+    workdir: Path,
+    trace_dir: Path | None,
+) -> Path:
+    """Resolve /clone or /fork target relative to ~/.lingagent/sessions and block overlaps."""
+    sessions_root = home / ".lingagent" / "sessions"
+    target_dir = resolve_path(raw_target, sessions_root) if raw_target else _new_session_dir(home)
+    if _paths_overlap(target_dir, workdir):
+        raise ValueError(
+            f"Target session directory ({target_dir.as_posix()}) must not overlap "
+            f"workdir ({workdir.as_posix()})."
+        )
+    if trace_dir is not None and _paths_overlap(target_dir, trace_dir):
+        raise ValueError(
+            f"Target session directory ({target_dir.as_posix()}) must not overlap "
+            f"trace_dir ({trace_dir.as_posix()})."
+        )
+    return target_dir
+
+
+def _build_tool_registry(
+    profile: Profile,
+    shell_backend_factory: Callable[[], ShellBackend],
+) -> ToolRegistry:
+    """Instantiate only the tools declared in profile.enabled_tools."""
+    built: list[Tool] = []
+    for tool_name in profile.enabled_tools:
+        if tool_name == "read_file":
+            built.append(ReadFileTool())
+        elif tool_name == "write_file":
+            built.append(WriteFileTool())
+        elif tool_name == "edit_file":
+            built.append(EditFileTool())
+        elif tool_name == "bash":
+            try:
+                backend = shell_backend_factory()
+            except ShellBackendError as exc:
+                raise ConfigError(f"Shell backend unavailable: {exc}") from exc
+            default_bash_timeout = (
+                min(_DEFAULT_BASH_TIMEOUT_S, profile.bash_max_timeout_s)
+                if profile.bash_max_timeout_s is not None
+                else _DEFAULT_BASH_TIMEOUT_S
+            )
+            built.append(
+                BashTool(
+                    backend,
+                    default_timeout_s=default_bash_timeout,
+                    max_timeout_s=profile.bash_max_timeout_s,
+                )
+            )
+        else:
+            raise ConfigError(f"Unsupported tool in profile: {tool_name!r}")
+    try:
+        return ToolRegistry(built)
+    except ValueError as exc:
+        raise ConfigError(f"Invalid enabled_tools configuration: {exc}") from exc
+
+
+def _read_transcript_items_readonly(session_dir: Path) -> list[dict[str, Any]]:
+    """Read transcript.json without touching FileTranscriptStore external-edit tracking."""
+    transcript_path = session_dir / "transcript.json"
+    if not transcript_path.is_file():
+        raise FileNotFoundError(f"Transcript not found: {transcript_path.as_posix()}")
+    try:
+        data = json.loads(transcript_path.read_bytes().decode("utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise InvalidTranscriptError(
+            f"Failed to read transcript {transcript_path.as_posix()}: {exc}"
+        ) from exc
+    if not isinstance(data, dict) or not isinstance(data.get("items"), list):
+        raise InvalidTranscriptError(
+            f"Transcript must be a JSON object with an 'items' list: {transcript_path.as_posix()}"
+        )
+    return data["items"]
+
+
+def _summarize_fork_boundary(items: Sequence[dict[str, Any]], cut_idx: int) -> str:
+    if cut_idx == 0:
+        return "<empty session>"
+    prev = items[cut_idx - 1]
+    if not isinstance(prev, dict):
+        return f"after #{cut_idx - 1} (invalid entry)"
+    role = str(prev.get("role", "?"))
+    content = prev.get("content")
+    if isinstance(content, str) and content.strip():
+        snippet = " ".join(content.split())
+        if len(snippet) > 60:
+            snippet = snippet[:57] + "..."
+    elif isinstance(prev.get("tool_calls"), list) and prev["tool_calls"]:
+        snippet = f"[tool_calls x{len(prev['tool_calls'])}]"
+    else:
+        snippet = "(empty)"
+    return f"after #{cut_idx - 1} ({role}): {snippet}"
+
+
 def _handle_slash_command(
     line: str,
     *,
@@ -559,6 +754,9 @@ def _handle_slash_command(
     config: CLIConfig,
     out: TextIO,
     err: TextIO,
+    session_dir: Path | None = None,
+    trace_dir: Path | None = None,
+    home: Path | None = None,
 ) -> bool | None:
     """Handle a REPL slash command; return int-like quit bool (True=exit) or None if not a cmd."""
     if not line.startswith("/"):
@@ -572,21 +770,30 @@ def _handle_slash_command(
     if cmd == "/help":
         out.write(
             "Commands:\n"
-            "  /compact [focus]  Compact conversation context\n"
-            "  /status           Show session status and cumulative usage\n"
-            "  /help             Show this help\n"
-            "  /exit             Exit lingagent (or Ctrl+D, or Ctrl+C twice within 2s)\n"
+            "  /compact [focus]           Compact conversation context\n"
+            "  /clone [target_dir]        Clone current session into a new session dir\n"
+            "  /fork [idx] [target_dir]   List safe fork points or fork at cut_index\n"
+            "  /status                    Show session status and cumulative usage\n"
+            "  /help                      Show this help\n"
+            "  /exit                      Exit lingagent (or Ctrl+D, or Ctrl+C twice within 2s)\n"
         )
         out.flush()
         return False
     if cmd == "/status":
         win = f"/{config.context_window}" if config.context_window is not None else ""
-        out.write(
-            f"profile={config.profile} | provider={config.provider} | model={config.model}\n"
-            f"workdir={config.workdir}\n"
+        lines = [
+            f"profile={config.profile} | provider={config.provider} | model={config.model}",
+            f"workdir={config.workdir}",
+        ]
+        if session_dir is not None:
+            lines.append(f"session_dir={session_dir.as_posix()}")
+        if trace_dir is not None:
+            lines.append(f"trace_dir={trace_dir.as_posix()}")
+        lines.append(
             f"last_prompt_tokens={agent.last_prompt_tokens}{win} | "
-            f"{_format_usage_line(agent.total_usage, agent.total_cost_usd)}\n"
+            f"{_format_usage_line(agent.total_usage, agent.total_cost_usd)}"
         )
+        out.write("\n".join(lines) + "\n")
         out.flush()
         return False
     if cmd == "/compact":
@@ -605,6 +812,82 @@ def _handle_slash_command(
             )
         out.flush()
         return False
+    if cmd == "/clone":
+        if session_dir is None:
+            err.write("[clone error] session_dir is not available.\n")
+            err.flush()
+            return False
+        eff_home = Path.home() if home is None else home
+        try:
+            target_dir = _resolve_session_target(
+                arg,
+                home=eff_home,
+                workdir=config.workdir,
+                trace_dir=trace_dir,
+            )
+            cloned = clone_session(session_dir, target_dir)
+        except (LingAgentError, ValueError, OSError) as exc:
+            err.write(f"[clone error] {type(exc).__name__}: {exc}\n")
+            err.flush()
+            return False
+        out.write(
+            f"Cloned session to: {cloned.as_posix()}\n"
+            f"Resume with: lingagent --resume {cloned.as_posix()}\n"
+        )
+        out.flush()
+        return False
+    if cmd == "/fork":
+        if session_dir is None:
+            err.write("[fork error] session_dir is not available.\n")
+            err.flush()
+            return False
+        eff_home = Path.home() if home is None else home
+        if not arg:
+            try:
+                items = _read_transcript_items_readonly(session_dir)
+            except (LingAgentError, ValueError, OSError) as exc:
+                err.write(f"[fork error] {type(exc).__name__}: {exc}\n")
+                err.flush()
+                return False
+            if not items:
+                out.write("No conversation history available to fork.\n")
+                out.flush()
+                return False
+            boundaries = find_safe_turn_boundaries(items)
+            out.write("Safe fork boundaries:\n")
+            for idx in boundaries:
+                out.write(f"  {idx}: {_summarize_fork_boundary(items, idx)}\n")
+            out.write("Usage: /fork <cut_index> [target_dir]\n")
+            out.flush()
+            return False
+
+        fork_parts = arg.split(None, 1)
+        idx_str = fork_parts[0]
+        target_str = fork_parts[1].strip() if len(fork_parts) > 1 else ""
+        try:
+            cut_index = int(idx_str)
+        except ValueError:
+            err.write(f"[fork error] Invalid cut_index: {idx_str!r} (expected an integer).\n")
+            err.flush()
+            return False
+        try:
+            target_dir = _resolve_session_target(
+                target_str,
+                home=eff_home,
+                workdir=config.workdir,
+                trace_dir=trace_dir,
+            )
+            forked = fork_session(session_dir, target_dir, cut_index=cut_index)
+        except (LingAgentError, ValueError, OSError) as exc:
+            err.write(f"[fork error] {type(exc).__name__}: {exc}\n")
+            err.flush()
+            return False
+        out.write(
+            f"Forked session at cut_index={cut_index} to: {forked.as_posix()}\n"
+            f"Resume with: lingagent --resume {forked.as_posix()}\n"
+        )
+        out.flush()
+        return False
 
     err.write(f"Unknown command: {cmd}. Type /help for available commands.\n")
     err.flush()
@@ -615,6 +898,9 @@ def _run_repl(
     *,
     agent: AgentLoop,
     config: CLIConfig,
+    session_dir: Path,
+    trace_dir: Path,
+    home: Path,
     out: TextIO,
     err: TextIO,
     input_fn: Callable[[str], str],
@@ -653,7 +939,16 @@ def _run_repl(
         if not line:
             continue
 
-        cmd_action = _handle_slash_command(line, agent=agent, config=config, out=out, err=err)
+        cmd_action = _handle_slash_command(
+            line,
+            agent=agent,
+            config=config,
+            out=out,
+            err=err,
+            session_dir=session_dir,
+            trace_dir=trace_dir,
+            home=home,
+        )
         if cmd_action is True:
             return 0
         if cmd_action is False:
@@ -663,7 +958,17 @@ def _run_repl(
         _print_run_result(result, agent, out, err)
 
 
-def _assemble_agent(
+@dataclass(frozen=True)
+class _AssembledSession:
+    agent: AgentLoop
+    session_dir: Path
+    output_dir: Path
+    trace_dir: Path
+    profile: Profile
+    policy: PathPolicy
+
+
+def _assemble_runtime(
     config: CLIConfig,
     *,
     env: Mapping[str, str],
@@ -672,7 +977,7 @@ def _assemble_agent(
     stack: contextlib.ExitStack,
     provider_registry: ProviderRegistry,
     shell_backend_factory: Callable[[], ShellBackend],
-) -> AgentLoop:
+) -> _AssembledSession:
     if config.provider not in provider_registry.names():
         available = ", ".join(provider_registry.names()) or "(none)"
         raise ConfigError(
@@ -685,18 +990,31 @@ def _assemble_agent(
             f"Missing API key: environment variable '{config.api_key_env}' is not set or empty."
         )
 
+    stamp = datetime.now(UTC).strftime("%Y%m%d-%H%M%S")
+    rand_suffix = uuid4().hex[:8]
     session_dir = config.session_dir
     if session_dir is None:
-        stamp = datetime.now(UTC).strftime("%Y%m%d-%H%M%S")
-        session_dir = home / ".lingagent" / "sessions" / f"{stamp}-{uuid4().hex[:8]}"
+        session_dir = home / ".lingagent" / "sessions" / f"{stamp}-{rand_suffix}"
     output_dir = session_dir / "log" / "outputs"
 
+    if config.trace_dir is not None:
+        trace_dir = config.trace_dir
+    else:
+        session_id = session_dir.resolve(strict=False).name or "session"
+        if config.resume:
+            trace_dir = (
+                home / ".lingagent" / "traces" / f"{session_id}-resume-{stamp}-{rand_suffix}"
+            )
+        else:
+            trace_dir = home / ".lingagent" / "traces" / session_id
+
+    preset = _PROFILE_PRESETS[config.profile]
     profile = Profile(
         name=config.profile,
-        prompt_name="assisted.md",
-        enabled_tools=["read_file", "write_file", "edit_file", "bash"],
-        context_strategy="pass_through",
-        expose_transcript_path=False,
+        prompt_name=preset.prompt_name,
+        enabled_tools=list(preset.enabled_tools),
+        context_strategy=preset.context_strategy,
+        expose_transcript_path=preset.expose_transcript_path,
         enable_status_line=True,
         max_turns=config.max_turns,
         max_cost_usd=config.max_cost_usd,
@@ -716,25 +1034,26 @@ def _assemble_agent(
     except ValueError as exc:
         raise ConfigError(
             f"Invalid workspace/session directory layout ({exc}). "
-            "If running from ~ or ~/.lingagent, pass --session-dir outside workdir."
+            "If running from ~ or ~/.lingagent, pass --session-dir and --trace-dir outside workdir."
         ) from exc
 
-    try:
-        backend = shell_backend_factory()
-    except ShellBackendError as exc:
-        raise ConfigError(f"Shell backend unavailable: {exc}") from exc
+    for label, other in (
+        ("workdir", config.workdir),
+        ("session_dir", session_dir),
+        ("output_dir", output_dir),
+    ):
+        if _paths_overlap(trace_dir, other):
+            raise ConfigError(
+                f"trace_dir ({trace_dir}) must be physically isolated from {label} ({other}). "
+                "Pass --trace-dir outside workdir and session_dir."
+            )
 
-    default_bash_timeout = (
-        min(_DEFAULT_BASH_TIMEOUT_S, profile.bash_max_timeout_s)
-        if profile.bash_max_timeout_s is not None
-        else _DEFAULT_BASH_TIMEOUT_S
-    )
-    bash_tool = BashTool(
-        backend,
-        default_timeout_s=default_bash_timeout,
-        max_timeout_s=profile.bash_max_timeout_s,
-    )
-    tools = ToolRegistry([ReadFileTool(), WriteFileTool(), EditFileTool(), bash_tool])
+    if session_dir.exists() and not session_dir.is_dir():
+        raise ConfigError(f"session_dir must be a directory, not a file: {session_dir}")
+    if trace_dir.exists() and not trace_dir.is_dir():
+        raise ConfigError(f"trace_dir must be a directory, not a file: {trace_dir}")
+
+    tools = _build_tool_registry(profile, shell_backend_factory)
     tool_ctx = ToolContext(
         workdir=config.workdir,
         policy=policy,
@@ -742,6 +1061,27 @@ def _assemble_agent(
         api_key_env=config.api_key_env,
         tool_output_max_chars=profile.tool_output_max_chars,
     )
+
+    strategy: ContextStrategy
+    if profile.context_strategy == "batch_threshold":
+        strategy = BatchThresholdStrategy(output_dir=output_dir)
+    elif profile.context_strategy == "pass_through":
+        strategy = PassThroughStrategy(output_dir=output_dir)
+    else:
+        raise ConfigError(f"Unsupported context_strategy: {profile.context_strategy!r}")
+
+    system_prompt = load_prompt(profile.prompt_name)
+    if profile.expose_transcript_path:
+        transcript_posix = (session_dir / "transcript.json").resolve(strict=False).as_posix()
+        system_prompt = (
+            f"{system_prompt.rstrip()}\n\n"
+            "## Session Transcript\n"
+            f"- Path: `{transcript_posix}` "
+            '(JSON object `{"items": [...]}` in OpenAI Chat message format).\n'
+            "- You may inspect or carefully edit this file to trim stale context, "
+            "preserving valid tool-call/result pairings. "
+            "Invalid edits trigger automatic rollback to `.state/transcript.last_good.json`.\n"
+        )
 
     provider_kwargs: dict[str, Any] = {
         "api_key": api_key,
@@ -760,16 +1100,71 @@ def _assemble_agent(
     if callable(close_fn):
         stack.callback(close_fn)
 
-    system_prompt = load_prompt(profile.prompt_name)
-    return AgentLoop(
+    def _on_trace_warning(message: str) -> None:
+        err.write(f"[trace] {message}\n")
+        err.flush()
+
+    try:
+        store = FileTranscriptStore(session_dir)
+    except (OSError, ValueError) as exc:
+        raise ConfigError(f"Failed to initialize session store ({session_dir}): {exc}") from exc
+
+    try:
+        call_trace = CallTrace(trace_dir)
+        summary_collector = RunSummaryCollector(
+            trace_dir,
+            profile=profile.name,
+            provider=config.provider,
+            model=config.model,
+        )
+    except (OSError, ValueError) as exc:
+        raise ConfigError(f"Failed to initialize trace directory ({trace_dir}): {exc}") from exc
+    trace_sink = CompositeTraceSink(
+        [call_trace, summary_collector],
+        on_warning=_on_trace_warning,
+    )
+
+    agent = AgentLoop(
         provider=provider,
         tools=tools,
         tool_ctx=tool_ctx,
         profile=profile,
         system_prompt=system_prompt,
+        store=store,
+        strategy=strategy,
+        trace=trace_sink,
         on_event=_EventRenderer(err),
         context_window=config.context_window,
     )
+    return _AssembledSession(
+        agent=agent,
+        session_dir=session_dir,
+        output_dir=output_dir,
+        trace_dir=trace_dir,
+        profile=profile,
+        policy=policy,
+    )
+
+
+def _assemble_agent(
+    config: CLIConfig,
+    *,
+    env: Mapping[str, str],
+    home: Path,
+    err: TextIO,
+    stack: contextlib.ExitStack,
+    provider_registry: ProviderRegistry,
+    shell_backend_factory: Callable[[], ShellBackend],
+) -> AgentLoop:
+    return _assemble_runtime(
+        config,
+        env=env,
+        home=home,
+        err=err,
+        stack=stack,
+        provider_registry=provider_registry,
+        shell_backend_factory=shell_backend_factory,
+    ).agent
 
 
 def main(
@@ -797,7 +1192,7 @@ def main(
     try:
         config = load_config(argv, env=eff_env, home=eff_home, cwd=Path.cwd())
         with contextlib.ExitStack() as stack:
-            agent = _assemble_agent(
+            runtime = _assemble_runtime(
                 config,
                 env=eff_env,
                 home=eff_home,
@@ -807,12 +1202,15 @@ def main(
                 shell_backend_factory=eff_shell_factory,
             )
             if config.prompt is not None:
-                result = _run_with_sigint_cancel(agent, config.prompt, eff_err)
-                _print_run_result(result, agent, eff_out, eff_err)
+                result = _run_with_sigint_cancel(runtime.agent, config.prompt, eff_err)
+                _print_run_result(result, runtime.agent, eff_out, eff_err)
                 return _exit_code_for_run(result)
             return _run_repl(
-                agent=agent,
+                agent=runtime.agent,
                 config=config,
+                session_dir=runtime.session_dir,
+                trace_dir=runtime.trace_dir,
+                home=eff_home,
                 out=eff_out,
                 err=eff_err,
                 input_fn=input_fn,
