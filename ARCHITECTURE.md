@@ -381,14 +381,14 @@ class ContextStrategy(Protocol):
 
 ### 3.4 物理隔离黑匣子与实验成绩单（`trace/`）
 
-- **`trace/calltrace.py`**：存放在会话目录外的 `.trace/<session_id>/`，避免模型读取自己删掉的上下文；采用内容寻址 `blobs.jsonl` + 前缀增量 `requests.jsonl`，通过 `on_wire_request` 100% 字节级无损记录真实 HTTP 请求、响应与每次上下文编辑 Diff。
+- **`trace/calltrace.py`**：默认存放在物理隔离于 `workdir` 与 `session_dir` 之外的 `~/.lingagent/traces/<session_id>/`（支持 `--trace-dir` 显式覆盖），避免模型读取自己删掉的上下文；采用内容寻址 `blobs.jsonl` + 前缀增量 `requests.jsonl`，通过 `on_wire_request` 100% 字节级无损记录真实 HTTP 请求、响应与每次上下文编辑 Diff。
 - **`trace/summary.py`**：运行结束自动输出 `run_summary.json`（记录 `profile`、`provider`、`model`、`os`、`status`、`turns`、`tool_calls`、`tool_errors`、`transcript_edits`、`compactions`、`tokens`、`cache_hit_ratio`、`cost_usd`、`elapsed_s`），方便跨模型与双模式拉表对比。
 
 ### Stage 3 验收测试清单
 
-- [ ] 模型热改 `transcript.json` 保留本轮 `tail`、写坏自动回滚 `last_good`、崩溃孤儿 `tool_call` 自动补齐；
-- [ ] 自动阈值优先走 Step A 折叠（降回安全线即省去 LLM 摘要）；仍超线或手动 `/compact [focus]` 走 Step B 滚动摘要；`ContextOverflowError` 自动强制压缩重试；全程绝不拆散 `tool_call`/`tool_result` 配对；并发热编辑优先；
-- [ ] `CallTrace` 能从 `blobs.jsonl` + `requests.jsonl` 字节级无损还原真实 HTTP body；
+- [x] 模型热改 `transcript.json` 保留本轮 `tail`、写坏自动回滚 `last_good`、崩溃孤儿 `tool_call` 自动补齐；
+- [x] 自动阈值优先走 Step A 折叠（降回安全线即省去 LLM 摘要）；仍超线或手动 `/compact [focus]` 走 Step B 滚动摘要；`ContextOverflowError` 自动强制压缩重试；全程绝不拆散 `tool_call`/`tool_result` 配对；并发热编辑优先；
+- [x] `CallTrace` 能从 `blobs.jsonl` + `requests.jsonl` 字节级无损还原真实 HTTP body；
 - [ ] 用同一任务跑通 `assisted` vs `freehand` 双模式并生成结构化 `run_summary.json`。
 
 ---

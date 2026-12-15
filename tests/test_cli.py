@@ -6,6 +6,7 @@ from collections.abc import Callable
 import contextlib
 import io
 import json
+import os
 from pathlib import Path
 import signal
 import threading
@@ -17,15 +18,18 @@ import pytest
 import lingagent
 from lingagent.cli.main import (
     ConfigError,
-    _assemble_agent,
+    _assemble_runtime,
     _build_arg_parser,
     _run_with_sigint_cancel,
     load_config,
     main,
 )
+from lingagent.context import BatchThresholdStrategy, FileTranscriptStore, PassThroughStrategy
+from lingagent.core.io import PathAccessError, atomic_write_bytes
 from lingagent.core.types import AuthError, ShellRunResult
 from lingagent.prompts import load_prompt
 from lingagent.providers import OpenAIChatProvider, Pricing, ProviderRegistry
+from lingagent.trace import reconstruct_request
 
 
 class FakeShellBackend:
@@ -294,7 +298,7 @@ def test_cli_fail_fast_exit_code_2_errors(tmp_path: Path) -> None:
     # 4. Unsupported profile
     err = io.StringIO()
     code = main(
-        ["--workdir", str(workdir), "--profile", "freehand", "--model", "m"],
+        ["--workdir", str(workdir), "--profile", "unknown-profile", "--model", "m"],
         env={"OPENAI_API_KEY": "sk-test"},
         home=home,
         out=out,
@@ -303,7 +307,7 @@ def test_cli_fail_fast_exit_code_2_errors(tmp_path: Path) -> None:
     assert code == 2
     assert "Unsupported profile" in err.getvalue()
 
-    # 5. workdir == home overlaps default ~/.lingagent/sessions -> clear error unless --session-dir
+    # 5. workdir == home overlaps default ~/.lingagent/sessions & traces -> requires both overrides
     err = io.StringIO()
     code = main(
         ["--workdir", str(home), "--model", "gpt-test"],
@@ -315,8 +319,20 @@ def test_cli_fail_fast_exit_code_2_errors(tmp_path: Path) -> None:
     assert code == 2
     assert "--session-dir" in err.getvalue()
 
-    # Passing --session-dir outside workdir succeeds cleanly.
     ext_session = tmp_path / "ext-session"
+    err = io.StringIO()
+    code = main(
+        ["--workdir", str(home), "--session-dir", str(ext_session), "--model", "gpt-test"],
+        env={"OPENAI_API_KEY": "sk-test"},
+        home=home,
+        out=out,
+        err=err,
+    )
+    assert code == 2
+    assert "--trace-dir" in err.getvalue()
+
+    # Passing both --session-dir and --trace-dir outside workdir succeeds cleanly.
+    ext_trace = tmp_path / "ext-trace"
     reg = _mock_registry(lambda req: _ok_response({"role": "assistant", "content": "hi"}))
     out, err = io.StringIO(), io.StringIO()
     code = main(
@@ -325,6 +341,8 @@ def test_cli_fail_fast_exit_code_2_errors(tmp_path: Path) -> None:
             str(home),
             "--session-dir",
             str(ext_session),
+            "--trace-dir",
+            str(ext_trace),
             "--model",
             "gpt-test",
             "-p",
@@ -377,7 +395,7 @@ def test_bash_timeout_clamped_and_api_key_redaction_wired(tmp_path: Path) -> Non
     backend = FakeShellBackend()
 
     with contextlib.ExitStack() as stack:
-        agent = _assemble_agent(
+        agent = _assemble_runtime(
             cfg,
             env={"CUSTOM_KEY": "sk-custom"},
             home=home,
@@ -387,11 +405,18 @@ def test_bash_timeout_clamped_and_api_key_redaction_wired(tmp_path: Path) -> Non
                 lambda req: _ok_response({"role": "assistant", "content": "ok"})
             ),
             shell_backend_factory=lambda: backend,
-        )
+        ).agent
         res = agent._tools.dispatch("bash", {"command": "echo hi"}, agent._tool_ctx)
         assert not res.is_error
         assert backend.calls[0]["timeout_s"] == 30
         assert backend.calls[0]["redact_env_keys"] == {"CUSTOM_KEY"}
+
+        res_over = agent._tools.dispatch(
+            "bash", {"command": "echo hi", "timeout_s": 999}, agent._tool_ctx
+        )
+        assert res_over.is_error
+        assert "between 1 and 30 seconds" in res_over.content
+        assert len(backend.calls) == 1
 
 
 def test_single_shot_e2e_mock_transport_and_exit_codes(tmp_path: Path) -> None:
@@ -542,7 +567,7 @@ def test_running_sigint_sets_cancel_and_restores_handler(tmp_path: Path) -> None
     err = io.StringIO()
     prev_handler = signal.getsignal(signal.SIGINT)
     with contextlib.ExitStack() as stack:
-        agent = _assemble_agent(
+        agent = _assemble_runtime(
             cfg,
             env={"OPENAI_API_KEY": "sk-test"},
             home=home,
@@ -550,7 +575,7 @@ def test_running_sigint_sets_cancel_and_restores_handler(tmp_path: Path) -> None
             stack=stack,
             provider_registry=_mock_registry(handler),
             shell_backend_factory=InterruptingBackend,
-        )
+        ).agent
         res = _run_with_sigint_cancel(agent, "run slow", err)
     assert res.status == "cancelled"
     assert "[cancelling current run...]" in err.getvalue()
@@ -562,7 +587,7 @@ def test_running_sigint_sets_cancel_and_restores_handler(tmp_path: Path) -> None
 
     def worker() -> None:
         with contextlib.ExitStack() as stack:
-            ag = _assemble_agent(
+            ag = _assemble_runtime(
                 cfg,
                 env={"OPENAI_API_KEY": "sk-test"},
                 home=home,
@@ -572,7 +597,7 @@ def test_running_sigint_sets_cancel_and_restores_handler(tmp_path: Path) -> None
                     lambda req: _ok_response({"role": "assistant", "content": "thread ok"})
                 ),
                 shell_backend_factory=FakeShellBackend,
-            )
+            ).agent
             worker_results.append(_run_with_sigint_cancel(ag, "hi", io.StringIO()).status)
 
     t = threading.Thread(target=worker)
@@ -692,3 +717,1000 @@ def test_repl_commands_compact_and_ctrl_c_d_exit(tmp_path: Path) -> None:
         shell_backend_factory=FakeShellBackend,
     )
     assert code4 == 0
+
+
+# --- Stage 3: profiles, resume/trace isolation, facade exports, and REPL clone/fork ---
+
+
+def test_stage3_facade_exports_and_freehand_profile_defaults(tmp_path: Path) -> None:
+    for sym in (
+        "BatchThresholdStrategy",
+        "CallTrace",
+        "CompositeTraceSink",
+        "FileTranscriptStore",
+        "PassThroughStrategy",
+        "RunSummary",
+        "RunSummaryCollector",
+        "clone_session",
+        "estimate_message_tokens",
+        "estimate_messages_tokens",
+        "find_safe_turn_boundaries",
+        "fork_session",
+        "reconstruct_request",
+        "repair_orphan_tool_calls",
+    ):
+        assert sym in lingagent.__all__
+        assert hasattr(lingagent, sym)
+
+    freehand_prompt = load_prompt("freehand.md")
+    for tool_name in ("read_file", "edit_file", "write_file", "bash"):
+        assert tool_name in freehand_prompt
+    assert "Git Bash" not in freehand_prompt
+    assert "/bin/bash" not in freehand_prompt
+    assert "transcript.json" not in freehand_prompt
+
+    home, workdir = _make_home_and_work(tmp_path)
+    cfg_assisted = load_config(
+        ["--workdir", str(workdir), "--model", "gpt-test"],
+        env={},
+        home=home,
+        cwd=workdir,
+    )
+    assert cfg_assisted.profile == "assisted"
+    assert cfg_assisted.bash_max_timeout_s == 600
+
+    # TOML profile="freehand" must default bash_max_timeout_s to None (not 600).
+    (workdir / "lingagent.toml").write_text(
+        'profile = "freehand"\nmodel = "gpt-test"\n', encoding="utf-8"
+    )
+    cfg_freehand_toml = load_config(["--workdir", str(workdir)], env={}, home=home, cwd=workdir)
+    assert cfg_freehand_toml.profile == "freehand"
+    assert cfg_freehand_toml.bash_max_timeout_s is None
+
+    # Explicit CLI override still wins for freehand.
+    cfg_freehand_cli = load_config(
+        ["--workdir", str(workdir), "--profile", "freehand", "--bash-max-timeout", "45"],
+        env={},
+        home=home,
+        cwd=workdir,
+    )
+    assert cfg_freehand_cli.bash_max_timeout_s == 45
+
+
+def test_resume_and_trace_dir_validation_and_corrupt_recovery(tmp_path: Path) -> None:
+    home, workdir = _make_home_and_work(tmp_path)
+
+    # 1. --resume and --session-dir are mutually exclusive.
+    err = io.StringIO()
+    code = main(
+        [
+            "--workdir",
+            str(workdir),
+            "--session-dir",
+            str(tmp_path / "s1"),
+            "--resume",
+            str(tmp_path / "s2"),
+            "--model",
+            "gpt-test",
+        ],
+        env={"OPENAI_API_KEY": "sk-test"},
+        home=home,
+        out=io.StringIO(),
+        err=err,
+    )
+    assert code == 2
+    assert "mutually exclusive" in err.getvalue()
+
+    # 2. --resume requires an existing transcript.json.
+    empty_sess = tmp_path / "empty-sess"
+    empty_sess.mkdir()
+    for bad_target in (tmp_path / "missing-sess", empty_sess):
+        err = io.StringIO()
+        code = main(
+            ["--workdir", str(workdir), "--resume", str(bad_target), "--model", "gpt-test"],
+            env={"OPENAI_API_KEY": "sk-test"},
+            home=home,
+            out=io.StringIO(),
+            err=err,
+        )
+        assert code == 2
+        assert "Cannot resume session" in err.getvalue()
+
+    # 3. Overlapping trace_dir must fail BEFORE creating session_dir or trace_dir artifacts.
+    overlap_cases = [
+        (tmp_path / "sess_a", workdir / "traces"),
+        (tmp_path / "sess_b", tmp_path / "sess_b" / "traces"),
+        (tmp_path / "sess_c" / "log" / "outputs" / "sub", tmp_path / "sess_c" / "log" / "outputs"),
+        (tmp_path / "container" / "sess_d", tmp_path / "container"),
+    ]
+    for sess_dir, tr_dir in overlap_cases:
+        err = io.StringIO()
+        code = main(
+            [
+                "--workdir",
+                str(workdir),
+                "--session-dir",
+                str(sess_dir),
+                "--trace-dir",
+                str(tr_dir),
+                "--model",
+                "gpt-test",
+                "-p",
+                "hi",
+            ],
+            env={"OPENAI_API_KEY": "sk-test"},
+            home=home,
+            out=io.StringIO(),
+            err=err,
+            provider_registry=_mock_registry(
+                lambda req: _ok_response({"role": "assistant", "content": "nope"})
+            ),
+            shell_backend_factory=FakeShellBackend,
+        )
+        assert code == 2
+        assert "physically isolated" in err.getvalue()
+        assert not (sess_dir / "transcript.json").exists()
+        assert not tr_dir.exists()
+
+    # 4. Valid --resume creates an isolated <session_id>-resume-* trace_dir by default.
+    orig_sess = tmp_path / "orig-sess"
+    code_init = main(
+        [
+            "--workdir",
+            str(workdir),
+            "--session-dir",
+            str(orig_sess),
+            "--model",
+            "gpt-test",
+            "-p",
+            "first turn",
+        ],
+        env={"OPENAI_API_KEY": "sk-test"},
+        home=home,
+        out=io.StringIO(),
+        err=io.StringIO(),
+        provider_registry=_mock_registry(
+            lambda req: _ok_response(
+                {"role": "assistant", "content": "first reply"},
+                usage={"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+            )
+        ),
+        shell_backend_factory=FakeShellBackend,
+    )
+    assert code_init == 0
+    orig_trace = home / ".lingagent" / "traces" / "orig-sess"
+    orig_summary_before = (orig_trace / "run_summary.json").read_bytes()
+
+    seen_resumed_msgs: list[list[dict[str, Any]]] = []
+
+    def resume_handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content)
+        seen_resumed_msgs.append(body["messages"])
+        return _ok_response(
+            {"role": "assistant", "content": "second reply"},
+            usage={"prompt_tokens": 20, "completion_tokens": 6, "total_tokens": 26},
+        )
+
+    code_resumed = main(
+        [
+            "--workdir",
+            str(workdir),
+            "--resume",
+            str(orig_sess),
+            "--model",
+            "gpt-test",
+            "-p",
+            "second turn",
+        ],
+        env={"OPENAI_API_KEY": "sk-test"},
+        home=home,
+        out=io.StringIO(),
+        err=io.StringIO(),
+        provider_registry=_mock_registry(resume_handler),
+        shell_backend_factory=FakeShellBackend,
+    )
+    assert code_resumed == 0
+    assert (orig_trace / "run_summary.json").read_bytes() == orig_summary_before
+    resume_traces = list((home / ".lingagent" / "traces").glob("orig-sess-resume-*"))
+    assert len(resume_traces) == 1
+    resumed_summary = json.loads(
+        (resume_traces[0] / "run_summary.json").read_text(encoding="utf-8")
+    )
+    assert resumed_summary["turns"] == 1
+    assert resumed_summary["tokens"]["prompt_tokens"] == 20
+    assert [m["content"] for m in seen_resumed_msgs[0][1:3]] == ["first turn", "first reply"]
+    assert seen_resumed_msgs[0][3]["content"].startswith("second turn")
+
+    # 4b. --resume with explicit reuse of a valid --trace-dir appends CallTrace seq
+    #     while recording only the resumed run in run_summary.json.
+    reuse_sess = tmp_path / "reuse-sess"
+    reuse_trace = tmp_path / "reuse-trace"
+    reuse_wires: list[dict[str, Any]] = []
+
+    def reuse_turn1_handler(req: httpx.Request) -> httpx.Response:
+        reuse_wires.append(json.loads(req.content))
+        return _ok_response(
+            {"role": "assistant", "content": "turn 1 ok"},
+            usage={"prompt_tokens": 11, "completion_tokens": 3, "total_tokens": 14},
+        )
+
+    def reuse_turn2_handler(req: httpx.Request) -> httpx.Response:
+        reuse_wires.append(json.loads(req.content))
+        return _ok_response(
+            {"role": "assistant", "content": "turn 2 ok"},
+            usage={"prompt_tokens": 25, "completion_tokens": 7, "total_tokens": 32},
+        )
+
+    assert (
+        main(
+            [
+                "--workdir",
+                str(workdir),
+                "--session-dir",
+                str(reuse_sess),
+                "--trace-dir",
+                str(reuse_trace),
+                "--model",
+                "gpt-test",
+                "-p",
+                "turn 1",
+            ],
+            env={"OPENAI_API_KEY": "sk-test"},
+            home=home,
+            out=io.StringIO(),
+            err=io.StringIO(),
+            provider_registry=_mock_registry(reuse_turn1_handler),
+            shell_backend_factory=FakeShellBackend,
+        )
+        == 0
+    )
+    assert (
+        main(
+            [
+                "--workdir",
+                str(workdir),
+                "--resume",
+                str(reuse_sess),
+                "--trace-dir",
+                str(reuse_trace),
+                "--model",
+                "gpt-test",
+                "-p",
+                "turn 2",
+            ],
+            env={"OPENAI_API_KEY": "sk-test"},
+            home=home,
+            out=io.StringIO(),
+            err=io.StringIO(),
+            provider_registry=_mock_registry(reuse_turn2_handler),
+            shell_backend_factory=FakeShellBackend,
+        )
+        == 0
+    )
+    assert reconstruct_request(reuse_trace, 0) == reuse_wires[0]
+    assert reconstruct_request(reuse_trace, 1) == reuse_wires[1]
+    reuse_summary = json.loads((reuse_trace / "run_summary.json").read_text(encoding="utf-8"))
+    assert reuse_summary["turns"] == 1
+    assert reuse_summary["tokens"]["prompt_tokens"] == 25
+    assert reuse_summary["tokens"]["completion_tokens"] == 7
+
+    # 5. Corrupt transcript.json on disk + valid last_good must NOT block --resume startup;
+    #    FileTranscriptStore + AgentLoop rolls back to last_good and recovers.
+    corrupt_sess = tmp_path / "corrupt-sess"
+    store = FileTranscriptStore(corrupt_sess)
+    store.append(
+        [{"role": "user", "content": "good q"}, {"role": "assistant", "content": "good a"}]
+    )
+    store.commit_good()
+    atomic_write_bytes(corrupt_sess / "transcript.json", b"{corrupt json")
+
+    recovered_msgs: list[list[dict[str, Any]]] = []
+
+    def recover_handler(req: httpx.Request) -> httpx.Response:
+        recovered_msgs.append(json.loads(req.content)["messages"])
+        return _ok_response({"role": "assistant", "content": "recovered ok"})
+
+    out_rec = io.StringIO()
+    code_rec = main(
+        [
+            "--workdir",
+            str(workdir),
+            "--resume",
+            str(corrupt_sess),
+            "--model",
+            "gpt-test",
+            "-p",
+            "after corruption",
+        ],
+        env={"OPENAI_API_KEY": "sk-test"},
+        home=home,
+        out=out_rec,
+        err=io.StringIO(),
+        provider_registry=_mock_registry(recover_handler),
+        shell_backend_factory=FakeShellBackend,
+    )
+    assert code_rec == 0
+    assert out_rec.getvalue().strip() == "recovered ok"
+    assert [m["content"] for m in recovered_msgs[-1][1:3]] == ["good q", "good a"]
+    assert "[Transcript rolled back to last valid state" in recovered_msgs[-1][3]["content"]
+    assert "after corruption" in recovered_msgs[-1][3]["content"]
+
+
+def test_assisted_vs_freehand_wiring_and_seam_integration(tmp_path: Path) -> None:
+    home, workdir = _make_home_and_work(tmp_path)
+    (workdir / "app.txt").write_text("alpha\n", encoding="utf-8")
+    (workdir / "lingagent.toml").write_text(
+        "[pricing]\ninput_per_mtok = 1.0\noutput_per_mtok = 2.0\ncached_input_per_mtok = 0.5\n",
+        encoding="utf-8",
+    )
+
+    # Check orthogonal runtime properties & PathPolicy for assisted vs freehand.
+    sess_a = tmp_path / "rt-assisted"
+    trace_a = tmp_path / "tr-assisted"
+    cfg_a = load_config(
+        [
+            "--workdir",
+            str(workdir),
+            "--session-dir",
+            str(sess_a),
+            "--trace-dir",
+            str(trace_a),
+            "--model",
+            "gpt-test",
+        ],
+        env={"OPENAI_API_KEY": "sk-test"},
+        home=home,
+        cwd=workdir,
+    )
+    with contextlib.ExitStack() as stack:
+        rt_a = _assemble_runtime(
+            cfg_a,
+            env={"OPENAI_API_KEY": "sk-test"},
+            home=home,
+            err=io.StringIO(),
+            stack=stack,
+            provider_registry=_mock_registry(
+                lambda req: _ok_response({"role": "assistant", "content": "ok"})
+            ),
+            shell_backend_factory=FakeShellBackend,
+        )
+        assert isinstance(rt_a.agent._strategy, BatchThresholdStrategy)
+        assert rt_a.profile.expose_transcript_path is False
+        assert "transcript.json" not in rt_a.agent._system_prompt
+        with pytest.raises(PathAccessError):
+            rt_a.policy.check_read(sess_a / "transcript.json")
+        with pytest.raises(PathAccessError):
+            rt_a.policy.check_read(trace_a / "requests.jsonl")
+
+    # End-to-end assisted run: verify wire reconstruction & 14-field run_summary.json.
+    assisted_wires: list[dict[str, Any]] = []
+    assisted_turn = 0
+
+    def assisted_handler(req: httpx.Request) -> httpx.Response:
+        nonlocal assisted_turn
+        assisted_turn += 1
+        assisted_wires.append(json.loads(req.content))
+        if assisted_turn == 1:
+            return _ok_response(
+                {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [
+                        {
+                            "id": "call_r",
+                            "type": "function",
+                            "function": {"name": "read_file", "arguments": '{"path": "app.txt"}'},
+                        }
+                    ],
+                },
+                usage={
+                    "prompt_tokens": 100,
+                    "completion_tokens": 20,
+                    "total_tokens": 120,
+                    "prompt_tokens_details": {"cached_tokens": 40},
+                },
+            )
+        return _ok_response(
+            {"role": "assistant", "content": "assisted done"},
+            usage={
+                "prompt_tokens": 150,
+                "completion_tokens": 30,
+                "total_tokens": 180,
+                "prompt_tokens_details": {"cached_tokens": 60},
+            },
+        )
+
+    sess_run_a = tmp_path / "run-assisted"
+    trace_run_a = tmp_path / "trace-run-a"
+    out_a = io.StringIO()
+    code_a = main(
+        [
+            "--workdir",
+            str(workdir),
+            "--session-dir",
+            str(sess_run_a),
+            "--trace-dir",
+            str(trace_run_a),
+            "--model",
+            "gpt-test",
+            "-p",
+            "inspect app.txt",
+        ],
+        env={"OPENAI_API_KEY": "sk-test"},
+        home=home,
+        out=out_a,
+        err=io.StringIO(),
+        provider_registry=_mock_registry(assisted_handler),
+        shell_backend_factory=FakeShellBackend,
+    )
+    assert code_a == 0
+    assert out_a.getvalue().strip() == "assisted done"
+    assert reconstruct_request(trace_run_a, 0) == assisted_wires[0]
+    assert reconstruct_request(trace_run_a, 1) == assisted_wires[1]
+    summary_a = json.loads((trace_run_a / "run_summary.json").read_text(encoding="utf-8"))
+    assert summary_a["profile"] == "assisted"
+    assert summary_a["provider"] == "openai"
+    assert summary_a["model"] == "gpt-test"
+    assert summary_a["status"] == "completed"
+    assert summary_a["turns"] == 2
+    assert summary_a["tool_calls"] == 1
+    assert summary_a["tool_errors"] == 0
+    assert summary_a["transcript_edits"] == 0
+    assert summary_a["compactions"] == 0
+    assert summary_a["tokens"] == {
+        "prompt_tokens": 250,
+        "completion_tokens": 50,
+        "total_tokens": 300,
+        "cached_tokens": 100,
+    }
+    assert summary_a["cache_hit_ratio"] == pytest.approx(100 / 250)
+    assert summary_a["cost_usd"] is not None and summary_a["cost_usd"] > 0
+    assert summary_a["elapsed_s"] >= 0.0
+
+    # End-to-end freehand run: transcript path exposed, PassThroughStrategy wired,
+    # and model can read/edit transcript.json while .state and trace_dir remain blocked.
+    sess_f = tmp_path / "run-freehand"
+    trace_f = tmp_path / "trace-run-f"
+    cfg_f = load_config(
+        [
+            "--workdir",
+            str(workdir),
+            "--profile",
+            "freehand",
+            "--session-dir",
+            str(sess_f),
+            "--trace-dir",
+            str(trace_f),
+            "--model",
+            "gpt-test",
+        ],
+        env={"OPENAI_API_KEY": "sk-test"},
+        home=home,
+        cwd=workdir,
+    )
+    with contextlib.ExitStack() as stack:
+        rt_f = _assemble_runtime(
+            cfg_f,
+            env={"OPENAI_API_KEY": "sk-test"},
+            home=home,
+            err=io.StringIO(),
+            stack=stack,
+            provider_registry=_mock_registry(
+                lambda req: _ok_response({"role": "assistant", "content": "ok"})
+            ),
+            shell_backend_factory=FakeShellBackend,
+        )
+        assert isinstance(rt_f.agent._strategy, PassThroughStrategy)
+        assert rt_f.profile.expose_transcript_path is True
+        expected_tx_posix = (sess_f / "transcript.json").resolve(strict=False).as_posix()
+        assert expected_tx_posix in rt_f.agent._system_prompt
+        assert rt_f.policy.check_read(sess_f / "transcript.json") == (
+            sess_f / "transcript.json"
+        ).resolve(strict=False)
+        assert rt_f.policy.check_write(sess_f / "transcript.json") == (
+            sess_f / "transcript.json"
+        ).resolve(strict=False)
+        with pytest.raises(PathAccessError):
+            rt_f.policy.check_read(sess_f / ".state" / "transcript.last_good.json")
+        with pytest.raises(PathAccessError):
+            rt_f.policy.check_read(trace_f / "requests.jsonl")
+
+    # Freehand hot-edit via tools inside a real single-shot main() run.
+    sess_f2 = tmp_path / "run-freehand-2"
+    trace_f2 = tmp_path / "trace-run-f2"
+    tx_posix = (sess_f2 / "transcript.json").resolve(strict=False).as_posix()
+    freehand_wires: list[dict[str, Any]] = []
+    f_turn = 0
+
+    def freehand_handler(req: httpx.Request) -> httpx.Response:
+        nonlocal f_turn
+        f_turn += 1
+        freehand_wires.append(json.loads(req.content))
+        if f_turn == 1:
+            return _ok_response(
+                {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [
+                        {
+                            "id": "call_read_tx",
+                            "type": "function",
+                            "function": {
+                                "name": "read_file",
+                                "arguments": json.dumps({"path": tx_posix}),
+                            },
+                        },
+                        {
+                            "id": "call_edit_tx",
+                            "type": "function",
+                            "function": {
+                                "name": "edit_file",
+                                "arguments": json.dumps(
+                                    {
+                                        "path": tx_posix,
+                                        "old_text": '"hot edit test"',
+                                        "new_text": '"hot edited ok"',
+                                    }
+                                ),
+                            },
+                        },
+                    ],
+                },
+                usage={"prompt_tokens": 50, "completion_tokens": 10, "total_tokens": 60},
+            )
+        return _ok_response(
+            {"role": "assistant", "content": "freehand done"},
+            usage={"prompt_tokens": 60, "completion_tokens": 8, "total_tokens": 68},
+        )
+
+    out_f = io.StringIO()
+    code_f = main(
+        [
+            "--workdir",
+            str(workdir),
+            "--profile",
+            "freehand",
+            "--session-dir",
+            str(sess_f2),
+            "--trace-dir",
+            str(trace_f2),
+            "--model",
+            "gpt-test",
+            "-p",
+            "hot edit test",
+        ],
+        env={"OPENAI_API_KEY": "sk-test"},
+        home=home,
+        out=out_f,
+        err=io.StringIO(),
+        provider_registry=_mock_registry(freehand_handler),
+        shell_backend_factory=FakeShellBackend,
+    )
+    assert code_f == 0
+    assert out_f.getvalue().strip() == "freehand done"
+    assert reconstruct_request(trace_f2, 0) == freehand_wires[0]
+    assert reconstruct_request(trace_f2, 1) == freehand_wires[1]
+    summary_f = json.loads((trace_f2 / "run_summary.json").read_text(encoding="utf-8"))
+    assert summary_f["profile"] == "freehand"
+    assert summary_f["transcript_edits"] == 1
+    assert summary_f["compactions"] == 0
+    assert summary_f["turns"] == 2
+    assert freehand_wires[1]["messages"][1]["content"] == "hot edited ok"
+
+
+def test_composite_trace_warning_wired_to_err(tmp_path: Path) -> None:
+    home, workdir = _make_home_and_work(tmp_path)
+    sess_dir = tmp_path / "sess-warn"
+    trace_dir = tmp_path / "trace-warn"
+    cfg = load_config(
+        [
+            "--workdir",
+            str(workdir),
+            "--session-dir",
+            str(sess_dir),
+            "--trace-dir",
+            str(trace_dir),
+            "--model",
+            "gpt-test",
+        ],
+        env={"OPENAI_API_KEY": "sk-test"},
+        home=home,
+        cwd=workdir,
+    )
+    err = io.StringIO()
+    with contextlib.ExitStack() as stack:
+        rt = _assemble_runtime(
+            cfg,
+            env={"OPENAI_API_KEY": "sk-test"},
+            home=home,
+            err=err,
+            stack=stack,
+            provider_registry=_mock_registry(
+                lambda req: _ok_response({"role": "assistant", "content": "survived"})
+            ),
+            shell_backend_factory=FakeShellBackend,
+        )
+        # Replace requests.jsonl with a directory so CallTrace.on_wire_request raises OSError.
+        (trace_dir / "requests.jsonl").mkdir()
+        res = rt.agent.run("trigger trace warning")
+    assert res.status == "completed"
+    assert "[trace] CallTrace.on_wire_request failed:" in err.getvalue()
+    assert (trace_dir / "run_summary.json").is_file()
+
+
+def test_repl_clone_and_fork_commands(tmp_path: Path) -> None:
+    home, workdir = _make_home_and_work(tmp_path)
+    sess_dir = tmp_path / "repl-sess"
+    trace_dir = tmp_path / "repl-trace"
+
+    sessions_root = home / ".lingagent" / "sessions"
+    sessions_root.mkdir(parents=True, exist_ok=True)
+    existing_target = sessions_root / "already-there"
+    existing_target.mkdir()
+    (existing_target / "transcript.json").write_text('{"items": []}\n', encoding="utf-8")
+
+    in_work_clone = workdir / "in_work"
+    in_work_fork = workdir / "in_work_fork"
+    in_trace_clone = trace_dir / "in_trace"
+
+    commands: list[str] = [
+        "/help",
+        "turn one",
+        "/status",
+        "/fork",
+        "after edit",
+        "/clone",
+        r"/clone clones\win_style",
+        "/fork 2 forked_sub",
+        f"/clone {in_work_clone}",
+        f"/fork 2 {in_work_fork}",
+        f"/clone {in_trace_clone}",
+        "/fork nope",
+        "/fork 999",
+        f"/clone {existing_target.name}",
+        f"/fork 2 {existing_target.name}",
+        "still in original",
+        "/exit",
+    ]
+    step = 0
+
+    def scripted_input(_prompt: str) -> str:
+        nonlocal step
+        cmd = commands[step]
+        step += 1
+        # Inject an external hot-edit right before listing /fork boundaries to ensure
+        # /fork does not swallow sync_external_edits().
+        if cmd == "/fork":
+            tx_path = sess_dir / "transcript.json"
+            data = json.loads(tx_path.read_text(encoding="utf-8"))
+            data["items"][0]["content"] = "turn one edited"
+            atomic_write_bytes(tx_path, (json.dumps(data) + "\n").encode("utf-8"))
+        return cmd
+
+    reply_idx = 0
+
+    def repl_handler(req: httpx.Request) -> httpx.Response:
+        nonlocal reply_idx
+        reply_idx += 1
+        return _ok_response(
+            {"role": "assistant", "content": f"reply {reply_idx}"},
+            usage={"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+        )
+
+    out, err = io.StringIO(), io.StringIO()
+    code = main(
+        [
+            "--workdir",
+            str(workdir),
+            "--session-dir",
+            str(sess_dir),
+            "--trace-dir",
+            str(trace_dir),
+            "--model",
+            "gpt-test",
+        ],
+        env={"OPENAI_API_KEY": "sk-test"},
+        home=home,
+        out=out,
+        err=err,
+        input_fn=scripted_input,
+        provider_registry=_mock_registry(repl_handler),
+        shell_backend_factory=FakeShellBackend,
+    )
+    assert code == 0
+
+    stdout_text = out.getvalue()
+    stderr_text = err.getvalue()
+    assert "/clone [target_dir]" in stdout_text
+    assert "/fork [idx] [target_dir]" in stdout_text
+    assert f"session_dir={sess_dir.as_posix()}" in stdout_text
+    assert f"trace_dir={trace_dir.as_posix()}" in stdout_text
+    assert "Safe fork boundaries:" in stdout_text
+    assert "Cloned session to:" in stdout_text
+    assert "Forked session at cut_index=2 to:" in stdout_text
+    assert "lingagent --resume" in stdout_text
+
+    # /fork listing did not swallow external edit: subsequent turn recorded external_edit.
+    edits = [
+        json.loads(line)
+        for line in (trace_dir / "edits.jsonl").read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert any(e["kind"] == "external_edit" for e in edits)
+
+    # Relative /clone & /fork targets resolve under ~/.lingagent/sessions (never inside workdir),
+    # and backslashes must not be stripped by POSIX shlex parsing.
+    win_clone = (
+        sessions_root / "clones" / "win_style"
+        if os.name == "nt"
+        else sessions_root / r"clones\win_style"
+    )
+    assert (win_clone / "transcript.json").is_file()
+    named_entries = {
+        "already-there",
+        "forked_sub",
+        "clones" if os.name == "nt" else r"clones\win_style",
+    }
+    auto_clone_dirs = [p for p in sessions_root.iterdir() if p.name not in named_entries]
+    assert len(auto_clone_dirs) == 1
+    auto_clone_dir = auto_clone_dirs[0]
+    assert (auto_clone_dir / "transcript.json").is_file()
+    assert f"Cloned session to: {auto_clone_dir.as_posix()}" in stdout_text
+    forked_dir = sessions_root / "forked_sub"
+    forked_tx = json.loads((forked_dir / "transcript.json").read_text(encoding="utf-8"))
+    assert len(forked_tx["items"]) == 2
+    forked_meta = json.loads((forked_dir / ".state" / "meta.json").read_text(encoding="utf-8"))
+    assert forked_meta["parent_session_id"] == sess_dir.name
+    assert forked_meta["fork_cut_index"] == 2
+    assert list(workdir.iterdir()) == []
+
+    # Overlapping absolute targets in workdir or trace_dir are rejected without creating files.
+    assert not in_work_clone.exists()
+    assert not in_work_fork.exists()
+    assert not in_trace_clone.exists()
+    assert stderr_text.count("must not overlap workdir") == 2
+    assert "must not overlap trace_dir" in stderr_text
+
+    # Actually resume from the /fork output directory in the same workdir.
+    resumed_msgs: list[list[dict[str, Any]]] = []
+
+    def forked_resume_handler(req: httpx.Request) -> httpx.Response:
+        resumed_msgs.append(json.loads(req.content)["messages"])
+        return _ok_response({"role": "assistant", "content": "resumed forked ok"})
+
+    out_fork_resume = io.StringIO()
+    code_fork_resume = main(
+        [
+            "--workdir",
+            str(workdir),
+            "--resume",
+            str(forked_dir),
+            "--model",
+            "gpt-test",
+            "-p",
+            "continue forked",
+        ],
+        env={"OPENAI_API_KEY": "sk-test"},
+        home=home,
+        out=out_fork_resume,
+        err=io.StringIO(),
+        provider_registry=_mock_registry(forked_resume_handler),
+        shell_backend_factory=FakeShellBackend,
+    )
+    assert code_fork_resume == 0
+    assert out_fork_resume.getvalue().strip() == "resumed forked ok"
+    assert [m["content"] for m in resumed_msgs[0][1:3]] == ["turn one edited", "reply 1"]
+    assert resumed_msgs[0][3]["content"].startswith("continue forked")
+
+    # Active session remained sess_dir after /clone and /fork.
+    orig_tx = json.loads((sess_dir / "transcript.json").read_text(encoding="utf-8"))
+    assert orig_tx["items"][-2]["content"] == "still in original"
+    assert orig_tx["items"][-1]["content"] == "reply 3"
+
+    # Error cases emitted clean diagnostics without killing REPL.
+    assert "[fork error] Invalid cut_index: 'nope'" in stderr_text
+    assert stderr_text.count("[fork error] ValueError:") >= 2
+    assert "[clone error] FileExistsError:" in stderr_text
+    assert "[fork error] FileExistsError:" in stderr_text
+
+
+def test_enabled_tools_wiring_and_invalid_store_or_trace_dirs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import importlib
+
+    cli_main = importlib.import_module("lingagent.cli.main")
+
+    home, workdir = _make_home_and_work(tmp_path)
+
+    # P2-1: _assemble_runtime only instantiates tools declared in profile.enabled_tools
+    # and skips shell_backend_factory when "bash" is omitted.
+    monkeypatch.setitem(
+        cli_main._PROFILE_PRESETS,
+        "readonly_only",
+        cli_main._ProfilePreset(
+            prompt_name="assisted.md",
+            enabled_tools=("read_file",),
+            context_strategy="batch_threshold",
+            expose_transcript_path=False,
+            default_bash_max_timeout_s=None,
+        ),
+    )
+    monkeypatch.setattr(cli_main, "_SUPPORTED_PROFILES", frozenset(cli_main._PROFILE_PRESETS))
+
+    def fail_shell_factory() -> FakeShellBackend:
+        raise AssertionError("shell_backend_factory must not be called when bash is disabled")
+
+    cfg_ro = load_config(
+        [
+            "--workdir",
+            str(workdir),
+            "--profile",
+            "readonly_only",
+            "--session-dir",
+            str(tmp_path / "sess-ro"),
+            "--trace-dir",
+            str(tmp_path / "trace-ro"),
+            "--model",
+            "gpt-test",
+        ],
+        env={"OPENAI_API_KEY": "sk-test"},
+        home=home,
+        cwd=workdir,
+    )
+    with contextlib.ExitStack() as stack:
+        rt_ro = _assemble_runtime(
+            cfg_ro,
+            env={"OPENAI_API_KEY": "sk-test"},
+            home=home,
+            err=io.StringIO(),
+            stack=stack,
+            provider_registry=_mock_registry(
+                lambda req: _ok_response({"role": "assistant", "content": "ok"})
+            ),
+            shell_backend_factory=fail_shell_factory,  # type: ignore[arg-type]
+        )
+        tool_names = [
+            spec["function"]["name"]
+            for spec in rt_ro.agent._tools.specs(rt_ro.profile.enabled_tools)
+        ]
+        assert tool_names == ["read_file"]
+        bash_res = rt_ro.agent._tools.dispatch(
+            "bash", {"command": "echo hi"}, rt_ro.agent._tool_ctx
+        )
+        assert bash_res.is_error
+        assert "Unknown tool 'bash'" in bash_res.content
+
+    # Unsupported tool name in preset raises ConfigError cleanly.
+    monkeypatch.setitem(
+        cli_main._PROFILE_PRESETS,
+        "bad_tool_profile",
+        cli_main._ProfilePreset(
+            prompt_name="assisted.md",
+            enabled_tools=("nonexistent_tool",),
+            context_strategy="batch_threshold",
+            expose_transcript_path=False,
+            default_bash_max_timeout_s=None,
+        ),
+    )
+    monkeypatch.setattr(cli_main, "_SUPPORTED_PROFILES", frozenset(cli_main._PROFILE_PRESETS))
+    err_bad_tool = io.StringIO()
+    code_bad_tool = main(
+        [
+            "--workdir",
+            str(workdir),
+            "--profile",
+            "bad_tool_profile",
+            "--session-dir",
+            str(tmp_path / "sess-bad-tool"),
+            "--trace-dir",
+            str(tmp_path / "trace-bad-tool"),
+            "--model",
+            "gpt-test",
+            "-p",
+            "hi",
+        ],
+        env={"OPENAI_API_KEY": "sk-test"},
+        home=home,
+        out=io.StringIO(),
+        err=err_bad_tool,
+        provider_registry=_mock_registry(
+            lambda req: _ok_response({"role": "assistant", "content": "ok"})
+        ),
+        shell_backend_factory=FakeShellBackend,
+    )
+    assert code_bad_tool == 2
+    assert "Unsupported tool in profile" in err_bad_tool.getvalue()
+
+    # P2-2a: Regular file passed as --session-dir returns exit code 2 with Error:.
+    file_session = tmp_path / "session-is-a-file"
+    file_session.write_text("not a dir", encoding="utf-8")
+    err_file_sess = io.StringIO()
+    code_file_sess = main(
+        [
+            "--workdir",
+            str(workdir),
+            "--session-dir",
+            str(file_session),
+            "--trace-dir",
+            str(tmp_path / "trace-unused"),
+            "--model",
+            "gpt-test",
+            "-p",
+            "hi",
+        ],
+        env={"OPENAI_API_KEY": "sk-test"},
+        home=home,
+        out=io.StringIO(),
+        err=err_file_sess,
+        provider_registry=_mock_registry(
+            lambda req: _ok_response({"role": "assistant", "content": "ok"})
+        ),
+        shell_backend_factory=FakeShellBackend,
+    )
+    assert code_file_sess == 2
+    assert "Error: session_dir must be a directory" in err_file_sess.getvalue()
+
+    # P2-2b: Regular file passed as --trace-dir returns exit code 2 without creating session files.
+    file_trace = tmp_path / "trace-is-a-file"
+    file_trace.write_text("not a dir", encoding="utf-8")
+    clean_sess = tmp_path / "sess-should-stay-absent"
+    err_file_trace = io.StringIO()
+    code_file_trace = main(
+        [
+            "--workdir",
+            str(workdir),
+            "--session-dir",
+            str(clean_sess),
+            "--trace-dir",
+            str(file_trace),
+            "--model",
+            "gpt-test",
+            "-p",
+            "hi",
+        ],
+        env={"OPENAI_API_KEY": "sk-test"},
+        home=home,
+        out=io.StringIO(),
+        err=err_file_trace,
+        provider_registry=_mock_registry(
+            lambda req: _ok_response({"role": "assistant", "content": "ok"})
+        ),
+        shell_backend_factory=FakeShellBackend,
+    )
+    assert code_file_trace == 2
+    assert "Error: trace_dir must be a directory" in err_file_trace.getvalue()
+    assert not (clean_sess / "transcript.json").exists()
+
+    # P2-2c: Reused --trace-dir with corrupt middle line in requests.jsonl returns exit code 2.
+    bad_trace_dir = tmp_path / "corrupt-trace-dir"
+    bad_trace_dir.mkdir()
+    (bad_trace_dir / "requests.jsonl").write_text(
+        "{corrupt line 1\n" + '{"seq": 0, "message_hashes": [], "top_fields": []}\n',
+        encoding="utf-8",
+    )
+    err_corrupt_trace = io.StringIO()
+    code_corrupt_trace = main(
+        [
+            "--workdir",
+            str(workdir),
+            "--session-dir",
+            str(tmp_path / "sess-corrupt-trace"),
+            "--trace-dir",
+            str(bad_trace_dir),
+            "--model",
+            "gpt-test",
+            "-p",
+            "hi",
+        ],
+        env={"OPENAI_API_KEY": "sk-test"},
+        home=home,
+        out=io.StringIO(),
+        err=err_corrupt_trace,
+        provider_registry=_mock_registry(
+            lambda req: _ok_response({"role": "assistant", "content": "ok"})
+        ),
+        shell_backend_factory=FakeShellBackend,
+    )
+    assert code_corrupt_trace == 2
+    assert "Error: Failed to initialize trace directory" in err_corrupt_trace.getvalue()
