@@ -293,10 +293,10 @@ class TraceSink(Protocol):
 - **`cli/main.py`**：唯一的 Composition Root，读取命令行与配置、按 `--profile` 组装具体插件注入 `AgentLoop`、打印人类可读事件流并支持 `/compact [focus]`。
 
 ### Stage 2 验收测试清单
-- [ ] 使用 `httpx.MockTransport` 离线测完 5 种异常归一化、退避重试、`CancelToken` 中断重试等待，以及跨厂商 `raw_extra` 不透传；
-- [ ] 静态检查 `core/` 零导入 `providers/` / `tools/` / `cli/`；
-- [ ] 验证 `ToolHook` 可拦截工具调用且不崩主循环；
-- [ ] 接真实中级模型跑通端到端多轮“读代码 → 改代码 → 跑测试”任务。
+- [x] 使用 `httpx.MockTransport` 离线测完 5 种异常归一化、退避重试、`CancelToken` 中断重试等待，以及跨厂商 `raw_extra` 不透传；
+- [x] 静态检查 `core/` 零导入 `providers/` / `tools/` / `cli/`；
+- [x] 验证 `ToolHook` 可拦截工具调用且不崩主循环；
+- [x] 接真实中级模型跑通端到端多轮“读代码 → 改代码 → 跑测试”任务。
 
 ---
 
