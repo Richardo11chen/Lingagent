@@ -41,7 +41,8 @@ def _content_hash(value: Any) -> str:
 
 
 def _append_jsonl(path: Path, record: dict[str, Any]) -> None:
-    with path.open("a", encoding="utf-8") as fh:
+    # newline="\n" keeps the logs pure LF on Windows (text mode defaults to CRLF there).
+    with path.open("a", encoding="utf-8", newline="\n") as fh:
         fh.write(json.dumps(record, ensure_ascii=False, default=_json_default) + "\n")
 
 
@@ -64,7 +65,9 @@ def _read_jsonl(path: Path, *, repair_torn_tail: bool = False) -> list[dict[str,
             continue
         try:
             record = json.loads(raw.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            if not isinstance(record, dict):
+                raise ValueError("record is not a JSON object")
+        except (UnicodeDecodeError, ValueError) as exc:
             if idx == len(lines) - 1:
                 break  # Torn tail: earlier records stay valid.
             raise ValueError(f"{path.name}: corrupt record at line {idx + 1}") from exc
@@ -84,10 +87,18 @@ def _resolve_message_hashes(entry: dict[str, Any], requests: Sequence[dict[str, 
         return list(entry["message_hashes"])
     by_seq = {record["seq"]: record for record in requests}
     chain: list[dict[str, Any]] = []
+    visited: set[int] = set()
     cursor = entry
     while "message_hashes" not in cursor:
+        seq = cursor["seq"]
+        if seq in visited:
+            raise ValueError(f"cyclic prev_seq chain at seq {seq}")
+        visited.add(seq)
         chain.append(cursor)
-        cursor = by_seq[cursor["prev_seq"]]
+        prev_seq = cursor["prev_seq"]
+        if prev_seq not in by_seq:
+            raise ValueError(f"prev_seq {prev_seq} not found for seq {seq}")
+        cursor = by_seq[prev_seq]
     hashes = list(cursor["message_hashes"])
     for link in reversed(chain):
         hashes = hashes[: link["shared_prefix_len"]] + list(link["appended_hashes"])
@@ -107,7 +118,7 @@ class CallTrace:
         requests = _read_jsonl(self._dir / _REQUESTS_FILE, repair_torn_tail=True)
         for name in (_RESPONSES_FILE, _EDITS_FILE, _EVENTS_FILE):
             _read_jsonl(self._dir / name, repair_torn_tail=True)
-        self._seq = len(requests)
+        self._seq = requests[-1]["seq"] + 1 if requests else 0
         self._prev_seq: int | None = None
         self._prev_hashes: list[str] | None = None
         if requests:
@@ -133,12 +144,21 @@ class CallTrace:
             "top_fields": top_fields,
         }
         prev = self._prev_hashes
-        if prev is not None and hashes[: len(prev)] == prev:
+        shared = 0
+        if prev is not None:
+            for old, new in zip(prev, hashes, strict=False):
+                if old != new:
+                    break
+                shared += 1
+        # The transient status line rides on the last user/tool message and moves each
+        # turn, so the previous tail message legitimately differs: allow the last prev
+        # message to change while everything before it stays a shared prefix.
+        if prev is not None and shared > 0 and shared >= len(prev) - 1 and len(hashes) >= len(prev):
             entry["prev_seq"] = self._prev_seq
-            entry["shared_prefix_len"] = len(prev)
-            entry["appended_hashes"] = hashes[len(prev) :]
+            entry["shared_prefix_len"] = shared
+            entry["appended_hashes"] = hashes[shared:]
         else:
-            # First request or a changed prefix: degrade to a full hash sequence.
+            # First request or a deeper prefix change: degrade to a full hash sequence.
             entry["message_hashes"] = hashes
         _append_jsonl(self._dir / _REQUESTS_FILE, entry)
         self._prev_seq = self._seq

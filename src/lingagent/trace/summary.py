@@ -115,9 +115,10 @@ class RunSummaryCollector:
         if cost is not None:
             self._cost_usd = (self._cost_usd or 0.0) + float(cost)
 
-    def _write(self) -> None:
+    def snapshot(self) -> RunSummary:
+        """Return the current scorecard without writing it to disk."""
         prompt = self._tokens["prompt_tokens"]
-        summary = RunSummary(
+        return RunSummary(
             profile=self._profile,
             provider=self._provider,
             model=self._model,
@@ -133,5 +134,9 @@ class RunSummaryCollector:
             cost_usd=self._cost_usd,
             elapsed_s=round(self._elapsed_s, 6),
         )
-        payload = (json.dumps(asdict(summary), ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+
+    def _write(self) -> None:
+        payload = (json.dumps(asdict(self.snapshot()), ensure_ascii=False, indent=2) + "\n").encode(
+            "utf-8"
+        )
         atomic_write_bytes(self._dir / _SUMMARY_FILE, payload)

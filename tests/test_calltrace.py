@@ -8,6 +8,7 @@ from typing import Any
 
 import pytest
 
+from lingagent.core.protocols import TraceSink
 from lingagent.core.types import AgentEvent, LLMResponse, Message, ToolCall, Usage
 from lingagent.trace.calltrace import CallTrace, CompositeTraceSink, reconstruct_request
 
@@ -247,11 +248,83 @@ def test_composite_does_not_swallow_programming_errors() -> None:
         composite.on_event(AgentEvent(type="run_start"))
 
 
-def test_calltrace_satisfies_tracesink_protocol() -> None:
-    from lingagent.core.protocols import TraceSink
-
-    assert isinstance(CallTrace(Path(".")), TraceSink)
+def test_calltrace_satisfies_tracesink_protocol(tmp_path: Path) -> None:
+    assert isinstance(CallTrace(tmp_path / "trace"), TraceSink)
     assert isinstance(CompositeTraceSink([]), TraceSink)
+
+
+def test_status_line_churn_stays_incremental(tmp_path: Path) -> None:
+    trace_dir = tmp_path / "trace"
+    trace = CallTrace(trace_dir)
+    m1 = _msg("system", "s")
+    m2_stamped = _msg("user", "u1\n[status: turn=1]")
+    m2_plain = _msg("user", "u1")
+    m3_stamped = _msg("tool", "ok\n[status: turn=2]")
+    # The transient status line moves to the new tail each turn: the previous tail
+    # message reverts to its original content while the prefix stays shared.
+    trace.on_wire_request(_body([m1, m2_stamped]), "messages")
+    trace.on_wire_request(_body([m1, m2_plain, m3_stamped]), "messages")
+    entries = _read_lines(trace_dir / "requests.jsonl")
+    assert entries[1]["prev_seq"] == 0
+    assert entries[1]["shared_prefix_len"] == 1
+    assert len(entries[1]["appended_hashes"]) == 2
+    assert "message_hashes" not in entries[1]
+    assert reconstruct_request(trace_dir, 1) == _body([m1, m2_plain, m3_stamped])
+
+
+def test_logs_are_pure_lf(tmp_path: Path) -> None:
+    trace_dir = tmp_path / "trace"
+    trace = CallTrace(trace_dir)
+    trace.on_wire_request(_body([_msg("user", "a")]), "messages")
+    trace.on_response(LLMResponse(message=Message(role="assistant", content="x")))
+    trace.on_edit("external_edit", [], [])
+    trace.on_event(AgentEvent(type="run_start"))
+    for name in ("blobs.jsonl", "requests.jsonl", "responses.jsonl", "edits.jsonl", "events.jsonl"):
+        assert b"\r" not in (trace_dir / name).read_bytes(), f"{name} must stay pure LF"
+
+
+def test_non_dict_line_follows_torn_tail_rules(tmp_path: Path) -> None:
+    trace_dir = tmp_path / "trace"
+    trace = CallTrace(trace_dir)
+    trace.on_wire_request(_body([_msg("user", "a")]), "messages")
+    requests = trace_dir / "requests.jsonl"
+    requests.write_bytes(requests.read_bytes() + b"123\n")
+    assert reconstruct_request(trace_dir, 0) == _body([_msg("user", "a")])
+    CallTrace(trace_dir)  # init repairs the non-dict tail
+    assert b"123" not in requests.read_bytes()
+    trace.on_wire_request(_body([_msg("user", "b")]), "messages")
+    lines = requests.read_bytes().splitlines(keepends=True)
+    requests.write_bytes(lines[0] + b"123\n" + lines[1])
+    with pytest.raises(ValueError, match="corrupt record at line 2"):
+        CallTrace(trace_dir)
+
+
+def test_cyclic_prev_chain_raises(tmp_path: Path) -> None:
+    trace_dir = tmp_path / "trace"
+    trace_dir.mkdir()
+    entries = [
+        {
+            "seq": 0,
+            "messages_key": "messages",
+            "top_fields": [],
+            "prev_seq": 1,
+            "shared_prefix_len": 0,
+            "appended_hashes": [],
+        },
+        {
+            "seq": 1,
+            "messages_key": "messages",
+            "top_fields": [],
+            "prev_seq": 0,
+            "shared_prefix_len": 0,
+            "appended_hashes": [],
+        },
+    ]
+    (trace_dir / "requests.jsonl").write_text(
+        "".join(json.dumps(entry) + "\n" for entry in entries), encoding="utf-8"
+    )
+    with pytest.raises(ValueError, match="cyclic prev_seq chain"):
+        reconstruct_request(trace_dir, 0)
 
 
 def test_wire_body_with_tool_messages_roundtrips(tmp_path: Path) -> None:

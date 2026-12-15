@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from dataclasses import asdict
 import json
 from pathlib import Path
 import threading
@@ -10,6 +11,7 @@ from typing import Any
 
 from lingagent.core.agent import AgentLoop
 from lingagent.core.io import PathPolicy
+from lingagent.core.protocols import TraceSink
 from lingagent.core.types import (
     AgentEvent,
     LLMResponse,
@@ -214,6 +216,19 @@ def test_summary_written_on_run_end_and_manual_compaction(tmp_path: Path) -> Non
     assert _read_summary(tmp_path)["compactions"] == 1
 
 
+def test_snapshot_matches_written_summary_without_writing(tmp_path: Path) -> None:
+    collector = _collector(tmp_path)
+    _run(collector, turns=2)
+    assert asdict(collector.snapshot()) == _read_summary(tmp_path)
+    fresh = _collector(tmp_path / "unused")
+    fresh.snapshot()
+    assert not (tmp_path / "unused" / "trace" / "run_summary.json").exists()
+
+
+def test_collector_satisfies_tracesink_protocol(tmp_path: Path) -> None:
+    assert isinstance(_collector(tmp_path), TraceSink)
+
+
 class WireProvider:
     """Scripted provider recording the exact body handed to on_wire_request."""
 
@@ -329,6 +344,16 @@ def test_agentloop_integration_trace_and_summary(tmp_path: Path) -> None:
 
     for seq, body in enumerate(provider.sent):
         assert reconstruct_request(trace_dir, seq) == body
+
+    # The transient status line moves each turn; request 2 must still be incremental.
+    entries = [
+        json.loads(line)
+        for line in (trace_dir / "requests.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    assert entries[1]["prev_seq"] == 0
+    assert entries[1]["shared_prefix_len"] == 1
+    assert len(entries[1]["appended_hashes"]) == 3
+    assert "message_hashes" not in entries[1]
 
     summary = json.loads((trace_dir / "run_summary.json").read_text(encoding="utf-8"))
     assert summary["turns"] == 2
