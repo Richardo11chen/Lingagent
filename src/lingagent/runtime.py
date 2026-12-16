@@ -102,6 +102,7 @@ _ALLOWED_TOP_LEVEL_KEYS: frozenset[str] = frozenset(
         "allow_outside_workdir",
         "stream",
         "context_strategy",
+        "redact_env_keys",
     }
 )
 _STRING_CONFIG_KEYS: tuple[str, ...] = (
@@ -143,6 +144,7 @@ class RuntimeConfig:
     trace_dir: Path | None = None
     stream: bool = True
     context_strategy: str | None = None
+    redact_env_keys: tuple[str, ...] = ()
 
 
 class BtwSession:
@@ -394,6 +396,15 @@ def _validate_config_mapping(
                 continue
             parsed[bool_key] = _require_bool(val, bool_key, source=source)
 
+    if "redact_env_keys" in raw and not (ignore_none and raw["redact_env_keys"] is None):
+        val = raw["redact_env_keys"]
+        if not isinstance(val, list):
+            raise ConfigError(f"{source}: 'redact_env_keys' must be a list of strings")
+        parsed["redact_env_keys"] = tuple(
+            _require_nonempty_str(item, f"redact_env_keys[{i}]", source=source)
+            for i, item in enumerate(val)
+        )
+
     try:
         if "timeout_s" in raw and not (ignore_none and raw["timeout_s"] is None):
             timeout_s = require_finite_float(raw["timeout_s"], "timeout_s")
@@ -618,6 +629,7 @@ def resolve_runtime_config(
         trace_dir=resolved_trace_dir,
         stream=bool(merged["stream"]),
         context_strategy=context_strategy,
+        redact_env_keys=tuple(merged.get("redact_env_keys", ())),
     )
 
 
@@ -625,6 +637,7 @@ def _build_tool_registry(
     profile: Profile,
     shell_backend_factory: Callable[[], ShellBackend],
     hooks: Sequence[ToolHook] = (),
+    redact_env_keys: Sequence[str] = (),
 ) -> ToolRegistry:
     """Instantiate only the tools declared in profile.enabled_tools."""
     built: list[Tool] = []
@@ -650,6 +663,7 @@ def _build_tool_registry(
                     backend,
                     default_timeout_s=default_bash_timeout,
                     max_timeout_s=profile.bash_max_timeout_s,
+                    redact_env_keys=redact_env_keys,
                 )
             )
         else:
@@ -799,7 +813,12 @@ def create_runtime(
     except (ValueError, TypeError) as exc:
         raise ConfigError(f"Unsupported context_strategy: {exc}") from exc
 
-    tools = _build_tool_registry(profile, eff_shell_factory, hooks=tool_hooks or ())
+    tools = _build_tool_registry(
+        profile,
+        eff_shell_factory,
+        hooks=tool_hooks or (),
+        redact_env_keys=config.redact_env_keys,
+    )
     tool_ctx = ToolContext(
         workdir=workdir,
         policy=policy,

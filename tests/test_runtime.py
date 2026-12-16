@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 import threading
-from typing import Any
+from typing import Any, cast
 
 import httpx
 import pytest
@@ -29,6 +29,8 @@ from lingagent.runtime import (
     load_toml_config,
     resolve_runtime_config,
 )
+from lingagent.tools.bash import BashTool
+from lingagent.tools.registry import ToolRegistry
 from lingagent.trace import reconstruct_request
 
 
@@ -77,7 +79,8 @@ def test_runtime_public_exports_and_toml_validation(tmp_path: Path) -> None:
 
     toml_ok = tmp_path / "good.toml"
     toml_ok.write_text(
-        'model = "gpt-test"\nstream = false\ncontext_strategy = "pass_through"\n',
+        'model = "gpt-test"\nstream = false\ncontext_strategy = "pass_through"\n'
+        'redact_env_keys = ["MY_SECRET", "GH_TOKEN"]\n',
         encoding="utf-8",
     )
     parsed = load_toml_config(toml_ok)
@@ -85,6 +88,7 @@ def test_runtime_public_exports_and_toml_validation(tmp_path: Path) -> None:
         "model": "gpt-test",
         "stream": False,
         "context_strategy": "pass_through",
+        "redact_env_keys": ("MY_SECRET", "GH_TOKEN"),
     }
 
     bad_tomls = [
@@ -92,6 +96,9 @@ def test_runtime_public_exports_and_toml_validation(tmp_path: Path) -> None:
         ('model = "m"\nmax_tokens = 1024\n', "unknown configuration key"),
         ('model = "m"\nstream = "false"\n', "'stream' must be a boolean"),
         ('model = "m"\ncontext_strategy = "  "\n', "'context_strategy' must be a non-empty string"),
+        ('model = "m"\nredact_env_keys = "MY_SECRET"\n', "must be a list of strings"),
+        ('model = "m"\nredact_env_keys = [123]\n', "must be a non-empty string"),
+        ('model = "m"\nredact_env_keys = ["  "]\n', "must be a non-empty string"),
     ]
     bad_path = tmp_path / "bad.toml"
     for content, match_text in bad_tomls:
@@ -116,6 +123,7 @@ def test_resolve_runtime_config_delayed_backfill_and_provider_rules(tmp_path: Pa
     assert cfg_anthropic.stream is True
     assert cfg_anthropic.context_strategy == "batch_threshold"
     assert cfg_anthropic.bash_max_timeout_s == 600
+    assert cfg_anthropic.redact_env_keys == ()
 
     # Explicit base_url on anthropic still validates scheme.
     with pytest.raises(ConfigError, match="base_url must start"):
@@ -170,6 +178,49 @@ def test_resolve_runtime_config_delayed_backfill_and_provider_rules(tmp_path: Pa
     assert cfg_override.api_key_env == "MY_ENV_KEY"
     assert cfg_override.stream is False
     assert cfg_override.context_strategy == "pass_through"
+
+    # redact_env_keys flows through as an additive tuple; empty list is legal.
+    cfg_redact = resolve_runtime_config(
+        workdir=workdir,
+        env={},
+        home=home,
+        cwd=workdir,
+        overrides={"model": "gpt-test", "redact_env_keys": ["MY_SECRET", "GH_TOKEN"]},
+    )
+    assert cfg_redact.redact_env_keys == ("MY_SECRET", "GH_TOKEN")
+    cfg_empty = resolve_runtime_config(
+        workdir=workdir,
+        env={},
+        home=home,
+        cwd=workdir,
+        overrides={"model": "gpt-test", "redact_env_keys": []},
+    )
+    assert cfg_empty.redact_env_keys == ()
+
+
+def test_create_runtime_wires_redact_env_keys_into_bash_tool(tmp_path: Path) -> None:
+    home, workdir = _make_home_work(tmp_path)
+    cfg = resolve_runtime_config(
+        workdir=workdir,
+        env={},
+        home=home,
+        cwd=workdir,
+        overrides={"model": "gpt-test", "redact_env_keys": ["MY_SECRET", "GH_TOKEN"]},
+    )
+    runtime = create_runtime(
+        cfg,
+        env={"OPENAI_API_KEY": "sk-test"},
+        home=home,
+        shell_backend_factory=lambda: _FakeShellBackend(),
+    )
+    try:
+        # The full chain TOML -> RuntimeConfig -> BashTool must carry the keys;
+        # coverage of the wiring line alone does not prove the kwarg is passed.
+        registry = cast(ToolRegistry, runtime.agent._tools)
+        bash = cast(BashTool, registry._tools["bash"])
+        assert bash._redact_env_keys == frozenset({"MY_SECRET", "GH_TOKEN"})
+    finally:
+        runtime.close()
 
 
 def test_create_runtime_context_manager_stream_hooks_and_custom_strategy(tmp_path: Path) -> None:
@@ -507,6 +558,8 @@ def test_create_runtime_direct_config_guards_and_path_normalization(
         session_dir=tmp_path / "sess-typeerr",
         trace_dir=tmp_path / "trace-typeerr",
     )
+    # Direct construction consumes the dataclass default: empty additive list.
+    assert cfg_ok.redact_env_keys == ()
     with pytest.raises(ConfigError, match="Unsupported context_strategy"):
         create_runtime(
             cfg_ok,

@@ -11,10 +11,13 @@ import threading
 import time
 
 from lingagent.core.protocols import ShellBackend
-from lingagent.core.types import LingAgentError, ShellRunResult
+from lingagent.core.types import LingAgentError, ShellRunResult, require_finite_float
 
 _POLL_INTERVAL_S = 0.2
 _PREVIEW_EDGE_BYTES = 2 * 1024 * 1024
+# Graceful-termination window (POSIX): SIGTERM first so cleanup traps can run,
+# then an unconditional SIGKILL sweep. Overridable per backend for fast tests.
+_KILL_GRACE_S = 2.0
 # Runaway-output guard: a command like `yes` could fill the disk long before its
 # timeout; the polling loop kills the tree once the output file passes this cap.
 _MAX_OUTPUT_BYTES = 100 * 1024 * 1024
@@ -115,7 +118,7 @@ def _build_env(
     return env
 
 
-def _kill_tree(proc: subprocess.Popen[bytes]) -> None:
+def _kill_tree(proc: subprocess.Popen[bytes], *, grace_s: float = 0.0) -> None:
     if os.name == "nt":
         try:
             subprocess.run(
@@ -127,6 +130,19 @@ def _kill_tree(proc: subprocess.Popen[bytes]) -> None:
         except (subprocess.TimeoutExpired, OSError):
             proc.kill()
     else:
+        if grace_s > 0:
+            # Graceful phase for timeout/cancel: SIGTERM lets cleanup traps run.
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+            except (ProcessLookupError, PermissionError):
+                pass
+            try:
+                proc.wait(timeout=grace_s)
+            except subprocess.TimeoutExpired:
+                pass
+        # Unconditional SIGKILL sweep: reaps members that ignored SIGTERM even
+        # if the group leader already exited (kill(2): the group outlives its
+        # leader while members remain). An empty group raises ESRCH, ignored.
         try:
             os.killpg(proc.pid, signal.SIGKILL)
         except (ProcessLookupError, PermissionError):
@@ -184,6 +200,7 @@ def _run_shell(
     timeout_s: int,
     cancel: threading.Event | None,
     env: dict[str, str],
+    kill_grace_s: float = 0.0,
 ) -> ShellRunResult:
     output_file.parent.mkdir(parents=True, exist_ok=True)
     if cancel is not None and cancel.is_set():
@@ -233,11 +250,16 @@ def _run_shell(
                         timed_out = True
                     else:
                         continue
-                    _kill_tree(proc)
+                    # Runaway output would keep filling the disk during a grace
+                    # period, so it gets an immediate kill; only timeout/cancel
+                    # are graceful.
+                    grace = 0.0 if output_limit_exceeded else kill_grace_s
+                    _kill_tree(proc, grace_s=grace)
                     _wait_reaped(proc)
                     break
         except BaseException:
-            # KeyboardInterrupt during polling must not leak the child process tree.
+            # KeyboardInterrupt during polling must not leak the child process
+            # tree; an interrupted cleanup takes no grace period, kill directly.
             _kill_tree(proc)
             _wait_reaped(proc)
             raise
@@ -300,13 +322,17 @@ class PosixShellBackend:
 
     os_name = "posix"
 
-    def __init__(self, bash_path: Path | None = None) -> None:
+    def __init__(self, bash_path: Path | None = None, *, grace_s: float = _KILL_GRACE_S) -> None:
         self._bash = bash_path if bash_path is not None else Path("/bin/bash")
         if not self._bash.is_file() or not os.access(self._bash, os.X_OK):
             raise ShellBackendError(
                 f"bash not found or not executable: {self._bash}. "
                 "Install bash (e.g. apk add bash on Alpine) or pass bash_path explicitly."
             )
+        grace = require_finite_float(grace_s, "grace_s")
+        if grace < 0:
+            raise ValueError(f"grace_s must be >= 0, got {grace_s!r}")
+        self._grace_s = grace
 
     def run(
         self,
@@ -326,6 +352,7 @@ class PosixShellBackend:
             timeout_s=timeout_s,
             cancel=cancel,
             env=env,
+            kill_grace_s=self._grace_s,
         )
 
 
