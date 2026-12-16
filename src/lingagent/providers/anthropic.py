@@ -33,6 +33,8 @@ _ANTHROPIC_VERSION = "2023-06-01"
 
 # Anthropic 400 bodies carry either prompt-overflow or transcript-structure errors;
 # classify by keyword and let anything unrecognized fall through to non-retryable.
+# Position prefixes use dot notation (messages.1.content.0), not OpenAI-style
+# brackets; wording comes from the official API errors page.
 _OVERFLOW_RE = re.compile(
     r"prompt is too long|input too long|context[_ ]length|context window"
     r"|too many tokens|token limit|exceeds? the maximum",
@@ -40,8 +42,10 @@ _OVERFLOW_RE = re.compile(
 )
 _TRANSCRIPT_RE = re.compile(
     r"tool_use|tool_result|must be followed by|invalid message|message structure"
-    r"|invalid role|unexpected role|orphan|messages\[\d+\]"
-    r"|roles? must alternate|first message must use",
+    r"|invalid role|unexpected role|orphan|messages\.\d+"
+    r"|roles? must alternate|first message must use"
+    r"|cannot be modified|bound to a different conversation"
+    r"|assistant message prefill|must end with a user message",
     re.IGNORECASE,
 )
 
@@ -291,7 +295,9 @@ class AnthropicProvider:
                 elif dtype == "signature_delta" and rec["kind"] == "thinking":
                     sig = delta.get("signature")
                     if isinstance(sig, str):
-                        # signature_delta arrives in incremental fragments; accumulate.
+                        # The standard API sends the signature as a single fragment and
+                        # the official Python SDK replaces on each delta; += is equivalent
+                        # there and also tolerates proxies that split it into fragments.
                         rec["signature"] += sig
                 elif dtype == "input_json_delta" and rec["kind"] == "tool":
                     piece = delta.get("partial_json")
