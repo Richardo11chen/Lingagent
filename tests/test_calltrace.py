@@ -137,7 +137,7 @@ def test_responses_edits_events_serialize_non_json_objects(tmp_path: Path) -> No
             content=None,
             tool_calls=[ToolCall(id="t1", name="bash", arguments={"command": "ls"})],
         ),
-        usage=Usage(prompt_tokens=10, completion_tokens=2, total_tokens=12, cost_usd=0.001),
+        usage=Usage(prompt_tokens=10, completion_tokens=2, total_tokens=12),
         finish_reason="tool_calls",
         model="test-model",
     )
@@ -156,7 +156,12 @@ def test_responses_edits_events_serialize_non_json_objects(tmp_path: Path) -> No
         )
     )
     responses = _read_lines(trace_dir / "responses.jsonl")
-    assert responses[0]["usage"]["cost_usd"] == 0.001
+    assert responses[0]["usage"] == {
+        "prompt_tokens": 10,
+        "completion_tokens": 2,
+        "total_tokens": 12,
+        "cached_tokens": 0,
+    }
     assert responses[0]["message"]["tool_calls"][0]["id"] == "t1"
     edits = _read_lines(trace_dir / "edits.jsonl")
     assert edits[0]["meta"]["archived_path"] == (tmp_path / "archive.json").as_posix()
@@ -166,7 +171,6 @@ def test_responses_edits_events_serialize_non_json_objects(tmp_path: Path) -> No
         "completion_tokens": 0,
         "total_tokens": 0,
         "cached_tokens": 0,
-        "cost_usd": None,
     }
     assert events[0]["data"]["path"] == tmp_path.as_posix()
     assert events[0]["turn"] == 2

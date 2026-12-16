@@ -218,7 +218,7 @@ def _make_profile(**overrides: Any) -> Profile:
 def test_single_turn_events_trace_and_usage(tmp_path: Path) -> None:
     resp = LLMResponse(
         message=Message(role="assistant", content="All done."),
-        usage=Usage(prompt_tokens=100, completion_tokens=20, total_tokens=120, cost_usd=0.02),
+        usage=Usage(prompt_tokens=100, completion_tokens=20, total_tokens=120),
         finish_reason="stop",
         model="gpt-test",
     )
@@ -239,11 +239,8 @@ def test_single_turn_events_trace_and_usage(tmp_path: Path) -> None:
     assert result.status == "completed"
     assert result.final_text == "All done."
     assert result.turns == 1
-    assert result.cost_usd == pytest.approx(0.02)
-    assert result.usage.cost_usd == pytest.approx(0.02)
     assert result.usage.total_tokens == 120
-    assert agent.total_cost_usd == pytest.approx(0.02)
-    assert agent.total_usage.cost_usd == pytest.approx(0.02)
+    assert agent.total_usage.total_tokens == 120
     assert agent.last_prompt_tokens == 100
 
     assert [e.type for e in events] == ["run_start", "turn_start", "llm_response", "run_end"]
@@ -259,17 +256,15 @@ def test_multi_turn_multiple_tools_and_repl_reuse(tmp_path: Path) -> None:
         [
             LLMResponse(
                 message=Message(role="assistant", content=None, tool_calls=[tc1, tc2]),
-                usage=Usage(prompt_tokens=50, completion_tokens=10, total_tokens=60, cost_usd=0.01),
+                usage=Usage(prompt_tokens=50, completion_tokens=10, total_tokens=60),
             ),
             LLMResponse(
                 message=Message(role="assistant", content="Fixed!"),
-                usage=Usage(prompt_tokens=80, completion_tokens=15, total_tokens=95, cost_usd=0.02),
+                usage=Usage(prompt_tokens=80, completion_tokens=15, total_tokens=95),
             ),
             LLMResponse(
                 message=Message(role="assistant", content="Follow-up answer"),
-                usage=Usage(
-                    prompt_tokens=90, completion_tokens=10, total_tokens=100, cost_usd=0.03
-                ),
+                usage=Usage(prompt_tokens=90, completion_tokens=10, total_tokens=100),
             ),
         ]
     )
@@ -285,18 +280,15 @@ def test_multi_turn_multiple_tools_and_repl_reuse(tmp_path: Path) -> None:
     r1 = agent.run("fix bug")
     assert r1.status == "completed"
     assert r1.turns == 2
-    assert r1.cost_usd == pytest.approx(0.03)
-    assert r1.usage.cost_usd == pytest.approx(0.03)
+    assert r1.usage.total_tokens == 155
     assert [c[0] for c in tools.calls] == ["read_file", "bash"]
 
-    # Reusing the same AgentLoop resets per-run max_turns while accumulating session usage/cost.
+    # Reusing the same AgentLoop resets per-run max_turns while accumulating session usage.
     r2 = agent.run("another question")
     assert r2.status == "completed"
     assert r2.turns == 1
-    assert r2.cost_usd == pytest.approx(0.03)
-    assert agent.total_cost_usd == pytest.approx(0.06)
+    assert r2.usage.total_tokens == 100
     assert agent.total_usage.total_tokens == 255
-    assert agent.total_usage.cost_usd == pytest.approx(0.06)
 
 
 def test_two_agent_instances_concurrent_isolated(tmp_path: Path) -> None:
@@ -311,15 +303,11 @@ def test_two_agent_instances_concurrent_isolated(tmp_path: Path) -> None:
                             ToolCall(id=f"{label}_1", name="read_file", arguments={"p": label})
                         ],
                     ),
-                    usage=Usage(
-                        prompt_tokens=10, completion_tokens=5, total_tokens=15, cost_usd=0.01
-                    ),
+                    usage=Usage(prompt_tokens=10, completion_tokens=5, total_tokens=15),
                 ),
                 LLMResponse(
                     message=Message(role="assistant", content=f"done-{label}"),
-                    usage=Usage(
-                        prompt_tokens=20, completion_tokens=5, total_tokens=25, cost_usd=0.02
-                    ),
+                    usage=Usage(prompt_tokens=20, completion_tokens=5, total_tokens=25),
                 ),
             ]
         )
@@ -534,9 +522,7 @@ def test_context_overflow_recovery_and_compaction_provider_error(tmp_path: Path)
                 kind="summary",
                 before_tokens=90_000,
                 after_tokens=15_000,
-                usage=Usage(
-                    prompt_tokens=500, completion_tokens=100, total_tokens=600, cost_usd=0.01
-                ),
+                usage=Usage(prompt_tokens=500, completion_tokens=100, total_tokens=600),
             )
         ]
     )
@@ -559,7 +545,7 @@ def test_context_overflow_recovery_and_compaction_provider_error(tmp_path: Path)
     assert len(strategy.calls) == 1
     assert strategy.calls[0]["force"] is True
     assert agent.last_prompt_tokens == 15_000
-    assert res.cost_usd == pytest.approx(0.01)
+    assert res.usage.total_tokens == 600
 
     # Repeated overflow must not infinite-loop.
     strategy2 = FakeStrategy(
@@ -879,6 +865,25 @@ def test_cancellation_syncs_tool_ctx_breaks_backoff_and_fills_placeholders(
     finally:
         timer.cancel()
 
+    # 4. Pre-cancelled entry stops before sync/repair/append (no dangling user message).
+    entry_store = RecordingStore()
+    already_cancelled = threading.Event()
+    already_cancelled.set()
+    agent4 = AgentLoop(
+        provider=FakeProvider([]),
+        tools=FakeTools(),
+        tool_ctx=_make_ctx(tmp_path, "w4"),
+        profile=_make_profile(),
+        system_prompt="SYS",
+        store=entry_store,
+    )
+    before = entry_store.load()
+    res4 = agent4.run("never appended", cancel=already_cancelled)
+    assert res4.status == "cancelled"
+    assert res4.turns == 0
+    assert entry_store.load() == before
+    assert entry_store.ops == []
+
 
 def test_repair_orphans_runs_before_append_user_and_records_trace(tmp_path: Path) -> None:
     store = RecordingStore()
@@ -922,7 +927,7 @@ def test_repair_orphans_runs_before_append_user_and_records_trace(tmp_path: Path
     assert loaded[4] == {"role": "user", "content": "continue"}
 
 
-def test_max_turns_and_max_cost_cutoffs(tmp_path: Path) -> None:
+def test_max_turns_cutoff(tmp_path: Path) -> None:
     # max_turns cutoff
     tc = ToolCall(id="c1", name="read_file", arguments={})
     agent_turns = AgentLoop(
@@ -937,62 +942,6 @@ def test_max_turns_and_max_cost_cutoffs(tmp_path: Path) -> None:
     res_turns = agent_turns.run("loop")
     assert res_turns.status == "max_turns"
     assert res_turns.turns == 1
-
-    # max_cost_usd stops BEFORE appending assistant(tool_calls) -> zero orphans.
-    agent_cost = AgentLoop(
-        provider=FakeProvider(
-            [
-                LLMResponse(
-                    message=Message(role="assistant", content=None, tool_calls=[tc]),
-                    usage=Usage(
-                        prompt_tokens=10, completion_tokens=5, total_tokens=15, cost_usd=0.05
-                    ),
-                )
-            ]
-        ),
-        tools=FakeTools(),
-        tool_ctx=_make_ctx(tmp_path, "w2"),
-        profile=_make_profile(max_cost_usd=0.05),
-        system_prompt="SYS",
-    )
-    res_cost = agent_cost.run("expensive")
-    assert res_cost.status == "max_cost"
-    assert len(agent_cost.store.load()) == 1  # only user; assistant(tool_calls) skipped
-
-    # Final text answer that reaches max_cost_usd still returns completed.
-    agent_final = AgentLoop(
-        provider=FakeProvider(
-            [
-                LLMResponse(
-                    message=Message(role="assistant", content="Worth it"),
-                    usage=Usage(
-                        prompt_tokens=10, completion_tokens=5, total_tokens=15, cost_usd=0.05
-                    ),
-                )
-            ]
-        ),
-        tools=FakeTools(),
-        tool_ctx=_make_ctx(tmp_path, "w3"),
-        profile=_make_profile(max_cost_usd=0.05),
-        system_prompt="SYS",
-    )
-    res_final = agent_final.run("final")
-    assert res_final.status == "completed"
-    assert res_final.final_text == "Worth it"
-
-    # Unreported costs stay None even with max_cost_usd set.
-    agent_none = AgentLoop(
-        provider=FakeProvider([LLMResponse(message=Message(role="assistant", content="ok"))]),
-        tools=FakeTools(),
-        tool_ctx=_make_ctx(tmp_path, "w4"),
-        profile=_make_profile(max_cost_usd=0.01),
-        system_prompt="SYS",
-    )
-    res_none = agent_none.run("free")
-    assert res_none.status == "completed"
-    assert res_none.cost_usd is None
-    assert res_none.usage.cost_usd is None
-    assert agent_none.total_cost_usd is None
 
 
 def test_status_line_wire_only_and_preserves_metadata(tmp_path: Path) -> None:
@@ -1030,7 +979,6 @@ def test_status_line_wire_only_and_preserves_metadata(tmp_path: Path) -> None:
                     prompt_tokens=2_500,
                     completion_tokens=50,
                     total_tokens=2_550,
-                    cost_usd=0.0125,
                 ),
             ),
             LLMResponse(
@@ -1039,7 +987,6 @@ def test_status_line_wire_only_and_preserves_metadata(tmp_path: Path) -> None:
                     prompt_tokens=3_000,
                     completion_tokens=50,
                     total_tokens=3_050,
-                    cost_usd=0.01,
                 ),
             ),
         ]
@@ -1061,7 +1008,7 @@ def test_status_line_wire_only_and_preserves_metadata(tmp_path: Path) -> None:
     assert "[status: turn=1/10]" in (wire_msgs[-1].content or "")
     assert all("[status:" not in str(item.get("content", "")) for item in store.load())
 
-    # Second run has tokens and cost; also test direct _attach_status_line on tool(None).
+    # Second run has tokens; also test direct _attach_status_line on tool(None).
     agent.store.append(
         [
             {
@@ -1102,6 +1049,7 @@ def test_status_line_wire_only_and_preserves_metadata(tmp_path: Path) -> None:
     assert attached[0].content is not None and attached[0].content.startswith(
         "[status: turn=3/10 | tokens="
     )
+    assert "cost=" not in attached[0].content
 
 
 def test_compact_method_and_auto_compaction_yields_on_hot_edit(tmp_path: Path) -> None:
@@ -1110,7 +1058,7 @@ def test_compact_method_and_auto_compaction_yields_on_hot_edit(tmp_path: Path) -
         kind="manual",
         before_tokens=5_000,
         after_tokens=1_200,
-        usage=Usage(prompt_tokens=200, completion_tokens=50, total_tokens=250, cost_usd=0.05),
+        usage=Usage(prompt_tokens=200, completion_tokens=50, total_tokens=250),
     )
     strategy = FakeStrategy([compacted, compacted])
     trace = RecordingTrace()
@@ -1118,7 +1066,7 @@ def test_compact_method_and_auto_compaction_yields_on_hot_edit(tmp_path: Path) -
         provider=FakeProvider([]),
         tools=FakeTools(),
         tool_ctx=_make_ctx(tmp_path),
-        profile=_make_profile(max_cost_usd=0.04),
+        profile=_make_profile(),
         system_prompt="SYS",
         strategy=strategy,
         trace=trace,
@@ -1128,30 +1076,19 @@ def test_compact_method_and_auto_compaction_yields_on_hot_edit(tmp_path: Path) -
     assert strategy.calls[0]["force"] is True
     assert strategy.calls[0]["focus"] == "keep errors"
     assert agent.last_prompt_tokens == 1_200
-    assert agent.total_cost_usd == pytest.approx(0.05)
+    assert agent.total_usage.total_tokens == 250
     assert trace.edits[-1][0] == "compaction"
 
-    # Next run immediately halts with max_cost BEFORE appending dangling "next" user message.
-    before_store = agent.store.load()
-    res = agent.run("next")
-    assert res.status == "max_cost"
-    assert res.turns == 0
-    assert agent.store.load() == before_store
-
     # Auto compaction yields if concurrent hot edit happened while maybe_compact was running,
-    # yet still accounts any LLM spend incurred during compaction.
+    # yet still accounts any LLM token usage incurred during compaction.
     concurrent_store = RecordingStore(external_edits_sequence=[False, False, True])
-    compaction_spend = Usage(
-        prompt_tokens=300, completion_tokens=50, total_tokens=350, cost_usd=0.02
-    )
+    compaction_spend = Usage(prompt_tokens=300, completion_tokens=50, total_tokens=350)
     agent_concurrent = AgentLoop(
         provider=FakeProvider(
             [
                 LLMResponse(
                     message=Message(role="assistant", content="kept edit"),
-                    usage=Usage(
-                        prompt_tokens=100, completion_tokens=20, total_tokens=120, cost_usd=0.01
-                    ),
+                    usage=Usage(prompt_tokens=100, completion_tokens=20, total_tokens=120),
                 )
             ]
         ),
@@ -1175,9 +1112,8 @@ def test_compact_method_and_auto_compaction_yields_on_hot_edit(tmp_path: Path) -
     res_c = agent_concurrent.run("user edit wins")
     assert res_c.status == "completed"
     assert "apply_replacement" not in concurrent_store.ops
-    assert res_c.cost_usd == pytest.approx(0.03)
     assert res_c.usage.total_tokens == 470
-    assert agent_concurrent.total_cost_usd == pytest.approx(0.03)
+    assert agent_concurrent.total_usage.total_tokens == 470
     assert agent_concurrent.last_prompt_tokens == 100  # not overwritten by yielded after_tokens=500
 
 
@@ -1522,7 +1458,6 @@ def test_compaction_usage_metadata_and_superseded_event(tmp_path: Path) -> None:
         completion_tokens=80,
         total_tokens=480,
         cached_tokens=120,
-        cost_usd=0.015,
     )
     strategy = FakeStrategy(
         [
@@ -1562,7 +1497,6 @@ def test_compaction_usage_metadata_and_superseded_event(tmp_path: Path) -> None:
         "completion_tokens": 80,
         "total_tokens": 480,
         "cached_tokens": 120,
-        "cost_usd": 0.015,
     }
     compaction_edits = [e for e in trace.edits if e[0] == "compaction"]
     compaction_events = [e for e in events if e.type == "context_compacted"]
@@ -1581,7 +1515,6 @@ def test_compaction_usage_metadata_and_superseded_event(tmp_path: Path) -> None:
         completion_tokens=40,
         total_tokens=290,
         cached_tokens=50,
-        cost_usd=0.01,
     )
     agent2 = AgentLoop(
         provider=FakeProvider([LLMResponse(message=Message(role="assistant", content="kept"))]),
@@ -1615,8 +1548,6 @@ def test_compaction_usage_metadata_and_superseded_event(tmp_path: Path) -> None:
             "completion_tokens": 40,
             "total_tokens": 290,
             "cached_tokens": 50,
-            "cost_usd": 0.01,
         },
     }
-    assert agent2.total_cost_usd == pytest.approx(0.01)
     assert agent2.total_usage.total_tokens == 290

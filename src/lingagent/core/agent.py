@@ -39,13 +39,11 @@ from lingagent.core.types import (
 
 
 def _accumulate_usage(target: Usage, delta: Usage) -> None:
-    """Add token counts and optional cost_usd from delta into target."""
+    """Add token counts from delta into target."""
     target.prompt_tokens += delta.prompt_tokens
     target.completion_tokens += delta.completion_tokens
     target.total_tokens += delta.total_tokens
     target.cached_tokens += delta.cached_tokens
-    if delta.cost_usd is not None:
-        target.cost_usd = (target.cost_usd or 0.0) + delta.cost_usd
 
 
 def _clone_usage(usage: Usage) -> Usage:
@@ -55,7 +53,6 @@ def _clone_usage(usage: Usage) -> Usage:
         completion_tokens=usage.completion_tokens,
         total_tokens=usage.total_tokens,
         cached_tokens=usage.cached_tokens,
-        cost_usd=usage.cost_usd,
     )
 
 
@@ -66,7 +63,6 @@ def _serialize_usage(usage: Usage) -> dict[str, Any]:
         "completion_tokens": usage.completion_tokens,
         "total_tokens": usage.total_tokens,
         "cached_tokens": usage.cached_tokens,
-        "cost_usd": usage.cost_usd,
     }
 
 
@@ -203,13 +199,8 @@ class AgentLoop:
 
     @property
     def total_usage(self) -> Usage:
-        """Cumulative token and cost usage across all runs on this AgentLoop."""
+        """Cumulative token usage across all runs on this AgentLoop."""
         return _clone_usage(self._total_usage)
-
-    @property
-    def total_cost_usd(self) -> float | None:
-        """Cumulative USD cost across all runs, or None if no provider reported cost."""
-        return self._total_usage.cost_usd
 
     @property
     def last_prompt_tokens(self) -> int:
@@ -234,13 +225,6 @@ class AgentLoop:
         if self._on_event is not None:
             self._on_event(event)
 
-    def _is_cost_exceeded(self) -> bool:
-        return (
-            self._profile.max_cost_usd is not None
-            and self._total_usage.cost_usd is not None
-            and self._total_usage.cost_usd >= self._profile.max_cost_usd
-        )
-
     def _build_status_line(self, turn: int) -> str:
         parts = [f"turn={turn}/{self._profile.max_turns}"]
         if self._last_prompt_tokens > 0:
@@ -251,8 +235,6 @@ class AgentLoop:
                 )
             else:
                 parts.append(f"tokens={_format_tokens(self._last_prompt_tokens)}")
-        if self._total_usage.cost_usd is not None:
-            parts.append(f"cost=${self._total_usage.cost_usd:.4f}")
         return f"[status: {' | '.join(parts)}]"
 
     def _attach_status_line(self, messages: list[Message], turn: int) -> list[Message]:
@@ -548,7 +530,6 @@ class AgentLoop:
                 final_text=final_text,
                 turns=actual_turns,
                 usage=usage_copy,
-                cost_usd=usage_copy.cost_usd,
                 error=error,
             )
             self._emit(
@@ -557,7 +538,6 @@ class AgentLoop:
                     "status": result.status,
                     "turns": result.turns,
                     "usage": result.usage,
-                    "cost_usd": result.cost_usd,
                     "error": result.error,
                 },
                 turn=result.turns or None,
@@ -569,8 +549,6 @@ class AgentLoop:
 
             if effective_cancel is not None and effective_cancel.is_set():
                 return finish("cancelled")
-            if self._is_cost_exceeded():
-                return finish("max_cost")
 
             # Sync idle-period disk edits (between REPL turns) BEFORE repair_orphans/append.
             entry_edited = self._sync_external_edits()
@@ -593,8 +571,6 @@ class AgentLoop:
                     return finish("cancelled")
                 if turn > self._profile.max_turns:
                     return finish("max_turns")
-                if self._is_cost_exceeded():
-                    return finish("max_cost")
 
                 current_turn = turn
                 self._emit("turn_start", {"turn": turn}, turn=turn)
@@ -609,9 +585,6 @@ class AgentLoop:
                     except InvalidTranscriptError:
                         # Defer corrupted-transcript recovery to the request/rollback loop below.
                         pass
-                    else:
-                        if self._is_cost_exceeded():
-                            return finish("max_cost")
 
                 retried_overflow = False
                 retried_invalid = False
@@ -630,8 +603,6 @@ class AgentLoop:
                                 force=True, focus=None, run_usage=run_usage, turn=turn
                             )
                             if compacted is not None:
-                                if self._is_cost_exceeded():
-                                    return finish("max_cost")
                                 continue
                         raise
                     except InvalidTranscriptError as exc:
@@ -687,8 +658,6 @@ class AgentLoop:
                 # Commit the request history that the provider just accepted before appending
                 # new assistant tool_calls; never commit after tool execution before next LLM turn.
                 self._store.commit_good()
-                if self._is_cost_exceeded():
-                    return finish("max_cost", turns=turn)
 
                 self._store.append([response.message.to_dict()])
                 tool_msgs, was_cancelled = self._execute_tool_calls(

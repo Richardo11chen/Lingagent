@@ -10,7 +10,7 @@ import time
 from typing import Any, Literal, cast
 
 Role = Literal["system", "user", "assistant", "tool"]
-RunStatus = Literal["completed", "max_turns", "max_cost", "cancelled", "error"]
+RunStatus = Literal["completed", "max_turns", "cancelled", "error"]
 MIN_TOOL_OUTPUT_MAX_CHARS: int = 1_000
 
 _VALID_ROLES: frozenset[str] = frozenset({"system", "user", "assistant", "tool"})
@@ -291,13 +291,12 @@ class Message:
 
 @dataclass
 class Usage:
-    """Token and cost accounting for a model response."""
+    """Token accounting for a model response."""
 
     prompt_tokens: int = 0
     completion_tokens: int = 0
     total_tokens: int = 0
     cached_tokens: int = 0
-    cost_usd: float | None = None
 
 
 @dataclass
@@ -350,7 +349,6 @@ class AgentRunResult:
     final_text: str | None = None
     turns: int = 0
     usage: Usage = field(default_factory=Usage)
-    cost_usd: float | None = None
     error: str | None = None
 
 
@@ -365,7 +363,6 @@ class Profile:
     expose_transcript_path: bool = False
     enable_status_line: bool = True
     max_turns: int = 100
-    max_cost_usd: float | None = None
     tool_output_max_chars: int = 40_000
     allow_outside_workdir: bool = False
     bash_max_timeout_s: int | None = 600
@@ -377,10 +374,6 @@ class Profile:
             min_value=MIN_TOOL_OUTPUT_MAX_CHARS,
         )
         self.max_turns = require_int(self.max_turns, "Profile.max_turns", min_value=1)
-        if self.max_cost_usd is not None:
-            self.max_cost_usd = require_finite_float(
-                self.max_cost_usd, "Profile.max_cost_usd", min_value=0.0
-            )
         if self.bash_max_timeout_s is not None:
             self.bash_max_timeout_s = require_int(
                 self.bash_max_timeout_s, "Profile.bash_max_timeout_s", min_value=1

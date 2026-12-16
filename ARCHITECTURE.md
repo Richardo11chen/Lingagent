@@ -121,7 +121,7 @@ dev = ["pytest>=8.0", "pyright>=1.1", "ruff>=0.8", "rumdl>=0.4"]
 
   - `LLMResponse`、`Usage`（含 `cached_tokens`）、`AgentEvent`、`HookDecision`、`CompactionResult`、`AgentRunResult`（`status: RunStatus`）；
 
-  - `Profile` 声明式配置数据类（`__post_init__` 校验 `tool_output_max_chars >= MIN_TOOL_OUTPUT_MAX_CHARS`、`max_turns >= 1`、`max_cost_usd >= 0`、`bash_max_timeout_s >= 1`）：
+  - `Profile` 声明式配置数据类（`__post_init__` 校验 `tool_output_max_chars >= MIN_TOOL_OUTPUT_MAX_CHARS`、`max_turns >= 1`、`bash_max_timeout_s >= 1`）：
 
     ```python
     @dataclass
@@ -133,7 +133,6 @@ dev = ["pytest>=8.0", "pyright>=1.1", "ruff>=0.8", "rumdl>=0.4"]
         expose_transcript_path: bool = False  # True 时注入路径并精准放行 transcript.json 单文件写权限
         enable_status_line: bool = True
         max_turns: int = 100
-        max_cost_usd: float | None = None
         tool_output_max_chars: int = 40_000
         allow_outside_workdir: bool = False
         bash_max_timeout_s: int | None = 600  # None 表示不设单命令超时硬上限
@@ -308,7 +307,7 @@ class TraceSink(Protocol):
 - **`core/agent.py`（`AgentLoop`）**：
   - **只导入 `core/types.py` 与 `core/protocols.py`**，通过构造函数注入 `provider`、`tools`、`store`（Stage 2 可先用极简内存/直通实现，Stage 3 无缝换入完整 `TranscriptStore`）、`strategy`、`trace`、`on_event`；
   - 严禁判断 `profile.name`，只读正交能力字段；
-  - 单 ReAct 循环：单点 `dict <-> Message` 转换 → 调 `provider.chat()`（含指数退避重试，仅捕获 5 种统一异常）→ 计费与 `status_line` → 经 `tools.dispatch()` 逐个执行工具调用 → 全程发射 `on_event(event)`；
+  - 单 ReAct 循环：单点 `dict <-> Message` 转换 → 调 `provider.chat()`（含指数退避重试，仅捕获 5 种统一异常）→ token 统计与 `status_line` → 经 `tools.dispatch()` 逐个执行工具调用 → 全程发射 `on_event(event)`；
   - 暴露 `agent.compact(focus: str | None = None)` 公共方法供 CLI / 未来 UI 触发手动压缩。
 - **`cli/main.py`**：唯一的 Composition Root，读取命令行与配置、按 `--profile` 组装具体插件注入 `AgentLoop`、打印人类可读事件流并支持 `/compact [focus]`。
 
@@ -382,7 +381,7 @@ class ContextStrategy(Protocol):
 ### 3.4 物理隔离黑匣子与实验成绩单（`trace/`）
 
 - **`trace/calltrace.py`**：默认存放在物理隔离于 `workdir` 与 `session_dir` 之外的 `~/.lingagent/traces/<session_id>/`（支持 `--trace-dir` 显式覆盖），避免模型读取自己删掉的上下文；采用内容寻址 `blobs.jsonl` + 前缀增量 `requests.jsonl`，通过 `on_wire_request` 100% 字节级无损记录真实 HTTP 请求、响应与每次上下文编辑 Diff。
-- **`trace/summary.py`**：运行结束自动输出 `run_summary.json`（记录 `profile`、`provider`、`model`、`os`、`status`、`turns`、`tool_calls`、`tool_errors`、`transcript_edits`、`compactions`、`tokens`、`cache_hit_ratio`、`cost_usd`、`elapsed_s`），方便跨模型与双模式拉表对比。
+- **`trace/summary.py`**：运行结束自动输出 `run_summary.json`（记录 `profile`、`provider`、`model`、`os`、`status`、`turns`、`tool_calls`、`tool_errors`、`transcript_edits`、`compactions`、`tokens`、`cache_hit_ratio`、`elapsed_s`），方便跨模型与双模式拉表对比。
 
 ### Stage 3 验收测试清单
 

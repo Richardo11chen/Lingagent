@@ -28,7 +28,6 @@ from lingagent.core.types import (
 )
 from lingagent.providers import (
     OpenAIChatProvider,
-    Pricing,
     ProviderRegistry,
     default_provider_registry,
 )
@@ -323,7 +322,7 @@ def test_cancel_before_send_never_hits_network() -> None:
     assert calls == []
 
 
-# --- usage, cached tokens, cost ---
+# --- usage and cached tokens ---
 
 
 def test_cached_tokens_openai_and_deepseek_flavors() -> None:
@@ -336,44 +335,24 @@ def test_cached_tokens_openai_and_deepseek_flavors() -> None:
         assert _chat(provider).usage.cached_tokens == 40
 
 
-def test_cost_reported_by_response_wins_over_pricing() -> None:
+def test_upstream_cost_field_silently_ignored() -> None:
     provider = _provider(
         lambda req: _ok_response(
             {"role": "assistant", "content": "x"},
             {"prompt_tokens": 1000, "completion_tokens": 500, "cost": 0.002},
-        ),
-        pricing=Pricing(input_per_mtok=3.0, output_per_mtok=15.0),
+        )
     )
-    assert _chat(provider).usage.cost_usd == 0.002
-
-
-def test_cost_estimated_from_pricing_with_cached_discount() -> None:
-    provider = _provider(
-        lambda req: _ok_response(
-            {"role": "assistant", "content": "x"},
-            {
-                "prompt_tokens": 1000,
-                "completion_tokens": 500,
-                "prompt_tokens_details": {"cached_tokens": 200},
-            },
-        ),
-        pricing=Pricing(input_per_mtok=3.0, output_per_mtok=15.0, cached_input_per_mtok=0.3),
-    )
-    expected = (800 * 3.0 + 200 * 0.3 + 500 * 15.0) / 1_000_000
-    assert _chat(provider).usage.cost_usd == pytest.approx(expected)
-
-
-def test_cost_none_without_pricing_or_reported_cost() -> None:
-    provider = _provider(
-        lambda req: _ok_response({"role": "assistant", "content": "x"}, {"prompt_tokens": 10})
-    )
-    assert _chat(provider).usage.cost_usd is None
+    usage = _chat(provider).usage
+    assert usage.prompt_tokens == 1000
+    assert usage.completion_tokens == 500
+    assert usage.total_tokens == 1500
+    assert not hasattr(usage, "cost_usd")
 
 
 # --- construction validation & registry ---
 
 
-def test_constructor_and_pricing_validation() -> None:
+def test_constructor_validation() -> None:
     def handler(req: httpx.Request) -> httpx.Response:
         return _ok_response({"role": "assistant", "content": "x"})
 
@@ -384,14 +363,6 @@ def test_constructor_and_pricing_validation() -> None:
     for bad_timeout in (0, -1.0, True, float("nan"), float("inf")):
         with pytest.raises(ValueError):
             _provider(handler, timeout_s=bad_timeout)
-    with pytest.raises(ValueError):
-        Pricing(input_per_mtok=-1.0, output_per_mtok=1.0)
-    with pytest.raises(ValueError):
-        Pricing(input_per_mtok=True, output_per_mtok=1.0)
-    with pytest.raises(ValueError):
-        Pricing(input_per_mtok=float("nan"), output_per_mtok=1.0)
-    with pytest.raises(ValueError):
-        Pricing(input_per_mtok=1.0, output_per_mtok=1.0, cached_input_per_mtok=float("inf"))
 
 
 def test_registry_register_create_and_fail_fast() -> None:
@@ -493,30 +464,6 @@ def test_malformed_usage_fields_parse_to_zero() -> None:
     assert result.usage.completion_tokens == 0
     assert result.usage.cached_tokens == 0
     assert result.message.content == "ok"  # response itself stays usable
-
-
-def test_cost_nan_or_negative_rejected() -> None:
-    for bad_cost in (float("nan"), float("inf"), True, -1.0):
-        usage = {"prompt_tokens": 1000, "completion_tokens": 500, "cost": bad_cost}
-        body = {
-            "choices": [
-                {"message": {"role": "assistant", "content": "x"}, "finish_reason": "stop"}
-            ],
-            "usage": usage,
-        }
-        # httpx's json= encoder rejects NaN; stdlib dumps emits it, which is
-        # exactly the malformed-upstream scenario under test.
-        response = httpx.Response(
-            200, content=json.dumps(body), headers={"Content-Type": "application/json"}
-        )
-        provider = _provider(
-            lambda req, r=response: r,
-            pricing=Pricing(input_per_mtok=3.0, output_per_mtok=15.0),
-        )
-        expected = (1000 * 3.0 + 500 * 15.0) / 1_000_000
-        assert _chat(provider).usage.cost_usd == pytest.approx(expected)
-        provider = _provider(lambda req, r=response: r)
-        assert _chat(provider).usage.cost_usd is None
 
 
 def test_total_tokens_fallback_and_cached_clamp() -> None:

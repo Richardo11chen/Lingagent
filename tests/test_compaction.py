@@ -178,7 +178,6 @@ def _summary_response(
             completion_tokens=completion_tokens,
             total_tokens=prompt_tokens + completion_tokens,
             cached_tokens=0,
-            cost_usd=0.002,
         ),
         finish_reason="stop",
         model="fake-summary",

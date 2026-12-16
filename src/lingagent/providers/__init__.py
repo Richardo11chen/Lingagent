@@ -6,9 +6,9 @@ from collections.abc import Callable
 from typing import Any
 
 from lingagent.core.protocols import Provider
-from lingagent.providers.openai_chat import OpenAIChatProvider, Pricing
+from lingagent.providers.openai_chat import OpenAIChatProvider
 
-__all__ = ["OpenAIChatProvider", "Pricing", "ProviderRegistry", "default_provider_registry"]
+__all__ = ["OpenAIChatProvider", "ProviderRegistry", "default_provider_registry"]
 
 
 class ProviderRegistry:

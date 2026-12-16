@@ -28,7 +28,7 @@ from lingagent.context import BatchThresholdStrategy, FileTranscriptStore, PassT
 from lingagent.core.io import PathAccessError, atomic_write_bytes
 from lingagent.core.types import AuthError, ShellRunResult
 from lingagent.prompts import load_prompt
-from lingagent.providers import OpenAIChatProvider, Pricing, ProviderRegistry
+from lingagent.providers import OpenAIChatProvider, ProviderRegistry
 from lingagent.trace import reconstruct_request
 
 
@@ -150,9 +150,6 @@ def test_config_precedence_and_dual_user_toml(tmp_path: Path) -> None:
             'api_key_env = "USER_KEY"\n'
             "max_turns = 20\n"
             "allow_outside_workdir = true\n"
-            "[pricing]\n"
-            "input_per_mtok = 1.0\n"
-            "output_per_mtok = 2.0\n"
         ),
         encoding="utf-8",
     )
@@ -176,7 +173,6 @@ def test_config_precedence_and_dual_user_toml(tmp_path: Path) -> None:
     assert cfg.api_key_env == "USER_KEY"  # from user config.toml; lingagent.toml ignored
     assert cfg.vendor is None
     assert cfg.allow_outside_workdir is True  # CLI overrode project false
-    assert cfg.pricing == Pricing(input_per_mtok=1.0, output_per_mtok=2.0)
 
     # --no-allow-outside-workdir overrides TOML true; empty LINGAGENT_MODEL keeps TOML.
     (workdir / "lingagent.toml").unlink()
@@ -240,20 +236,17 @@ def test_help_text_and_empty_prompt_rejected(tmp_path: Path) -> None:
     assert not called
 
 
-def test_toml_whitelist_rejects_api_key_unknown_and_bad_pricing(tmp_path: Path) -> None:
+def test_toml_whitelist_rejects_api_key_and_unknown_keys(tmp_path: Path) -> None:
     home, workdir = _make_home_and_work(tmp_path)
 
     bad_cases: list[tuple[str, str]] = [
         ('model = "m"\napi_key = "sk-secret"\n', "plaintext 'api_key' is forbidden"),
         ('model = "m"\nmax_turn = 5\n', "unknown configuration key"),
+        ('model = "m"\nmax_cost_usd = 1.0\n', "unknown configuration key"),
+        ('model = "m"\n[pricing]\ninput_per_mtok = 1.0\n', "unknown configuration key"),
         ('model = "m"\nmax_turns = true\n', "max_turns must be an int"),
         ('model = "m"\ntool_output_max_chars = 100\n', "tool_output_max_chars must be >= 1000"),
         ('model = "m"\nallow_outside_workdir = "yes"\n', "must be a boolean"),
-        ('model = "m"\n[pricing]\ninput_per_mtok = 1.0\n', "requires both"),
-        (
-            'model = "m"\n[pricing]\ninput_per_mtok = 1.0\noutput_per_mtok = 2.0\nextra = 3\n',
-            "unknown key",
-        ),
         ("not = [valid toml", "failed to parse TOML"),
     ]
     for content, match_text in bad_cases:
@@ -359,7 +352,7 @@ def test_cli_fail_fast_exit_code_2_errors(tmp_path: Path) -> None:
     assert out.getvalue().strip() == "hi"
 
     # 6. Invalid CLI numeric flags return exit code 2.
-    for bad_flag in (["--timeout", "nan"], ["--max-cost", "-1"]):
+    for bad_flag in (["--timeout", "nan"], ["--max-turns", "0"]):
         err = io.StringIO()
         code_bad = main(
             ["--workdir", str(workdir), "--model", "gpt-test", *bad_flag],
@@ -645,7 +638,6 @@ def test_repl_commands_compact_and_ctrl_c_d_exit(tmp_path: Path) -> None:
     class FailingCompactAgent:
         last_prompt_tokens = 0
         total_usage: Any = None
-        total_cost_usd = None
 
         def compact(self, focus: str | None = None) -> Any:
             raise AuthError("bad compact key")
@@ -743,6 +735,7 @@ def test_stage3_facade_exports_and_freehand_profile_defaults(tmp_path: Path) -> 
     ):
         assert sym in lingagent.__all__
         assert hasattr(lingagent, sym)
+    assert "Pricing" not in lingagent.__all__
 
     freehand_prompt = load_prompt("freehand.md")
     for tool_name in ("read_file", "edit_file", "write_file", "bash"):
@@ -1041,10 +1034,6 @@ def test_resume_and_trace_dir_validation_and_corrupt_recovery(tmp_path: Path) ->
 def test_assisted_vs_freehand_wiring_and_seam_integration(tmp_path: Path) -> None:
     home, workdir = _make_home_and_work(tmp_path)
     (workdir / "app.txt").write_text("alpha\n", encoding="utf-8")
-    (workdir / "lingagent.toml").write_text(
-        "[pricing]\ninput_per_mtok = 1.0\noutput_per_mtok = 2.0\ncached_input_per_mtok = 0.5\n",
-        encoding="utf-8",
-    )
 
     # Check orthogonal runtime properties & PathPolicy for assisted vs freehand.
     sess_a = tmp_path / "rt-assisted"
@@ -1084,7 +1073,7 @@ def test_assisted_vs_freehand_wiring_and_seam_integration(tmp_path: Path) -> Non
         with pytest.raises(PathAccessError):
             rt_a.policy.check_read(trace_a / "requests.jsonl")
 
-    # End-to-end assisted run: verify wire reconstruction & 14-field run_summary.json.
+    # End-to-end assisted run: verify wire reconstruction & 13-field run_summary.json.
     assisted_wires: list[dict[str, Any]] = []
     assisted_turn = 0
 
@@ -1166,7 +1155,7 @@ def test_assisted_vs_freehand_wiring_and_seam_integration(tmp_path: Path) -> Non
         "cached_tokens": 100,
     }
     assert summary_a["cache_hit_ratio"] == pytest.approx(100 / 250)
-    assert summary_a["cost_usd"] is not None and summary_a["cost_usd"] > 0
+    assert "cost_usd" not in summary_a
     assert summary_a["elapsed_s"] >= 0.0
 
     # End-to-end freehand run: transcript path exposed, PassThroughStrategy wired,

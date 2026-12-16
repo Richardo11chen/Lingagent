@@ -41,7 +41,7 @@ from lingagent.core.types import (
     require_int,
 )
 from lingagent.prompts import load_prompt
-from lingagent.providers import Pricing, ProviderRegistry, default_provider_registry
+from lingagent.providers import ProviderRegistry, default_provider_registry
 from lingagent.tools import (
     BashTool,
     EditFileTool,
@@ -91,16 +91,11 @@ _ALLOWED_TOP_LEVEL_KEYS: frozenset[str] = frozenset(
         "vendor",
         "timeout_s",
         "max_turns",
-        "max_cost_usd",
         "context_window",
         "tool_output_max_chars",
         "bash_max_timeout_s",
         "allow_outside_workdir",
-        "pricing",
     }
-)
-_ALLOWED_PRICING_KEYS: frozenset[str] = frozenset(
-    {"input_per_mtok", "output_per_mtok", "cached_input_per_mtok"}
 )
 _DEFAULT_BASH_TIMEOUT_S = 120
 _IDLE_EXIT_CONFIRM_WINDOW_S = 2.0
@@ -122,12 +117,10 @@ class CLIConfig:
     vendor: str | None
     timeout_s: float
     max_turns: int
-    max_cost_usd: float | None
     context_window: int | None
     tool_output_max_chars: int
     bash_max_timeout_s: int | None
     allow_outside_workdir: bool
-    pricing: Pricing | None
     workdir: Path
     session_dir: Path | None
     prompt: str | None
@@ -148,43 +141,6 @@ def _require_bool(value: object, name: str, *, source: str) -> bool:
     if not isinstance(value, bool):
         raise ConfigError(f"{source}: '{name}' must be a boolean")
     return value
-
-
-def _parse_pricing(raw: object, *, source: str) -> Pricing:
-    if not isinstance(raw, dict):
-        raise ConfigError(f"{source}: '[pricing]' must be a table")
-    unknown = sorted(set(raw) - _ALLOWED_PRICING_KEYS)
-    if unknown:
-        allowed = ", ".join(sorted(_ALLOWED_PRICING_KEYS))
-        raise ConfigError(
-            f"{source}: unknown key(s) in [pricing]: {', '.join(unknown)}. Allowed keys: {allowed}"
-        )
-    missing = [k for k in ("input_per_mtok", "output_per_mtok") if k not in raw]
-    if missing:
-        raise ConfigError(
-            f"{source}: [pricing] requires both 'input_per_mtok' and 'output_per_mtok' "
-            f"(missing: {', '.join(missing)})"
-        )
-    try:
-        input_per_mtok = require_finite_float(
-            raw["input_per_mtok"], "pricing.input_per_mtok", min_value=0.0
-        )
-        output_per_mtok = require_finite_float(
-            raw["output_per_mtok"], "pricing.output_per_mtok", min_value=0.0
-        )
-        cached_raw = raw.get("cached_input_per_mtok")
-        cached_per_mtok = (
-            require_finite_float(cached_raw, "pricing.cached_input_per_mtok", min_value=0.0)
-            if cached_raw is not None
-            else None
-        )
-    except ValueError as exc:
-        raise ConfigError(f"{source}: {exc}") from exc
-    return Pricing(
-        input_per_mtok=input_per_mtok,
-        output_per_mtok=output_per_mtok,
-        cached_input_per_mtok=cached_per_mtok,
-    )
 
 
 def _load_toml_file(path: Path) -> dict[str, Any]:
@@ -225,10 +181,6 @@ def _load_toml_file(path: Path) -> dict[str, Any]:
             parsed["timeout_s"] = timeout_s
         if "max_turns" in data:
             parsed["max_turns"] = require_int(data["max_turns"], "max_turns", min_value=1)
-        if "max_cost_usd" in data:
-            parsed["max_cost_usd"] = require_finite_float(
-                data["max_cost_usd"], "max_cost_usd", min_value=0.0
-            )
         if "context_window" in data:
             parsed["context_window"] = require_int(
                 data["context_window"], "context_window", min_value=1
@@ -245,9 +197,6 @@ def _load_toml_file(path: Path) -> dict[str, Any]:
             )
     except ValueError as exc:
         raise ConfigError(f"{source}: {exc}") from exc
-
-    if "pricing" in data:
-        parsed["pricing"] = _parse_pricing(data["pricing"], source=source)
 
     return parsed
 
@@ -292,9 +241,6 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         "--timeout", dest="timeout_s", type=float, default=None, help="HTTP timeout in seconds."
     )
     parser.add_argument("--max-turns", type=int, default=None, help="Max turns per run.")
-    parser.add_argument(
-        "--max-cost", dest="max_cost_usd", type=float, default=None, help="USD cap."
-    )
     parser.add_argument(
         "--context-window", type=int, default=None, help="Model context window in tokens."
     )
@@ -380,10 +326,6 @@ def _extract_cli_overrides(ns: argparse.Namespace) -> dict[str, Any]:
             overrides["timeout_s"] = timeout_s
         if ns.max_turns is not None:
             overrides["max_turns"] = require_int(ns.max_turns, "--max-turns", min_value=1)
-        if ns.max_cost_usd is not None:
-            overrides["max_cost_usd"] = require_finite_float(
-                ns.max_cost_usd, "--max-cost", min_value=0.0
-            )
         if ns.context_window is not None:
             overrides["context_window"] = require_int(
                 ns.context_window, "--context-window", min_value=1
@@ -464,11 +406,9 @@ def load_config(
         "vendor": None,
         "timeout_s": 120.0,
         "max_turns": 100,
-        "max_cost_usd": None,
         "context_window": None,
         "tool_output_max_chars": 40_000,
         "allow_outside_workdir": False,
-        "pricing": None,
     }
 
     user_toml = _find_user_config_path(home)
@@ -519,12 +459,10 @@ def load_config(
         vendor=merged["vendor"],
         timeout_s=float(merged["timeout_s"]),
         max_turns=int(merged["max_turns"]),
-        max_cost_usd=merged["max_cost_usd"],
         context_window=merged["context_window"],
         tool_output_max_chars=int(merged["tool_output_max_chars"]),
         bash_max_timeout_s=bash_max_timeout_s,
         allow_outside_workdir=bool(merged["allow_outside_workdir"]),
-        pricing=merged["pricing"],
         workdir=workdir,
         session_dir=session_dir,
         prompt=prompt,
@@ -533,11 +471,10 @@ def load_config(
     )
 
 
-def _format_usage_line(usage: Usage, cost_usd: float | None) -> str:
-    cost_str = f" | cost=${cost_usd:.4f}" if cost_usd is not None else ""
+def _format_usage_line(usage: Usage) -> str:
     return (
         f"tokens(prompt={usage.prompt_tokens}, completion={usage.completion_tokens}, "
-        f"cached={usage.cached_tokens}, total={usage.total_tokens}){cost_str}"
+        f"cached={usage.cached_tokens}, total={usage.total_tokens})"
     )
 
 
@@ -619,7 +556,7 @@ def _exit_code_for_run(result: AgentRunResult) -> int:
     return 1
 
 
-def _print_run_result(result: AgentRunResult, agent: AgentLoop, out: TextIO, err: TextIO) -> None:
+def _print_run_result(result: AgentRunResult, out: TextIO, err: TextIO) -> None:
     if result.final_text:
         out.write(result.final_text)
         if not result.final_text.endswith("\n"):
@@ -630,10 +567,6 @@ def _print_run_result(result: AgentRunResult, agent: AgentLoop, out: TextIO, err
         err.flush()
     elif result.status == "max_turns":
         err.write(f"[stopped: reached max_turns ({result.turns})]\n")
-        err.flush()
-    elif result.status == "max_cost":
-        usage_line = _format_usage_line(agent.total_usage, agent.total_cost_usd)
-        err.write(f"[stopped: reached max_cost_usd ({usage_line})]\n")
         err.flush()
 
 
@@ -768,7 +701,7 @@ def _handle_slash_command(
             lines.append(f"trace_dir={trace_dir.as_posix()}")
         lines.append(
             f"last_prompt_tokens={agent.last_prompt_tokens}{win} | "
-            f"{_format_usage_line(agent.total_usage, agent.total_cost_usd)}"
+            f"{_format_usage_line(agent.total_usage)}"
         )
         out.write("\n".join(lines) + "\n")
         out.flush()
@@ -932,7 +865,7 @@ def _run_repl(
             continue
 
         result = _run_with_sigint_cancel(agent, line, err)
-        _print_run_result(result, agent, out, err)
+        _print_run_result(result, out, err)
 
 
 @dataclass(frozen=True)
@@ -997,7 +930,6 @@ def _assemble_runtime(
         expose_transcript_path=preset.expose_transcript_path,
         enable_status_line=True,
         max_turns=config.max_turns,
-        max_cost_usd=config.max_cost_usd,
         tool_output_max_chars=config.tool_output_max_chars,
         allow_outside_workdir=config.allow_outside_workdir,
         bash_max_timeout_s=config.bash_max_timeout_s,
@@ -1072,8 +1004,6 @@ def _assemble_runtime(
         provider_kwargs["base_url"] = config.base_url
     if config.vendor is not None:
         provider_kwargs["vendor"] = config.vendor
-    if config.pricing is not None:
-        provider_kwargs["pricing"] = config.pricing
 
     provider = provider_registry.create(config.provider, **provider_kwargs)
     close_fn = getattr(provider, "close", None)
@@ -1162,7 +1092,7 @@ def main(
             )
             if config.prompt is not None:
                 result = _run_with_sigint_cancel(runtime.agent, config.prompt, eff_err)
-                _print_run_result(result, runtime.agent, eff_out, eff_err)
+                _print_run_result(result, eff_out, eff_err)
                 return _exit_code_for_run(result)
             return _run_repl(
                 agent=runtime.agent,

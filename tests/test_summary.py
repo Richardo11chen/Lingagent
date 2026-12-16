@@ -38,7 +38,6 @@ _SUMMARY_FIELDS = {
     "compactions",
     "tokens",
     "cache_hit_ratio",
-    "cost_usd",
     "elapsed_s",
 }
 
@@ -57,15 +56,12 @@ def _read_summary(tmp_path: Path) -> dict[str, Any]:
     return json.loads(_summary_path(tmp_path).read_text(encoding="utf-8"))
 
 
-def _usage_dict(
-    prompt: int, completion: int, *, cached: int = 0, cost: float | None = None
-) -> dict[str, Any]:
+def _usage_dict(prompt: int, completion: int, *, cached: int = 0) -> dict[str, Any]:
     return {
         "prompt_tokens": prompt,
         "completion_tokens": completion,
         "total_tokens": prompt + completion,
         "cached_tokens": cached,
-        "cost_usd": cost,
     }
 
 
@@ -74,7 +70,7 @@ def _run(collector: RunSummaryCollector, *, turns: int, status: str = "completed
     collector.on_event(AgentEvent(type="run_end", data={"status": status, "turns": turns}))
 
 
-def test_summary_has_exactly_fourteen_fields(tmp_path: Path) -> None:
+def test_summary_has_exactly_thirteen_fields(tmp_path: Path) -> None:
     collector = _collector(tmp_path)
     _run(collector, turns=1)
     assert set(_read_summary(tmp_path)) == _SUMMARY_FIELDS
@@ -154,27 +150,6 @@ def test_usage_aggregates_three_sources_without_double_counting(tmp_path: Path) 
         "cached_tokens": 90,
     }
     assert summary["compactions"] == 1
-
-
-def test_cost_none_when_all_usages_lack_cost(tmp_path: Path) -> None:
-    collector = _collector(tmp_path)
-    collector.on_response(LLMResponse(message=Message(role="assistant", content="x")))
-    collector.on_event(AgentEvent(type="context_compacted", data={"usage": _usage_dict(10, 1)}))
-    _run(collector, turns=1)
-    assert _read_summary(tmp_path)["cost_usd"] is None
-
-
-def test_cost_sums_only_non_none_values(tmp_path: Path) -> None:
-    collector = _collector(tmp_path)
-    collector.on_response(
-        LLMResponse(message=Message(role="assistant", content="x"), usage=Usage(cost_usd=0.002))
-    )
-    collector.on_event(AgentEvent(type="context_compacted", data={"usage": _usage_dict(10, 1)}))
-    collector.on_event(
-        AgentEvent(type="compaction_superseded", data={"usage": _usage_dict(10, 1, cost=0.003)})
-    )
-    _run(collector, turns=1)
-    assert _read_summary(tmp_path)["cost_usd"] == 0.005
 
 
 def test_cache_hit_ratio_zero_when_no_prompt_tokens(tmp_path: Path) -> None:
@@ -308,7 +283,6 @@ def test_agentloop_integration_trace_and_summary(tmp_path: Path) -> None:
                     completion_tokens=10,
                     total_tokens=110,
                     cached_tokens=40,
-                    cost_usd=0.002,
                 ),
                 finish_reason="tool_calls",
                 model="fake-model-v2",
@@ -320,7 +294,6 @@ def test_agentloop_integration_trace_and_summary(tmp_path: Path) -> None:
                     completion_tokens=5,
                     total_tokens=155,
                     cached_tokens=100,
-                    cost_usd=0.003,
                 ),
                 finish_reason="stop",
                 model="fake-model-v2",
@@ -370,5 +343,4 @@ def test_agentloop_integration_trace_and_summary(tmp_path: Path) -> None:
     assert summary["model"] == "fake-model-v2"
     assert summary["tokens"]["prompt_tokens"] == 250
     assert summary["tokens"]["cached_tokens"] == 140
-    assert summary["cost_usd"] == 0.005
     assert summary["cache_hit_ratio"] == 140 / 250
