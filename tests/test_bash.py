@@ -84,6 +84,9 @@ def test_description_adapts_to_os() -> None:
     posix = BashTool(FakeBackend(os_name="posix")).description
     assert "Git Bash" in windows
     assert "trap" in windows
+    # Honest caveat: force-kill on timeout/cancel may skip EXIT traps.
+    assert "force-killed" in windows
+    assert "EXIT traps" in windows
     assert "nohup" in posix
     assert "Git Bash" not in posix
 
@@ -136,9 +139,19 @@ def test_bash_tool_init_validation_and_instance_isolation() -> None:
         {"max_timeout_s": True},
         {"max_timeout_s": 1.5},
         {"default_timeout_s": 200, "max_timeout_s": 100},
+        # A bare str is an Iterable[str] of characters: must be rejected, not shredded.
+        {"redact_env_keys": "MY_SECRET"},
+        {"redact_env_keys": b"MY_SECRET"},
+        {"redact_env_keys": [""]},
+        {"redact_env_keys": ["  "]},
+        {"redact_env_keys": [123]},
     ):
         with pytest.raises(ValueError):
             BashTool(backend, **kwargs)  # type: ignore[arg-type]
+
+    # Any non-str iterable of non-empty strings works, including generators.
+    tool = BashTool(backend, redact_env_keys=(k for k in ("MY_SECRET", " GH_TOKEN ")))
+    assert tool._redact_env_keys == frozenset({"MY_SECRET", "GH_TOKEN"})
 
     assisted = BashTool(backend, max_timeout_s=600)
     freehand = BashTool(backend, max_timeout_s=None)
@@ -186,6 +199,20 @@ def test_api_key_env_forwarded_for_redaction(ctx: ToolContext) -> None:
     ctx.api_key_env = None
     BashTool(backend).execute({"command": "true"}, ctx)
     assert backend.calls[1]["redact_env_keys"] is None
+
+    # Configured keys are additive: union with api_key_env, never a replacement.
+    ctx.api_key_env = "MY_PROVIDER_KEY"
+    tool = BashTool(backend, redact_env_keys=["GH_TOKEN", "MY_SECRET"])
+    tool.execute({"command": "true"}, ctx)
+    assert backend.calls[2]["redact_env_keys"] == {"MY_PROVIDER_KEY", "GH_TOKEN", "MY_SECRET"}
+
+    ctx.api_key_env = None
+    tool.execute({"command": "true"}, ctx)
+    assert backend.calls[3]["redact_env_keys"] == {"GH_TOKEN", "MY_SECRET"}
+
+    # Empty configuration keeps the legacy None passthrough.
+    BashTool(backend, redact_env_keys=[]).execute({"command": "true"}, ctx)
+    assert backend.calls[4]["redact_env_keys"] is None
 
 
 def test_registry_integration_no_double_spill(ctx: ToolContext) -> None:

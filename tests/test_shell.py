@@ -5,8 +5,10 @@ from __future__ import annotations
 import os
 from pathlib import Path
 import shutil
+import signal
 import subprocess
 import threading
+import time
 
 import pytest
 
@@ -129,6 +131,12 @@ def test_build_env_redaction_and_windows_injection(monkeypatch: pytest.MonkeyPat
     env = _build_env({"MY_SECRET"}, windows=True, usr_bin=Path("C:/Git/usr/bin"))
     assert "SOME_API_KEY" not in env
     assert "MY_SECRET" not in env
+    # The built-in list stays conservative: credentials the agent needs for
+    # commands like `gh` must pass through unless explicitly configured.
+    monkeypatch.setenv("GITHUB_TOKEN", "t")
+    monkeypatch.setenv("GH_TOKEN", "t")
+    assert "GITHUB_TOKEN" in _build_env(None, windows=False)
+    assert "GH_TOKEN" in _build_env(None, windows=True)
     assert env["MSYS_NO_PATHCONV"] == "1"
     assert env["PYTHONUTF8"] == "1"
     assert env["LC_ALL"] == "C.UTF-8"
@@ -358,3 +366,243 @@ def test_output_limit_kills_runaway_command(
     assert result.exit_code != 0
     assert result.elapsed_s < 10
     assert result.total_bytes > 1024 * 1024
+
+
+# --- graceful termination (issue #12 batch 2, POSIX signal semantics) ---
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX signal semantics")
+def test_timeout_sends_sigterm_then_sweep(tmp_path: Path) -> None:
+    backend = PosixShellBackend(grace_s=0.3)
+    marker = tmp_path / "term.log"
+    # `sleep & wait` makes the TERM trap fire promptly (wait is interruptible).
+    command = f"trap 'echo TERMED >> {marker}' TERM; sleep 30 & wait"
+    result = _run(backend, command, tmp_path, timeout_s=1)
+    assert result.timed_out
+    # The trap ran: the graceful phase really delivered SIGTERM before the sweep.
+    assert marker.exists()
+    assert "TERMED" in marker.read_text(encoding="utf-8")
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX signal semantics")
+def test_zero_grace_skips_sigterm(tmp_path: Path) -> None:
+    backend = PosixShellBackend(grace_s=0)
+    marker = tmp_path / "term.log"
+    command = f"trap 'echo TERMED >> {marker}' TERM; sleep 30 & wait"
+    result = _run(backend, command, tmp_path, timeout_s=1)
+    assert result.timed_out
+    # grace_s=0 restores the legacy direct-kill behavior: no TERM, no trap.
+    assert not marker.exists()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX signal semantics")
+def test_output_limit_kills_without_sigterm(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(shell_mod, "_MAX_OUTPUT_BYTES", 1024 * 1024)
+    backend = PosixShellBackend(grace_s=0.3)
+    marker = tmp_path / "term.log"
+    command = f"trap 'echo TERMED >> {marker}' TERM; yes"
+    result = _run(backend, command, tmp_path, timeout_s=30)
+    assert result.output_limit_exceeded
+    # Runaway output is killed immediately: a grace period would let it keep
+    # writing, and SIGTERM would have run the trap. Neither may happen.
+    assert not marker.exists()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX signal semantics")
+def test_sweep_reaps_term_ignoring_grandchild_after_leader_exit(tmp_path: Path) -> None:
+    backend = PosixShellBackend(grace_s=0.3)
+    pidfile = tmp_path / "grandchild.pid"
+    # Leader dies on SIGTERM (default disposition); the grandchild ignores TERM
+    # and busy-loops on pure builtins: no TERM-killable child may let it exit
+    # naturally, so only the SIGKILL sweep can stop it.
+    command = f"bash -c 'trap \"\" TERM; echo $$ > {pidfile}; while :; do :; done' & sleep 30"
+    result = _run(backend, command, tmp_path, timeout_s=1)
+    assert result.timed_out
+    assert pidfile.exists()
+    pid = int(pidfile.read_text(encoding="utf-8").strip())
+    # The post-grace SIGKILL sweep must reap the orphan even though the group
+    # leader already exited; init reaps it, so kill(pid, 0) ends up raising.
+    try:
+        for _ in range(50):
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(0.1)
+        else:
+            pytest.fail(f"grandchild {pid} survived the SIGKILL sweep")
+    finally:
+        # Never leave a busy-looping orphan behind, even on assertion failure.
+        try:
+            os.kill(pid, getattr(signal, "SIGKILL", 9))
+        except ProcessLookupError:
+            pass
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX signal semantics")
+def test_kill_tree_on_exited_group_is_noop(tmp_path: Path) -> None:
+    proc = subprocess.Popen(["/bin/bash", "-c", "exit 0"], start_new_session=True, cwd=tmp_path)
+    proc.wait()
+    # Empty group: SIGTERM and SIGKILL both raise ESRCH; neither may propagate.
+    shell_mod._kill_tree(proc, grace_s=0.2)
+
+
+def test_posix_grace_s_validation(tmp_path: Path) -> None:
+    # A fake executable satisfies the bash check on both platforms, so the
+    # grace_s validation itself is exercised everywhere.
+    fake_bash = tmp_path / "bash"
+    fake_bash.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    fake_bash.chmod(0o755)
+    for bad in (-1.0, True, float("nan"), float("inf")):
+        with pytest.raises(ValueError):
+            PosixShellBackend(bash_path=fake_bash, grace_s=bad)
+    ok = PosixShellBackend(bash_path=fake_bash, grace_s=0.5)
+    assert ok._grace_s == 0.5
+    # The contract pins the default grace window at 2 seconds.
+    assert PosixShellBackend(bash_path=fake_bash)._grace_s == 2.0
+
+
+def test_kill_tree_grace_signal_sequence(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Branch-level unit complementing the real-process tests: record the signal
+    # order of the POSIX path regardless of the host OS. Windows' signal module
+    # lacks SIGKILL; its POSIX value is always 9, patched in for the duration.
+    monkeypatch.setattr(shell_mod.os, "name", "posix")
+    sigkill = getattr(signal, "SIGKILL", 9)
+    monkeypatch.setattr(shell_mod.signal, "SIGKILL", sigkill, raising=False)
+    sent: list[int] = []
+    monkeypatch.setattr(shell_mod.os, "killpg", lambda pid, sig: sent.append(sig), raising=False)
+
+    # Graceful: SIGTERM, then the unconditional SIGKILL sweep.
+    shell_mod._kill_tree(FakeProc(), grace_s=0.2)  # type: ignore[arg-type]
+    assert sent == [signal.SIGTERM, sigkill]
+
+    # Zero grace restores the legacy direct kill.
+    sent.clear()
+    shell_mod._kill_tree(FakeProc(), grace_s=0.0)  # type: ignore[arg-type]
+    assert sent == [sigkill]
+
+    # Leader still alive at grace expiry (wait times out): the sweep still fires.
+    sent.clear()
+    proc = FakeProc(wait_exc=subprocess.TimeoutExpired("c", 0.2))
+    shell_mod._kill_tree(proc, grace_s=0.2)  # type: ignore[arg-type]
+    assert sent == [signal.SIGTERM, sigkill]
+
+    # Group already gone at SIGTERM (ESRCH): the sweep is still attempted.
+    sent.clear()
+
+    def term_gone(pid: int, sig: int) -> None:
+        if sig == signal.SIGTERM:
+            raise ProcessLookupError()
+        sent.append(sig)
+
+    monkeypatch.setattr(shell_mod.os, "killpg", term_gone)
+    shell_mod._kill_tree(FakeProc(), grace_s=0.2)  # type: ignore[arg-type]
+    assert sent == [sigkill]
+
+    # Both signals hit ESRCH: the proc.kill() fallback fires, nothing propagates.
+    fallback_proc = FakeProc()
+
+    def all_gone(pid: int, sig: int) -> None:
+        raise ProcessLookupError()
+
+    monkeypatch.setattr(shell_mod.os, "killpg", all_gone)
+    shell_mod._kill_tree(fallback_proc, grace_s=0.2)  # type: ignore[arg-type]
+    assert fallback_proc.killed
+
+
+def test_grace_wait_interrupted_still_kills_and_propagates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A KeyboardInterrupt during the grace wait must not swallow the sweep nor
+    # the exception: SIGKILL still fires and KI propagates (cancel contract).
+    monkeypatch.setattr(shell_mod.os, "name", "posix")
+    sigkill = getattr(signal, "SIGKILL", 9)
+    monkeypatch.setattr(shell_mod.signal, "SIGKILL", sigkill, raising=False)
+    sent: list[int] = []
+    monkeypatch.setattr(shell_mod.os, "killpg", lambda pid, sig: sent.append(sig), raising=False)
+
+    class InterruptedProc(FakeProc):
+        def wait(self, timeout: float | None = None) -> int:
+            self.wait_calls += 1
+            if self.wait_calls == 1:
+                raise subprocess.TimeoutExpired("c", 0.2)
+            if self.wait_calls == 2:
+                raise KeyboardInterrupt()
+            return self.returncode
+
+    monkeypatch.setattr(shell_mod.subprocess, "Popen", lambda *a, **k: InterruptedProc())
+    with pytest.raises(KeyboardInterrupt):
+        shell_mod._run_shell(
+            ["true"],
+            cwd=tmp_path,
+            output_file=tmp_path / "o.log",
+            timeout_s=0,
+            cancel=None,
+            env={},
+            kill_grace_s=0.5,
+        )
+    assert sent == [signal.SIGTERM, sigkill]
+
+
+def test_run_shell_grace_routing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Runaway output must skip the grace period; timeout must use it.
+    proc = FakeProc(wait_exc=subprocess.TimeoutExpired("c", 0.2))
+    monkeypatch.setattr(shell_mod.subprocess, "Popen", lambda *a, **k: proc)
+    graces: list[float] = []
+    monkeypatch.setattr(shell_mod, "_kill_tree", lambda p, *, grace_s=0.0: graces.append(grace_s))
+
+    monkeypatch.setattr(shell_mod, "_MAX_OUTPUT_BYTES", -1)
+    result = shell_mod._run_shell(
+        ["true"],
+        cwd=tmp_path,
+        output_file=tmp_path / "o.log",
+        timeout_s=5,
+        cancel=None,
+        env={},
+        kill_grace_s=0.5,
+    )
+    assert result.output_limit_exceeded
+    assert graces == [0.0]
+
+    graces.clear()
+    monkeypatch.setattr(shell_mod, "_MAX_OUTPUT_BYTES", 100 * 1024 * 1024)
+    proc2 = FakeProc(wait_exc=subprocess.TimeoutExpired("c", 0.2))
+    monkeypatch.setattr(shell_mod.subprocess, "Popen", lambda *a, **k: proc2)
+    result = shell_mod._run_shell(
+        ["true"],
+        cwd=tmp_path,
+        output_file=tmp_path / "o2.log",
+        timeout_s=0,
+        cancel=None,
+        env={},
+        kill_grace_s=0.5,
+    )
+    assert result.timed_out
+    assert graces == [0.5]
+
+    # Cancel takes the same graceful route as timeout.
+    graces.clear()
+    cancel = threading.Event()
+
+    class CancelProc(FakeProc):
+        def wait(self, timeout: float | None = None) -> int:
+            self.wait_calls += 1
+            if self.wait_calls == 1:
+                cancel.set()
+                raise subprocess.TimeoutExpired("c", 0.2)
+            return self.returncode
+
+    monkeypatch.setattr(shell_mod.subprocess, "Popen", lambda *a, **k: CancelProc())
+    result = shell_mod._run_shell(
+        ["true"],
+        cwd=tmp_path,
+        output_file=tmp_path / "o3.log",
+        timeout_s=5,
+        cancel=cancel,
+        env={},
+        kill_grace_s=0.5,
+    )
+    assert result.cancelled
+    assert graces == [0.5]

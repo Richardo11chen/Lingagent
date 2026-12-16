@@ -119,10 +119,10 @@
 - **克制的退出码语义**：只要 `exit_code != 0`，统一追加 `Command exited with code {exit_code}` 并标记 `is_error=True`，**绝不对 `grep` 返回 1 等做启发式特判**。
 - **整棵进程树清理**：
   - Windows：`CREATE_NEW_PROCESS_GROUP` 启动，超时或取消时调用 `taskkill /PID {pid} /T /F` 杀整棵进程树；
-  - POSIX：`start_new_session=True` 启动，超时或取消时调用 `os.killpg(pid, SIGKILL)`；
+  - POSIX：`start_new_session=True` 启动，超时或取消时先 `os.killpg(pid, SIGTERM)` 等待宽限期再补发 `SIGKILL` 收割整组（详见下方第二批加固）；
   - 统一每 `0.2s` 轮询 `proc.poll()` 检查超时与 `CancelToken`。
 - **直写落盘零 OOM + 居中截断**：子进程 `stdin=DEVNULL`，`stdout/stderr` 直接重定向写入 `ctx.next_output_path()`，结束后仅从磁盘读取首尾各最多 `2 MB` 并填入 `ToolResult.output_file`，再由 `ToolRegistry.dispatch()` 统一做 `truncate_middle()` 且不再二次落盘。
-- **动态描述与密钥脱敏**：按当前 OS 动态生成工具 `description`（含后台进程边界约束）；启动子进程前剔除 `api_key_env` 与常见 `*_API_KEY`；Windows 强制定位真实 Git Bash 并使用 `bash -c`（禁用 `-lc` 且防止命中 WSL `System32\bash.exe`）。
+- **动态描述与密钥脱敏**：按当前 OS 动态生成工具 `description`（含后台进程边界约束）；启动子进程前剔除 `api_key_env` 与常见 `*_API_KEY`，用户可经 TOML `redact_env_keys` 追加名单（见下方第二批加固）；Windows 强制定位真实 Git Bash 并使用 `bash -c`（禁用 `-lc` 且防止命中 WSL `System32\bash.exe`）。
 - **ShellBackend 的实现说明（2026-12-13）**：
   - `os_name` 取值为 `"windows"` 或 `"posix"`。找不到可用 shell 时抛出 `ShellBackendError`（继承 `LingAgentError`），在组装阶段就快速失败并附上安装指引；`LINGAGENT_BASH` 指向不存在的文件或 WSL bash 时同样立即报错。
   - 平台分支统一用 `os.name == "nt"` 判断，而不是传布尔参数：pyright 只识别这种平台守卫，否则双平台 CI 会对平台限定 API（如 `CREATE_NEW_PROCESS_GROUP`、`os.killpg`）报错。
@@ -132,12 +132,16 @@
 - **第一批加固（2026-12-14，issue #12）**：
   - 双平台注入 headless 环境变量并强制覆盖用户值：`GIT_TERMINAL_PROMPT=0`、`GCM_INTERACTIVE=never`、`PAGER=cat`、`GIT_PAGER=cat`、`NO_COLOR=1`、`TERM=dumb`。原因是 git/ssh/凭据管理器会绕过 `stdin=DEVNULL` 直接开 `/dev/tty` 或弹桌面认证框，分页器会等待按键；注入后这类命令立即报错而不是挂死到超时，模型可以自愈。
   - 预览清洗只作用于返回模型的文本：剥离 ANSI 转义序列（CSI / OSC / 双字符转义），被 `\r` 进度条覆写的行只保留最后一个非空片段，过滤残余 C0 控制字符与 DEL（保留 `\n` 和 `\t`）。磁盘上的完整日志逐字节保留，保证无损追踪。
-  - `PosixShellBackend` 在构造期校验 bash 存在且可执行（默认 `/bin/bash`，新增可选 `bash_path` 参数供显式指定，如 Alpine 的 `/usr/bin/bash`），缺失抛 `ShellBackendError` 并附安装指引，不再拖到首次执行才报 `FileNotFoundError`。`-lc` 登录 shell 形态保持不变，它的取舍属于第二批（见 issue #12）。
+  - `PosixShellBackend` 在构造期校验 bash 存在且可执行（默认 `/bin/bash`，新增可选 `bash_path` 参数供显式指定，如 Alpine 的 `/usr/bin/bash`），缺失抛 `ShellBackendError` 并附安装指引，不再拖到首次执行才报 `FileNotFoundError`。`-lc` 登录 shell 形态保持不变：POSIX 侧依赖登录 shell 加载用户 PATH 与自定义环境变量（桌面/GUI 启动场景不继承终端 PATH，nvm/pyenv 等依赖它），代价是 profile 副作用可能污染输出与工作目录，因此约定用户 profile 保持安静；与 Windows `bash -c` 的差异是有意取舍（第二批对齐结论，见 issue #12）。
 - **Review 修复与磁盘上限（2026-12-14，PR #17）**：
   - ANSI 正则按 ECMA-48 收紧：CSI 参数字节集扩为 `0x30–0x3F`（覆盖真彩色冒号写法 `38:2::r:g:b` 与私有前缀 `<=>`），Fe 双字符转义类明确排除 `[`（CSI）与 `]`（OSC），并覆盖字符集切换序列（如 `ESC ( B`）。
   - headless 名单补充 `SSH_ASKPASS_REQUIRE=never`（OpenSSH 8.4+），堵住 ssh 调 askpass 助手弹框的路径；注释措辞相应收敛。
   - **磁盘写上限**：轮询循环每 tick 检查输出文件大小，超过 100 MB（模块常量 `_MAX_OUTPUT_BYTES`）即杀进程树并置 `ShellRunResult.output_limit_exceeded`。这是独立新标志而非复用现有字段：复用 `cancelled` 会被 BashTool 转为 `CancelledError` 误杀整轮循环，复用 `timed_out` 会误导模型调大超时重试再写爆。`BashTool` 对该标志返回专门的自愈错误（报出已写字节数，建议管道接 head/tail 收窄输出）。检查优先级：取消 > 磁盘超限 > 超时。
   - **轮询查大小用 `os.fstat(out.fileno()).st_size`（第二轮 review）**：对已打开的写入句柄做 fstat，在 Windows NTFS 上获取正在写入文件的实时大小更可靠，省去每 0.2 秒一次的路径解析，输出文件被意外移走时也不会抛 `FileNotFoundError`。
+- **第二批加固（2026-12-16，issue #12）**：
+  - **POSIX 优雅终止**：超时/取消时先 `os.killpg(pid, SIGTERM)`，让被杀进程有机会执行收尾清理（`EXIT` trap、锁文件释放），等待宽限期（模块常量 `_KILL_GRACE_S = 2.0` 秒，`PosixShellBackend(grace_s=...)` 构造参数可覆盖，单测用短宽限秒过）后，无论主 bash 是否已退出都补发一次 `os.killpg(pid, SIGKILL)` 兜底收割。补发是必要的：进程组只要有成员存活就存在（kill(2)，POSIX.1-2024），忽略 `SIGTERM` 的孙进程在主 bash 先退出后仍留在组内；空组抛出的 `ProcessLookupError` 忽略。Windows 维持 `taskkill /T /F` 直杀（console 进程收不到不带 `/F` 的 taskkill，CTRL_BREAK 方案需实测后再评估），并在 bash 工具描述中诚实注明强杀时 `EXIT` trap 可能来不及执行。
+  - **失控输出不走宽限**：`output_limit_exceeded` 触发时直接 `SIGKILL`——宽限期内失控进程会继续狂写磁盘，与防写爆的初衷矛盾；仅 `timed_out`/`cancelled` 走优雅宽限。`KeyboardInterrupt` 等异常路径同样直杀：被打断的清理流程不应再等待宽限，杀完整组后异常照旧向上穿透。
+  - **脱敏名单可配置（内置保持保守）**：内置名单不变（`api_key_env` + `*_API_KEY` + `API_KEY`），因为脱敏意味着子进程失去该变量，把 `GITHUB_TOKEN`/`GH_TOKEN` 这类 agent 执行 `gh` 等命令需要的凭据塞进默认名单会直接弄坏这些命令。用户可经 `lingagent.toml` 的 `redact_env_keys = [...]` 追加（默认空，语义为内置之上的附加项而非替换）：校验为非空字符串列表（非 list、元素非 str、空白串均拒），经 `RuntimeConfig.redact_env_keys: tuple[str, ...]` 传入 `BashTool`，执行时与 `ctx.api_key_env` 取并集传给 `ShellBackend.run()`。这与 `api_key_env` 同属运行环境偏好而非 Profile 行为模式，`Profile`/`ToolContext` 零改动；不设环境变量覆盖（列表用 TOML 原生数组最清晰，且与现有仅 5 个模型连接 env 的范围保持一致）。
 - **Review 修复补记（2026-12-13，PR #3）**：
   - 轮询期间若发生 `KeyboardInterrupt` 等异常，先杀进程树再向上抛出，不允许子进程泄漏；taskkill 带 5 秒超时，失败降级 `proc.kill()`；杀树后的 `wait()` 也有 5 秒上限，超时再补一次 kill。
   - `bash_path=` 显式传入时同样做 `is_file()` 与 WSL 校验；bash.exe 可能位于 `<root>/bin` 或 `<root>/usr/bin`，`usr/bin` 按实际位置推导，避免拼出 `usr/usr/bin`。

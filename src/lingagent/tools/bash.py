@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from typing import Any
 
 from lingagent.core.protocols import ShellBackend, ToolContext
@@ -23,6 +24,8 @@ _WINDOWS_DESCRIPTION = (
     "Avoid detached background processes that outlive this call. To test a local service, "
     "start, probe and stop it within a single command, e.g. "
     "`server & PID=$!; trap 'kill $PID 2>/dev/null' EXIT; sleep 1; curl -s localhost:8000`. "
+    "On timeout or cancellation the whole process tree is force-killed, so EXIT traps "
+    "may not get a chance to run. "
     "Non-zero exit codes are reported as errors without special-casing (grep exit 1 included)."
 )
 
@@ -39,6 +42,7 @@ class BashTool:
         *,
         default_timeout_s: int = _DEFAULT_TIMEOUT_S,
         max_timeout_s: int | None = _DEFAULT_MAX_TIMEOUT_S,
+        redact_env_keys: Iterable[str] = (),
     ) -> None:
         default_timeout_s = require_int(default_timeout_s, "default_timeout_s", min_value=1)
         if max_timeout_s is not None:
@@ -52,6 +56,17 @@ class BashTool:
         self._backend = backend
         self._default_timeout_s = default_timeout_s
         self._max_timeout_s = max_timeout_s
+        # Public SDK entry: a bare str is an Iterable[str] of characters, which
+        # would silently shred the key into single letters and disable redaction.
+        if isinstance(redact_env_keys, (str, bytes)):
+            raise ValueError("redact_env_keys must be an iterable of strings, not a string")
+        keys: list[str] = []
+        for i, item in enumerate(redact_env_keys):
+            if not isinstance(item, str) or not item.strip():
+                raise ValueError(f"redact_env_keys[{i}] must be a non-empty string")
+            keys.append(item.strip())
+        # Additive on top of the built-in redaction list.
+        self._redact_env_keys = frozenset(keys)
         self.description = (
             _WINDOWS_DESCRIPTION if backend.os_name == "windows" else _POSIX_DESCRIPTION
         )
@@ -83,14 +98,16 @@ class BashTool:
                 is_error=True,
             )
         output_file = ctx.next_output_path()
-        redact = {ctx.api_key_env} if ctx.api_key_env else None
+        redact = set(self._redact_env_keys)
+        if ctx.api_key_env:
+            redact.add(ctx.api_key_env)
         result = self._backend.run(
             args["command"],
             cwd=ctx.workdir,
             output_file=output_file,
             timeout_s=timeout_s,
             cancel=ctx.cancel,
-            redact_env_keys=redact,
+            redact_env_keys=redact or None,
         )
         if result.cancelled:
             raise CancelledError("bash command cancelled")
