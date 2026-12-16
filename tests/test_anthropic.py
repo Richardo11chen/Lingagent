@@ -532,13 +532,12 @@ def test_default_base_url_and_timeout_match_spec() -> None:
 
     # Every other test overrides base_url; the spec-pinned defaults need their
     # own value-level assertions (request URL proves the /v1 path alignment too).
-    provider = AnthropicProvider(api_key="k", model="m", transport=httpx.MockTransport(handler))
-    try:
+    with AnthropicProvider(
+        api_key="k", model="m", transport=httpx.MockTransport(handler)
+    ) as provider:
         _chat(provider)
         assert str(seen[0].url) == "https://api.anthropic.com/v1/messages"
         assert provider._client.timeout == httpx.Timeout(120.0)
-    finally:
-        provider.close()
 
 
 def test_cancel_before_send_never_hits_network() -> None:

@@ -295,7 +295,9 @@ class AnthropicProvider:
                 elif dtype == "signature_delta" and rec["kind"] == "thinking":
                     sig = delta.get("signature")
                     if isinstance(sig, str):
-                        # signature_delta arrives in incremental fragments; accumulate.
+                        # The standard API sends the signature as a single fragment and
+                        # the official Python SDK replaces on each delta; += is equivalent
+                        # there and also tolerates proxies that split it into fragments.
                         rec["signature"] += sig
                 elif dtype == "input_json_delta" and rec["kind"] == "tool":
                     piece = delta.get("partial_json")
