@@ -237,18 +237,23 @@ def test_assistant_tool_calls_become_tool_use_blocks() -> None:
 
     provider = _provider(handler)
     tc = ToolCall(id="t1", name="bash", arguments={"command": "ls"})
+    tc2 = ToolCall(id="t2", name="noop", arguments={})
     messages = [
         Message(role="user", content="go"),
-        Message(role="assistant", content=None, tool_calls=[tc]),
+        Message(role="assistant", content=None, tool_calls=[tc, tc2]),
         Message(role="tool", content="done", tool_call_id="t1"),
+        Message(role="tool", content="", tool_call_id="t2"),
     ]
     _chat(provider, messages)
     converted = json.loads(seen[0].content)["messages"]
     assert converted[1]["content"] == [
-        {"type": "tool_use", "id": "t1", "name": "bash", "input": {"command": "ls"}}
+        {"type": "tool_use", "id": "t1", "name": "bash", "input": {"command": "ls"}},
+        {"type": "tool_use", "id": "t2", "name": "noop", "input": {}},
     ]
+    # An empty tool result gets the semantic placeholder, never an empty string.
     assert converted[2]["content"] == [
-        {"type": "tool_result", "tool_use_id": "t1", "content": "done"}
+        {"type": "tool_result", "tool_use_id": "t1", "content": "done"},
+        {"type": "tool_result", "tool_use_id": "t2", "content": "(no output)"},
     ]
 
 
@@ -516,6 +521,24 @@ def test_constructor_validation_fail_fast() -> None:
             _provider(handler, max_tokens=bad_max_tokens)
     with pytest.raises(ValueError, match="stream"):
         _provider(handler, stream="yes")
+
+
+def test_default_base_url_and_timeout_match_spec() -> None:
+    seen: list[httpx.Request] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        seen.append(req)
+        return _text_response("ok")
+
+    # Every other test overrides base_url; the spec-pinned defaults need their
+    # own value-level assertions (request URL proves the /v1 path alignment too).
+    provider = AnthropicProvider(api_key="k", model="m", transport=httpx.MockTransport(handler))
+    try:
+        _chat(provider)
+        assert str(seen[0].url) == "https://api.anthropic.com/v1/messages"
+        assert provider._client.timeout == httpx.Timeout(120.0)
+    finally:
+        provider.close()
 
 
 def test_cancel_before_send_never_hits_network() -> None:
@@ -1032,6 +1055,15 @@ def test_stream_error_event_remaining_branches() -> None:
         ("authentication_error", "bad key", AuthError, None),
         ("request_too_large", "huge", ContextOverflowError, None),
         ("invalid_request_error", "unexpected tool_use id", InvalidTranscriptError, None),
+        (
+            "invalid_request_error",
+            # Body without the position prefix: the keyword alone must classify it.
+            "`thinking` blocks in the latest assistant message cannot be modified.",
+            InvalidTranscriptError,
+            None,
+        ),
+        # Neither regex matches: generic invalid_request falls through non-retryable.
+        ("invalid_request_error", "something entirely different", ProviderRequestError, False),
         ("api_error", "internal", ProviderRequestError, True),
         ("weird_error", "unknown", ProviderRequestError, False),
     ]
@@ -1115,10 +1147,24 @@ def test_stream_event_line_fallback_when_payload_type_missing() -> None:
         _chat(provider)
 
 
-def test_sync_role_alternation_errors_trigger_invalid_transcript() -> None:
+def test_sync_transcript_error_corpus_classification() -> None:
+    # Wording corpus: official API errors page (Common validation errors) plus
+    # the role-alternation bodies reported in review. Position prefixes use dot
+    # notation (messages.1.content.0), never OpenAI-style brackets.
     messages = [
         "messages: roles must alternate between user and assistant",
         'first message must use the "user" role',
+        "messages.1.content.0: `thinking` or `redacted_thinking` blocks in the latest "
+        "assistant message cannot be modified. These blocks must remain as they were "
+        "in the original response.",
+        "messages.1.content.0: Invalid `signature` in `thinking` block. The block is "
+        "bound to a different conversation. Remove the block, or set "
+        '`thinking.block_binding.prefix_mismatch_behavior` to "drop_block".',
+        "This model does not support assistant message prefill. The conversation "
+        "must end with a user message.",
+        # Position-prefixed validation body with no known keyword: the dot-notation
+        # position alone must classify it (bracket notation would miss it).
+        "messages.1.content.0.text: Input should be a valid string",
     ]
     for message in messages:
         provider = _provider(
@@ -1132,6 +1178,18 @@ def test_sync_role_alternation_errors_trigger_invalid_transcript() -> None:
     )
     with pytest.raises(InvalidTranscriptError):
         _chat(provider)
+    # Capability/config 400s are not transcript corruption: rollback cannot fix them.
+    provider = _provider(
+        lambda req: _error_response(
+            400,
+            '"thinking.type.enabled" is not supported for this model.',
+            "invalid_request_error",
+        )
+    )
+    with pytest.raises(ProviderRequestError) as exc_info:
+        _chat(provider)
+    assert exc_info.value.retryable is False
+    assert not isinstance(exc_info.value, InvalidTranscriptError)
 
 
 def test_status_precedes_keyword_classification() -> None:
