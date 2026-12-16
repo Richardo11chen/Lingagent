@@ -74,9 +74,12 @@ def test_path_policy_traversal_and_whitelist(tmp_path: Path) -> None:
         policy.check_read("../outside.txt")
     assert isinstance(exc_info.value, PermissionError)
     assert isinstance(exc_info.value, LingAgentError)
+    # The model-facing message must identify the denied path, not just the type.
+    assert "../outside.txt" in str(exc_info.value)
 
-    with pytest.raises(PathAccessError):
+    with pytest.raises(PathAccessError) as exc_info:
         policy.check_write("../outside.txt")
+    assert "../outside.txt" in str(exc_info.value)
 
     # output_dir is readable, not writable
     out_log = output_dir / "cmd_0001.log"
@@ -449,6 +452,12 @@ def test_truncate_middle_full_path_hint_and_tiny_budget() -> None:
     result = truncate_middle(content, 500, full_path=full)
     assert len(result) <= 500
     assert full.as_posix() in result
+    # The full-path branch must keep the truthful omitted count too.
+    match = re.search(r"\n\n\[\.\.\. (\d+) characters truncated.*? \.\.\.\]\n\n", result, re.DOTALL)
+    assert match is not None
+    reported = int(match.group(1))
+    marker_len = match.end() - match.start()
+    assert reported == len(content) - (len(result) - marker_len)
 
     tiny = truncate_middle(content, 10, full_path=full)
     assert tiny == content[:7] + "..."
