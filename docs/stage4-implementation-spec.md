@@ -182,3 +182,52 @@ Wave 1 聚焦“薄组装工厂 + 流式输出与毫秒级取消 + `ContextStrat
 | **`/btw`** | `tui/` / `web/` + `Profile` + `AgentLoop` 多实例 | 截取主会话上下文快照注入**纯内存 `TranscriptStore`**，用独立 `AgentLoop` 跑多轮只读追问，对主上下文零写入；结论可按需 `append` 晋升回主对话 | 只读双保险：`Profile(enabled_tools=["read_file", ...], expose_transcript_path=False)` + `PathPolicy(allowed_write_roots=())`；**快照截取时若主线程正执行工具，必须回退到上一完整 Turn 边界或修补末尾孤儿 `tool_call`**（复用 [Stage 3](stage3-implementation-spec.md) 纯函数），防 API 400；真正不打断主任务的并行交互由异步/多线程 UI 承接 |
 | **`tui/` / `web/`（含桌面 App）** | `tui/`、`web/`（共享 `runtime.py`） | 基于 `runtime.py` 的 `create_runtime()` 共享配置与装配；`web/` 可通过本地 HTTP+SSE 承接事件流与 `ToolHook` 人工审批，天然适配浏览器或 Tauri 桌面壳 | 落地 `tui/`、Vertex 或 LiteLLM 扩展时，按需在 `pyproject.toml` 加回 `[project.optional-dependencies]`（`tui` / `vertex` / `litellm`）；`prompts/assisted.md` 等不绑定界面假定 |
 | **多模态 `read_file` 与更多 Provider** | `tools/fs.py`、`providers/gemini.py` 等 | 按需扩展图片缩放/多模态内容块，或新增 `gemini.py` / `vertex.py` / `litellm.py` | 涉及 `Message.content` 多段结构变更时须先评估向后兼容并同步更新 `ARCHITECTURE.md` |
+
+---
+
+## 8. Wave 2 契约：`/btw` 与 `/rewind`
+
+### 8.1 `/btw`：多轮只读旁路会话（PR 1：`feat/s4-btw`）
+
+1. **核心 API 与提示词资产**：
+   - `src/lingagent/runtime.py` 新增 `BtwSession`（Context Manager，通过 `src/lingagent/__init__.py` `__all__` 导出）及 `AgentRuntime.open_btw(*, on_event=None, max_turns=6, allow_read_file=True) -> BtwSession`。
+   - 新增内置提示词 `src/lingagent/prompts/btw.md`（由 `load_prompt("btw.md")` 加载）。
+2. **双保险只读与目录隔离**：
+   - `Profile(name="btw", prompt_name="btw.md", enabled_tools=["read_file"] 或 [], context_strategy="pass_through", expose_transcript_path=False, enable_status_line=False, max_turns=max_turns, allow_outside_workdir=False, bash_max_timeout_s=None)`；
+   - 独立只读 `PathPolicy(workdir=workdir, allowed_read_roots=(workdir, temp_output_dir, main_output_dir), allowed_write_roots=(), allowed_write_files=frozenset(), allow_outside_workdir=False)`，即使用户主会话启用了 `allow_outside_workdir=True`，旁路也绝不放行写入；同时允许读取主会话及旁路自身的截断输出日志目录。
+3. **线程安全快照截取与坏盘拒入**：
+   - 调用 `read_transcript_items(session_dir)`（直接原子读盘，**不消费**主 `FileTranscriptStore.sync_external_edits()` 状态）→ `find_safe_turn_boundaries(items)` 截断至 `items[:boundaries[-1]]` → `repair_orphan_tool_calls(...)` 修补历史孤儿。
+   - 若磁盘 `transcript.json` 损坏，直接上抛 `InvalidTranscriptError`（CLI 打印 `[btw error]` 并拒绝进入 `btw>`，**绝不静默以空历史启动**）。
+   - 使用 `InMemoryTranscriptStore`，复用 `apply_replacement(snapshot)` + `commit_good()` 预灌快照（不改动 `InMemoryTranscriptStore.__init__` 签名）。
+4. **生命周期与 `AgentLoop` 隔离**：
+   - `BtwSession` 内部创建独立 `AgentLoop(strategy=None, trace=None, ...)` 与独立 `TemporaryDirectory` 作为 `output_dir`，复用线程安全的主 `Provider`。
+   - `BtwSession.close()` 仅清理自身 `TemporaryDirectory`，**绝不调用 `provider.close()`**；关闭后再次调用 `ask()` 抛 `RuntimeError`。
+5. **CLI 多轮 `btw>` 子 REPL**：
+   - `/btw` 进入 `btw>` 提示符；`/btw <question>` 立即回答首问后停留在 `btw>` 支持连续追问（共享旁路内存历史、支持流式输出与运行中 `SIGINT` 中断单轮）。
+   - `/back`、`/done`、`/exit`、`/quit` 或 `Ctrl+D`（`EOFError`）仅退出 `btw>` 返回主会话 `lingagent>`；`btw>` 空闲态按 `Ctrl+C`（`KeyboardInterrupt`）输出 `Type /back or press Ctrl+D to return to main session.` 并停留在 `btw>`，**不触发**主 REPL 双 `Ctrl+C` 退出计时器。
+   - `btw>` 内置 `/status`（展示旁路轮数、快照长度、旁路累计用量）与 `/help`。主会话 `transcript.json`、`CallTrace`、`run_summary.json`、`total_usage` 全程零写入、零污染。
+
+### 8.2 `/rewind`：工作区 + 对话时间旅行（PR 2：`feat/s4-rewind`）
+
+1. **零互引模块边界（统一单数命名）**：
+   - `src/lingagent/tools/checkpoint.py`（`GitShadowStore`）：仅依赖标准库与 `core/`，严禁导入 `context/`；
+   - `src/lingagent/context/checkpoint.py`（`CheckpointRecord`、`CheckpointStore`）：仅依赖标准库、`core/` 与 `context/store.py`，严禁导入 `tools/`；
+   - `src/lingagent/core/agent.py` 新增极简向后兼容方法 `AgentLoop.replace_history(...)`；
+   - `src/lingagent/tools/registry.py` 在具体 `ToolContext` 上新增 `clear_file_states()`；
+   - `src/lingagent/runtime.py` 负责统一编排并暴露 `create_checkpoint()`、`list_checkpoints()`、`rewind(..., mode="both"|"chat"|"code")`，`src/lingagent/cli/main.py` 提供 `/rewind` REPL 命令与自动打点。
+2. **影子 Git 引擎不变量（P0/P1）**：
+   - **Unborn HEAD 兼容**：快照前先执行 `git rev-parse --verify HEAD`，无 HEAD 时跳过 `git read-tree HEAD`，首条 `git commit-tree` 不传 `-p`。
+   - **子目录启动隔离**：`git add -A -- <rel_workdir>` 与 `git diff-tree ... -- <rel_workdir>` 必须限定在 `<rel_workdir>` 内，并在恢复路径前二次校验 `is_relative_to(workdir)`，绝不触碰 `workdir` 之外的其他仓内目录。
+   - **临时索引不预建空文件**：`GIT_INDEX_FILE` 必须指向 `TemporaryDirectory` 内**尚未存在**的路径，由 Git 自行创建（禁止 `NamedTemporaryFile` 0 字节预建）。
+   - **安全检出与 `.gitignore` 保护**：使用 `git diff-tree -r --raw --no-renames -z <cur_tree> <target_tree> -- <rel_workdir>`：先删除目标树不存在（`D`）或类型变更（`T`）的旧路径并清理因此变空的子目录（绝不删 `workdir` 本身，绝不触碰未跟踪的 `.gitignore` 产物）；再用临时索引 `git read-tree <target_tree>` + `git checkout-index -f --stdin -z` 检出 `A`/`M`/`T` 路径（跳过 `160000` gitlink），保留权限位与符号链接，不修改未变文件 `mtime`。
+   - **私有 Ref 命名、子进程环境与降级**：ref 固定为 `refs/lingagent/checkpoints/<safe_name>-<hash8>`（`hash8 = sha256(resolved_session_dir)[:8]`，兼容 `--resume` 续链）；固定兜底 `GIT_AUTHOR_*`/`GIT_COMMITTER_*` 环境变量；Git 子进程设置超时（如 30s）；非 Git 目录优雅降级为纯对话检查点，`/rewind <id> --code` 遇无代码快照时给出清晰提示不抛未捕获异常。
+3. **回滚一致性与撤销保护**：
+   - `mode="both"` 严格**先执行 `git_store.restore()`**，磁盘恢复成功后再执行 `agent.replace_history()` 与 `tool_ctx.clear_file_states()`，防止代码失败而对话已回滚的状态撕裂；
+   - `restore()` 产生的 `pre-rewind` 快照连同当前对话一并登记入 `CheckpointStore`（如 `pre-rewind (before cp-XXXX)`），支持一键撤销回滚；
+   - `AgentLoop.replace_history(new_items, *, reason="rewind", meta=None)` 先用 `Message.from_dict()` 逐条校验 `new_items` 并经 `_safe_load_for_trace()` 采样 `before`，再顺序执行 `apply_replacement()`、`commit_good()`、重置 `_last_prompt_tokens = 0` 并调用 `trace.on_edit(reason, before, after, meta)`（`RunSummaryCollector` 仅统计 `kind == "external_edit"`，不会污染 `transcript_edits`）；
+   - CLI REPL 每轮用户输入前自动经 `read_transcript_items(session_dir)` 打点（不消费 `sync_external_edits()`），若当前磁盘损坏仅写 warning 并跳过自动打点，确保 `agent.run()` 自动回滚自愈链路不受阻。
+
+### Wave 2 验收测试清单
+
+- [x] **PR 1（`/btw`）**：多轮 `BtwSession` 上下文连续、不污染主 `transcript.json` / `CallTrace` / `run_summary.json`、`read_transcript_items` 不消费 `sync_external_edits()`、损坏 `transcript.json` 直接拒入、`PathPolicy` 严格只读且放行 `main_output_dir` 与 `temp_output_dir`、`close()` 不关闭共享 `Provider`、`btw>` 子 REPL 的 `/back` / `Ctrl+D` / 空闲 `Ctrl+C` / 运行中取消及真实 `OpenAIChatProvider(stream=True)` 接缝测试全通过。
+- [ ] **PR 2（`/rewind`）**：空仓 unborn HEAD、仓内子目录作用域隔离、权限/符号链接/文件目录类型切换还原、`.gitignore` 产物保留、非 Git 目录优雅降级、`mode="both|chat|code"` 顺序原子性与 `pre-rewind` 撤销回滚、坏盘下 `/rewind` 自救与自动打点放行、不污染 `RunSummary.transcript_edits` 等测试全通过。

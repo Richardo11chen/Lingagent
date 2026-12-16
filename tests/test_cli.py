@@ -2079,3 +2079,268 @@ def test_stage4_wave1_openai_streaming_seam_and_midstream_cancel(tmp_path: Path)
     assert code_c == 130
     assert out_c.getvalue() == "partial\n"
     assert "[cancelled]" in err_c.getvalue()
+
+
+# --- Stage 4 Wave 2: REPL /btw multi-turn sub-REPL ---
+
+
+def test_repl_btw_multiturn_commands_signals_and_zero_main_pollution(tmp_path: Path) -> None:
+    home, workdir = _make_home_and_work(tmp_path)
+    sess_dir = tmp_path / "btw-cli-sess"
+    trace_dir = tmp_path / "btw-cli-trace"
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content)
+        last_user = next(m["content"] for m in reversed(body["messages"]) if m["role"] == "user")
+        if last_user.startswith("Main one"):
+            return _ok_response(
+                {"role": "assistant", "content": "Main one done"},
+                usage={"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+            )
+        if last_user.startswith("Main two"):
+            assert not any("Side" in str(m.get("content", "")) for m in body["messages"])
+            return _ok_response(
+                {"role": "assistant", "content": "Main two done"},
+                usage={"prompt_tokens": 20, "completion_tokens": 5, "total_tokens": 25},
+            )
+        if last_user == "Side 1?":
+            return _ok_response(
+                {"role": "assistant", "content": "Side answer 1"},
+                usage={"prompt_tokens": 30, "completion_tokens": 7, "total_tokens": 37},
+            )
+        if last_user == "Side 2?":
+            return _ok_response(
+                {"role": "assistant", "content": "Side answer 2"},
+                usage={"prompt_tokens": 40, "completion_tokens": 8, "total_tokens": 48},
+            )
+        return _ok_response(
+            {"role": "assistant", "content": f"Side reply: {last_user}"},
+            usage={"prompt_tokens": 50, "completion_tokens": 6, "total_tokens": 56},
+        )
+
+    # First flow: /btw (no arg) -> Side 1? -> /help -> /status -> /unknown ->
+    # idle Ctrl+C twice within 1s (must stay in btw>) -> EOFError (exits btw> only) ->
+    # Main two -> /exit.
+    seen_prompts: list[str] = []
+    script: list[str | BaseException] = [
+        "/help",
+        "Main one",
+        "/btw",
+        "Side 1?",
+        "/help",
+        "/status",
+        "/unknown",
+        KeyboardInterrupt(),
+        KeyboardInterrupt(),
+        "Side 2?",
+        EOFError(),
+        "Main two",
+        "/exit",
+    ]
+
+    def scripted_input(prompt: str) -> str:
+        seen_prompts.append(prompt)
+        item = script.pop(0)
+        if isinstance(item, BaseException):
+            raise item
+        return item
+
+    out, err = io.StringIO(), io.StringIO()
+    times = iter([10.0, 10.1])
+    code = main(
+        [
+            "--workdir",
+            str(workdir),
+            "--session-dir",
+            str(sess_dir),
+            "--trace-dir",
+            str(trace_dir),
+            "--model",
+            "gpt-test",
+        ],
+        env={"OPENAI_API_KEY": "sk-test"},
+        home=home,
+        out=out,
+        err=err,
+        input_fn=scripted_input,
+        clock=lambda: next(times),
+        provider_registry=_mock_registry(handler),
+        shell_backend_factory=FakeShellBackend,
+    )
+    assert code == 0
+    assert seen_prompts.count("lingagent> ") == 5
+    assert seen_prompts.count("btw> ") == 8
+
+    out_text = out.getvalue()
+    err_text = err.getvalue()
+    assert "/btw [question]" in out_text
+    assert "Main one done" in out_text
+    assert "Side answer 1" in out_text
+    assert "Side answer 2" in out_text
+    assert "Main two done" in out_text
+    assert "Btw commands:" in out_text
+    assert "btw questions=1 | snapshot_messages=2 | tokens(prompt=30, completion=7" in out_text
+    assert err_text.count("Type /back or press Ctrl+D to return to main session.") == 2
+    assert "Press Ctrl+C again within 2s" not in err_text
+    assert "Unknown btw command: /unknown" in err_text
+    assert "[btw closed] questions=2 |" in err_text
+
+    transcript = json.loads((sess_dir / "transcript.json").read_text(encoding="utf-8"))["items"]
+    assert [m["content"] for m in transcript] == [
+        "Main one",
+        "Main one done",
+        "Main two",
+        "Main two done",
+    ]
+    summary = json.loads((trace_dir / "run_summary.json").read_text(encoding="utf-8"))
+    assert summary["turns"] == 2
+    assert summary["tokens"]["total_tokens"] == 40
+
+    # Second flow: /btw <initial question> runs immediately, keeps btw> open for follow-up,
+    # and /back returns cleanly to main REPL; corrupt transcript blocks /btw.
+    sess2 = tmp_path / "btw-cli-sess2"
+    trace2 = tmp_path / "btw-cli-trace2"
+    script2: list[str] = [
+        "/btw Initial side question?",
+        "Follow-up side?",
+        "/back",
+        "/exit",
+    ]
+    seen_prompts2: list[str] = []
+
+    def scripted_input2(prompt: str) -> str:
+        seen_prompts2.append(prompt)
+        return script2.pop(0)
+
+    out2, err2 = io.StringIO(), io.StringIO()
+    code2 = main(
+        [
+            "--workdir",
+            str(workdir),
+            "--session-dir",
+            str(sess2),
+            "--trace-dir",
+            str(trace2),
+            "--model",
+            "gpt-test",
+        ],
+        env={"OPENAI_API_KEY": "sk-test"},
+        home=home,
+        out=out2,
+        err=err2,
+        input_fn=scripted_input2,
+        provider_registry=_mock_registry(handler),
+        shell_backend_factory=FakeShellBackend,
+    )
+    assert code2 == 0
+    assert seen_prompts2 == ["lingagent> ", "btw> ", "btw> ", "lingagent> "]
+    assert "Side reply: Initial side question?" in out2.getvalue()
+    assert "Side reply: Follow-up side?" in out2.getvalue()
+    assert "[btw closed] questions=2 |" in err2.getvalue()
+
+    # Corrupt disk transcript refuses /btw without entering btw>.
+    atomic_write_bytes(sess2 / "transcript.json", b"{corrupt")
+    prompts3: list[str] = []
+    cmds3 = ["/btw", "/exit"]
+
+    def input3(prompt: str) -> str:
+        prompts3.append(prompt)
+        return cmds3.pop(0)
+
+    err3 = io.StringIO()
+    code3 = main(
+        [
+            "--workdir",
+            str(workdir),
+            "--resume",
+            str(sess2),
+            "--model",
+            "gpt-test",
+        ],
+        env={"OPENAI_API_KEY": "sk-test"},
+        home=home,
+        out=io.StringIO(),
+        err=err3,
+        input_fn=input3,
+        provider_registry=_mock_registry(handler),
+        shell_backend_factory=FakeShellBackend,
+    )
+    assert code3 == 0
+    assert prompts3 == ["lingagent> ", "lingagent> "]
+    assert "[btw error] InvalidTranscriptError:" in err3.getvalue()
+
+
+def test_repl_btw_running_sigint_stays_in_btw_subrepl(tmp_path: Path) -> None:
+    home, workdir = _make_home_and_work(tmp_path)
+    sess_dir = tmp_path / "btw-sigint-sess"
+    trace_dir = tmp_path / "btw-sigint-trace"
+
+    class CancelBtwStream(httpx.SyncByteStream):
+        def __iter__(self) -> Iterator[bytes]:
+            p1 = {"choices": [{"delta": {"role": "assistant", "content": "partial btw"}}]}
+            p2 = {"choices": [{"delta": {"content": " unreachable"}}]}
+            yield f"data: {json.dumps(p1)}\n\n".encode()
+            signal.raise_signal(signal.SIGINT)
+            yield f"data: {json.dumps(p2)}\n\n".encode()
+            yield b"data: [DONE]\n\n"
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content)
+        last_user = next(m["content"] for m in reversed(body["messages"]) if m["role"] == "user")
+        if last_user.startswith("Main setup"):
+            return _ok_response(
+                {"role": "assistant", "content": "Main ok"},
+                usage={"prompt_tokens": 10, "completion_tokens": 3, "total_tokens": 13},
+            )
+        if last_user == "Interrupt this":
+            return httpx.Response(
+                200,
+                headers={"Content-Type": "text/event-stream"},
+                stream=CancelBtwStream(),
+            )
+        return _ok_response(
+            {"role": "assistant", "content": "Side continued"},
+            usage={"prompt_tokens": 20, "completion_tokens": 4, "total_tokens": 24},
+        )
+
+    prompts: list[str] = []
+    script = ["Main setup", "/btw", "Interrupt this", "Continue side?", "/back", "/exit"]
+
+    def scripted_input(prompt: str) -> str:
+        prompts.append(prompt)
+        return script.pop(0)
+
+    out, err = io.StringIO(), io.StringIO()
+    code = main(
+        [
+            "--workdir",
+            str(workdir),
+            "--session-dir",
+            str(sess_dir),
+            "--trace-dir",
+            str(trace_dir),
+            "--model",
+            "gpt-stream",
+        ],
+        env={"OPENAI_API_KEY": "sk-test"},
+        home=home,
+        out=out,
+        err=err,
+        input_fn=scripted_input,
+        provider_registry=_mock_registry(handler),
+        shell_backend_factory=FakeShellBackend,
+    )
+    assert code == 0
+    assert prompts == [
+        "lingagent> ",
+        "lingagent> ",
+        "btw> ",
+        "btw> ",
+        "btw> ",
+        "lingagent> ",
+    ]
+    assert "partial btw\n" in out.getvalue()
+    assert "Side continued\n" in out.getvalue()
+    assert "[cancelling current run...]" in err.getvalue()
+    assert "[cancelled]" in err.getvalue()
+    assert "[btw closed] questions=2 |" in err.getvalue()

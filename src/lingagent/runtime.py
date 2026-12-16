@@ -8,6 +8,8 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 import os
 from pathlib import Path
+import tempfile
+import threading
 import tomllib
 from typing import Any
 from uuid import uuid4
@@ -16,15 +18,20 @@ from lingagent.context import (
     ContextStrategyRegistry,
     FileTranscriptStore,
     default_context_strategy_registry,
+    find_safe_turn_boundaries,
+    read_transcript_items,
+    repair_orphan_tool_calls,
 )
-from lingagent.core.agent import AgentLoop
+from lingagent.core.agent import AgentLoop, InMemoryTranscriptStore
 from lingagent.core.io import PathPolicy, paths_overlap, resolve_path
-from lingagent.core.protocols import ShellBackend, Tool, ToolHook
+from lingagent.core.protocols import Provider, ShellBackend, Tool, ToolHook
 from lingagent.core.types import (
     MIN_TOOL_OUTPUT_MAX_CHARS,
     AgentEvent,
+    AgentRunResult,
     LingAgentError,
     Profile,
+    Usage,
     require_finite_float,
     require_int,
 )
@@ -44,6 +51,7 @@ from lingagent.trace import CallTrace, CompositeTraceSink, RunSummaryCollector
 
 __all__ = [
     "AgentRuntime",
+    "BtwSession",
     "ConfigError",
     "RuntimeConfig",
     "create_runtime",
@@ -106,6 +114,7 @@ _STRING_CONFIG_KEYS: tuple[str, ...] = (
     "context_strategy",
 )
 _DEFAULT_BASH_TIMEOUT_S = 120
+_DEFAULT_BTW_MAX_TURNS = 6
 
 
 class ConfigError(LingAgentError):
@@ -136,6 +145,94 @@ class RuntimeConfig:
     context_strategy: str | None = None
 
 
+class BtwSession:
+    """Isolated multi-turn read-only side session anchored to a main-session snapshot."""
+
+    def __init__(
+        self,
+        *,
+        agent: AgentLoop,
+        temp_dir: tempfile.TemporaryDirectory[str],
+        output_dir: Path,
+        policy: PathPolicy,
+        snapshot_length: int,
+    ) -> None:
+        self._agent = agent
+        self._temp_dir = temp_dir
+        self._output_dir = output_dir
+        self._policy = policy
+        self._snapshot_length = snapshot_length
+        self._question_count = 0
+        self._closed = False
+
+    @property
+    def agent(self) -> AgentLoop:
+        """Isolated AgentLoop backing this side session."""
+        return self._agent
+
+    @property
+    def policy(self) -> PathPolicy:
+        """Strict read-only PathPolicy used by this side session."""
+        return self._policy
+
+    @property
+    def output_dir(self) -> Path:
+        """Temporary output directory used for spilled tool outputs during /btw."""
+        return self._output_dir
+
+    @property
+    def snapshot_length(self) -> int:
+        """Number of messages seeded from the main-session snapshot."""
+        return self._snapshot_length
+
+    @property
+    def question_count(self) -> int:
+        """Number of user questions completed or attempted on this side session."""
+        return self._question_count
+
+    @property
+    def total_usage(self) -> Usage:
+        """Cumulative token usage across turns in this side session."""
+        return self._agent.total_usage
+
+    @property
+    def is_closed(self) -> bool:
+        """Whether this side session has been closed and its temp directory removed."""
+        return self._closed
+
+    def ask(
+        self,
+        question: str,
+        *,
+        cancel: threading.Event | None = None,
+    ) -> AgentRunResult:
+        """Run one side question against the isolated in-memory transcript."""
+        if self._closed:
+            raise RuntimeError("BtwSession is closed.")
+        if not isinstance(question, str) or not question.strip():
+            raise ValueError("Question must be a non-empty string.")
+        result = self._agent.run(question, cancel=cancel)
+        self._question_count += 1
+        return result
+
+    def history(self) -> list[dict[str, Any]]:
+        """Return a deep copy of the side-session transcript items."""
+        return self._agent.store.load()
+
+    def close(self) -> None:
+        """Clean up temporary output directory without closing the shared Provider."""
+        if self._closed:
+            return
+        self._closed = True
+        self._temp_dir.cleanup()
+
+    def __enter__(self) -> BtwSession:
+        return self
+
+    def __exit__(self, *exc_info: object) -> None:
+        self.close()
+
+
 @dataclass
 class AgentRuntime:
     """Context-managed bundle of assembled session dependencies."""
@@ -147,6 +244,95 @@ class AgentRuntime:
     profile: Profile
     policy: PathPolicy
     _stack: contextlib.ExitStack = field(repr=False)
+    _provider: Provider | None = field(default=None, repr=False)
+    _workdir: Path | None = field(default=None, repr=False)
+    _api_key_env: str | None = field(default=None, repr=False)
+    _context_window: int | None = field(default=None, repr=False)
+
+    def open_btw(
+        self,
+        *,
+        on_event: Callable[[AgentEvent], None] | None = None,
+        max_turns: int = _DEFAULT_BTW_MAX_TURNS,
+        allow_read_file: bool = True,
+    ) -> BtwSession:
+        """Open a multi-turn read-only /btw side session from a safe disk snapshot."""
+        eff_max_turns = require_int(max_turns, "max_turns", min_value=1)
+        if not isinstance(allow_read_file, bool):
+            raise ValueError(
+                f"allow_read_file must be a bool, got {type(allow_read_file).__name__}."
+            )
+        if self._provider is None:
+            raise RuntimeError("AgentRuntime does not hold a provider for /btw sessions.")
+
+        # Read atomically from disk without consuming FileTranscriptStore sync state;
+        # corrupt transcripts fail fast rather than silently seeding an empty session.
+        raw_items = read_transcript_items(self.session_dir)
+        boundaries = find_safe_turn_boundaries(raw_items)
+        safe_items = raw_items[: boundaries[-1]]
+        snapshot, _ = repair_orphan_tool_calls(safe_items)
+
+        temp_dir = tempfile.TemporaryDirectory(prefix="lingagent-btw-")
+        try:
+            btw_output_dir = Path(temp_dir.name).resolve(strict=False)
+            workdir = (self._workdir if self._workdir is not None else self.policy.workdir).resolve(
+                strict=False
+            )
+            main_output_dir = self.output_dir.resolve(strict=False)
+            btw_policy = PathPolicy(
+                workdir=workdir,
+                allowed_read_roots=(workdir, btw_output_dir, main_output_dir),
+                allowed_write_roots=(),
+                allowed_write_files=frozenset(),
+                allow_outside_workdir=False,
+            )
+            enabled_tools = ["read_file"] if allow_read_file else []
+            btw_profile = Profile(
+                name="btw",
+                prompt_name="btw.md",
+                enabled_tools=enabled_tools,
+                context_strategy="pass_through",
+                expose_transcript_path=False,
+                enable_status_line=False,
+                max_turns=eff_max_turns,
+                tool_output_max_chars=self.profile.tool_output_max_chars,
+                allow_outside_workdir=False,
+                bash_max_timeout_s=None,
+            )
+            btw_tools = ToolRegistry([ReadFileTool()] if allow_read_file else ())
+            btw_tool_ctx = ToolContext(
+                workdir=workdir,
+                policy=btw_policy,
+                output_dir=btw_output_dir,
+                api_key_env=self._api_key_env,
+                tool_output_max_chars=btw_profile.tool_output_max_chars,
+            )
+            store = InMemoryTranscriptStore()
+            store.apply_replacement(snapshot)
+            store.commit_good()
+            system_prompt = load_prompt(btw_profile.prompt_name)
+            btw_agent = AgentLoop(
+                provider=self._provider,
+                tools=btw_tools,
+                tool_ctx=btw_tool_ctx,
+                profile=btw_profile,
+                system_prompt=system_prompt,
+                store=store,
+                strategy=None,
+                trace=None,
+                on_event=on_event,
+                context_window=self._context_window,
+            )
+            return BtwSession(
+                agent=btw_agent,
+                temp_dir=temp_dir,
+                output_dir=btw_output_dir,
+                policy=btw_policy,
+                snapshot_length=len(snapshot),
+            )
+        except BaseException:
+            temp_dir.cleanup()
+            raise
 
     def close(self) -> None:
         """Release resources registered during runtime assembly (e.g. HTTP pools)."""
@@ -703,4 +889,8 @@ def create_runtime(
         profile=profile,
         policy=policy,
         _stack=stack,
+        _provider=provider,
+        _workdir=workdir,
+        _api_key_env=config.api_key_env,
+        _context_window=config.context_window,
     )

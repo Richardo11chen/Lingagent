@@ -36,6 +36,7 @@ from lingagent.core.types import (
 )
 from lingagent.providers import ProviderRegistry, default_provider_registry
 from lingagent.runtime import (
+    AgentRuntime,
     ConfigError,
     RuntimeConfig,
     create_runtime,
@@ -367,8 +368,11 @@ class _EventRenderer:
             self._flush_stdout_newline()
 
 
-def _run_with_sigint_cancel(agent: AgentLoop, prompt: str, err: TextIO) -> AgentRunResult:
-    """Run AgentLoop turning SIGINT on the main thread into CancelToken.set()."""
+def _run_cancellable_with_sigint(
+    run_fn: Callable[[threading.Event], AgentRunResult],
+    err: TextIO,
+) -> AgentRunResult:
+    """Run an interruptible operation turning SIGINT on the main thread into cancel.set()."""
     cancel = threading.Event()
     is_main = threading.current_thread() is threading.main_thread()
     installed = False
@@ -392,10 +396,15 @@ def _run_with_sigint_cancel(agent: AgentLoop, prompt: str, err: TextIO) -> Agent
         installed = True
 
     try:
-        return agent.run(prompt, cancel=cancel)
+        return run_fn(cancel)
     finally:
         if installed and prev_handler is not None:
             signal.signal(signal.SIGINT, prev_handler)
+
+
+def _run_with_sigint_cancel(agent: AgentLoop, prompt: str, err: TextIO) -> AgentRunResult:
+    """Run AgentLoop turning SIGINT on the main thread into CancelToken.set()."""
+    return _run_cancellable_with_sigint(lambda cancel: agent.run(prompt, cancel=cancel), err)
 
 
 def _exit_code_for_run(result: AgentRunResult) -> int:
@@ -480,6 +489,91 @@ def _summarize_fork_boundary(items: Sequence[dict[str, Any]], cut_idx: int) -> s
     return f"after #{cut_idx - 1} ({role}): {snippet}"
 
 
+def _run_btw_repl(
+    *,
+    runtime: AgentRuntime,
+    config: CLIConfig,
+    initial_question: str,
+    out: TextIO,
+    err: TextIO,
+    input_fn: Callable[[str], str],
+) -> None:
+    """Run an interactive read-only multi-turn /btw side session and return to main REPL."""
+    btw_renderer = _EventRenderer(out, err, show_thinking=config.show_thinking)
+    try:
+        btw_cm = runtime.open_btw(on_event=btw_renderer)
+    except (LingAgentError, ValueError, OSError) as exc:
+        err.write(f"[btw error] {type(exc).__name__}: {exc}\n")
+        err.flush()
+        return
+
+    with btw_cm as btw:
+        err.write(
+            "[btw] Read-only side session (main context untouched). "
+            "Type /back or press Ctrl+D to return.\n"
+        )
+        err.flush()
+
+        def _ask_one(question: str) -> None:
+            result = _run_cancellable_with_sigint(
+                lambda cancel: btw.ask(question, cancel=cancel),
+                err,
+            )
+            _print_run_result(result, out, err, renderer=btw_renderer)
+
+        if initial_question:
+            _ask_one(initial_question)
+
+        while True:
+            try:
+                raw = input_fn("btw> ")
+            except EOFError:
+                out.write("\n")
+                out.flush()
+                break
+            except KeyboardInterrupt:
+                err.write("\nType /back or press Ctrl+D to return to main session.\n")
+                err.flush()
+                continue
+
+            line = raw.strip()
+            if not line:
+                continue
+            if line.startswith("/"):
+                cmd = line.split(None, 1)[0].lower()
+                if cmd in ("/back", "/done", "/exit", "/quit"):
+                    break
+                if cmd == "/help":
+                    out.write(
+                        "Btw commands:\n"
+                        "  /status                    "
+                        "Show side-session usage and snapshot size\n"
+                        "  /back                      "
+                        "Return to main session (also /done, /exit, or Ctrl+D)\n"
+                        "  /help                      Show this help\n"
+                    )
+                    out.flush()
+                    continue
+                if cmd == "/status":
+                    out.write(
+                        f"btw questions={btw.question_count} | "
+                        f"snapshot_messages={btw.snapshot_length} | "
+                        f"{_format_usage_line(btw.total_usage)}\n"
+                    )
+                    out.flush()
+                    continue
+                err.write(f"Unknown btw command: {cmd}. Type /help or /back.\n")
+                err.flush()
+                continue
+
+            _ask_one(line)
+
+        err.write(
+            f"[btw closed] questions={btw.question_count} | {_format_usage_line(btw.total_usage)}\n"
+        )
+        err.flush()
+
+
 def _handle_slash_command(
     line: str,
     *,
@@ -490,6 +584,8 @@ def _handle_slash_command(
     session_dir: Path | None = None,
     trace_dir: Path | None = None,
     home: Path | None = None,
+    runtime: AgentRuntime | None = None,
+    input_fn: Callable[[str], str] = input,
 ) -> bool | None:
     """Handle a REPL slash command; return int-like quit bool (True=exit) or None if not a cmd."""
     if not line.startswith("/"):
@@ -503,6 +599,7 @@ def _handle_slash_command(
     if cmd == "/help":
         out.write(
             "Commands:\n"
+            "  /btw [question]            Open read-only multi-turn side session\n"
             "  /compact [focus]           Compact conversation context\n"
             "  /clone [target_dir]        Clone current session into a new session dir\n"
             "  /fork [idx] [target_dir]   List safe fork points or fork at cut_index\n"
@@ -621,6 +718,20 @@ def _handle_slash_command(
         )
         out.flush()
         return False
+    if cmd == "/btw":
+        if runtime is None:
+            err.write("[btw error] runtime is not available.\n")
+            err.flush()
+            return False
+        _run_btw_repl(
+            runtime=runtime,
+            config=config,
+            initial_question=arg,
+            out=out,
+            err=err,
+            input_fn=input_fn,
+        )
+        return False
 
     err.write(f"Unknown command: {cmd}. Type /help for available commands.\n")
     err.flush()
@@ -639,6 +750,7 @@ def _run_repl(
     renderer: _EventRenderer,
     input_fn: Callable[[str], str],
     clock: Callable[[], float],
+    runtime: AgentRuntime | None = None,
 ) -> int:
     out.write(
         f"lingagent ({config.profile} | {config.provider}:{config.model}) in {config.workdir}\n"
@@ -682,6 +794,8 @@ def _run_repl(
             session_dir=session_dir,
             trace_dir=trace_dir,
             home=home,
+            runtime=runtime,
+            input_fn=input_fn,
         )
         if cmd_action is True:
             return 0
@@ -746,6 +860,7 @@ def main(
                 renderer=renderer,
                 input_fn=input_fn,
                 clock=clock,
+                runtime=runtime,
             )
     except SystemExit as exc:
         code = exc.code
