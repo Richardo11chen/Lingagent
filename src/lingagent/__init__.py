@@ -70,6 +70,7 @@ from lingagent.providers import (
 )
 from lingagent.runtime import (
     AgentRuntime,
+    BtwSession,
     ConfigError,
     RuntimeConfig,
     create_runtime,
@@ -109,6 +110,7 @@ __all__ = [
     "AuthError",
     "BashTool",
     "BatchThresholdStrategy",
+    "BtwSession",
     "CallTrace",
     "CancelledError",
     "CompactionResult",

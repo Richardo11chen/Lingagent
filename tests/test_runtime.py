@@ -62,6 +62,7 @@ def test_runtime_public_exports_and_toml_validation(tmp_path: Path) -> None:
     for sym in (
         "AgentRuntime",
         "AnthropicProvider",
+        "BtwSession",
         "ConfigError",
         "ContextStrategyRegistry",
         "RuntimeConfig",
@@ -72,6 +73,7 @@ def test_runtime_public_exports_and_toml_validation(tmp_path: Path) -> None:
     ):
         assert sym in lingagent.__all__
         assert hasattr(lingagent, sym)
+    assert lingagent.__all__[2:] == sorted(lingagent.__all__[2:])
 
     toml_ok = tmp_path / "good.toml"
     toml_ok.write_text(

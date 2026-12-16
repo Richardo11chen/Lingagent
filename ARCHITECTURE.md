@@ -75,7 +75,8 @@ lingagent/
 │   │   └── summary.py              # [S3] run_summary.json 实验成绩单
 │   ├── prompts/                    # 内置资产（importlib.resources.files() 读取）
 │   │   ├── assisted.md             # [S2] 中级模型提示词
-│   │   └── freehand.md             # [S3] 前沿模型 ~200 词提示词
+│   │   ├── freehand.md             # [S3] 前沿模型 ~200 词提示词
+│   │   └── btw.md                  # [S4] /btw 只读旁路提示词
 │   ├── runtime.py                  # [S4] 零 I/O 薄组装工厂（配置加载 + RuntimeConfig + create_runtime）
 │   └── cli/
 │       └── main.py                 # [S2] Composition Root（组装注入 + CLI 入口）
