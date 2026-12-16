@@ -125,8 +125,17 @@ def truncate_middle(content: str, max_chars: int, *, full_path: Path | None = No
     return content[:head] + marker + tail_text
 
 
-def _overlaps(a: Path, b: Path) -> bool:
-    return a.is_relative_to(b) or b.is_relative_to(a)
+def paths_overlap(a: Path, b: Path) -> bool:
+    """Return True if two paths are equal or one is nested inside the other.
+
+    Both paths are normalized via ``Path.resolve(strict=False)`` relative to the
+    current working directory. Callers comparing paths relative to a custom base
+    directory (such as ``workdir`` or a sessions root) should resolve them first
+    with ``resolve_path()``.
+    """
+    ra = a.resolve(strict=False)
+    rb = b.resolve(strict=False)
+    return ra.is_relative_to(rb) or rb.is_relative_to(ra)
 
 
 @dataclass(frozen=True)
@@ -185,7 +194,7 @@ class PathPolicy:
 
         if output_dir is not None:
             resolved_output = resolve_path(output_dir, resolved_workdir)
-            if _overlaps(resolved_output, resolved_workdir):
+            if paths_overlap(resolved_output, resolved_workdir):
                 raise ValueError(
                     f"output_dir ({resolved_output}) must not overlap with "
                     f"workdir ({resolved_workdir})."
@@ -194,7 +203,7 @@ class PathPolicy:
 
         if session_dir is not None:
             resolved_session = resolve_path(session_dir, resolved_workdir)
-            if _overlaps(resolved_session, resolved_workdir):
+            if paths_overlap(resolved_session, resolved_workdir):
                 raise ValueError(
                     f"session_dir ({resolved_session}) must not overlap with "
                     f"workdir ({resolved_workdir})."
@@ -209,7 +218,7 @@ class PathPolicy:
                     f"session_dir ({resolved_session})."
                 )
             state_dir = (resolved_session / ".state").resolve(strict=False)
-            if _overlaps(resolved_output, state_dir):
+            if paths_overlap(resolved_output, state_dir):
                 raise ValueError(
                     f"output_dir ({resolved_output}) must not overlap with "
                     f"session state dir ({state_dir})."
