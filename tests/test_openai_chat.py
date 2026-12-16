@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from datetime import UTC, datetime, timedelta
 from email.utils import format_datetime
 import json
@@ -25,6 +25,7 @@ from lingagent.core.types import (
     Profile,
     ProviderRequestError,
     RateLimitError,
+    StreamDelta,
 )
 from lingagent.providers import (
     OpenAIChatProvider,
@@ -536,3 +537,418 @@ def test_agent_loop_with_real_provider(tmp_path: Path) -> None:
     assert result.final_text == "All done."
     assert result.usage.total_tokens == 15
     provider.close()
+
+
+# --- SSE streaming & cancel ---
+
+
+def _sse_bytes(events: list[dict[str, Any] | str]) -> bytes:
+    lines: list[str] = []
+    for item in events:
+        if isinstance(item, str):
+            lines.append(item)
+        else:
+            lines.append(f"data: {json.dumps(item)}")
+        lines.append("")
+    return ("\n".join(lines) + "\n").encode("utf-8")
+
+
+class _ChunkByteStream(httpx.SyncByteStream):
+    def __init__(self, chunks: list[bytes], on_yield: Callable[[int], None] | None = None) -> None:
+        self._chunks = chunks
+        self._on_yield = on_yield
+
+    def __iter__(self) -> Iterator[bytes]:
+        for idx, chunk in enumerate(self._chunks):
+            yield chunk
+            if self._on_yield is not None:
+                self._on_yield(idx)
+
+
+def test_stream_constructor_validation_and_sync_default_ignores_on_delta() -> None:
+    def ok_handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content)
+        assert "stream" not in body
+        return _ok_response({"role": "assistant", "content": "sync reply"})
+
+    for bad in (1, 0, "true", None):
+        with pytest.raises(ValueError, match="stream must be a bool"):
+            _provider(ok_handler, stream=bad)
+
+    p = _provider(ok_handler)
+    assert p.stream is False
+    deltas: list[StreamDelta] = []
+    res = p.chat("sys", [Message(role="user", content="hi")], [], on_delta=deltas.append)
+    assert res.message.content == "sync reply"
+    assert deltas == []
+    p.close()
+
+
+def test_streaming_text_thinking_wire_and_compact_raw_response() -> None:
+    wire_bodies: list[dict[str, Any]] = []
+    seen_requests: list[dict[str, Any]] = []
+
+    sse = _sse_bytes(
+        [
+            ": keep-alive comment",
+            {
+                "id": "chatcmpl-1",
+                "model": "gpt-stream",
+                "choices": [{"delta": {"role": "assistant", "content": ""}}],
+            },
+            {
+                "id": "chatcmpl-1",
+                "model": "gpt-stream",
+                "choices": [{"delta": {"reasoning_content": "step 1"}}],
+            },
+            {
+                "id": "chatcmpl-1",
+                "model": "gpt-stream",
+                "choices": [{"delta": {"reasoning": " step 2"}}],
+            },
+            {"id": "chatcmpl-1", "model": "gpt-stream", "choices": [{"delta": {"content": "Hel"}}]},
+            {
+                "id": "chatcmpl-1",
+                "model": "gpt-stream",
+                "choices": [{"delta": {"content": "lo!"}, "finish_reason": "stop"}],
+            },
+            {
+                "id": "chatcmpl-1",
+                "model": "gpt-stream",
+                "choices": [],
+                "usage": {
+                    "prompt_tokens": 50,
+                    "completion_tokens": 12,
+                    "total_tokens": 62,
+                    "prompt_tokens_details": {"cached_tokens": 20},
+                },
+            },
+            "data: [DONE]",
+        ]
+    )
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        seen_requests.append(json.loads(req.content))
+        return httpx.Response(200, headers={"Content-Type": "text/event-stream"}, content=sse)
+
+    p = _provider(handler, stream=True, vendor="deepseek")
+    assert p.stream is True
+    deltas: list[StreamDelta] = []
+    res = p.chat(
+        "sys",
+        [Message(role="user", content="hi")],
+        [],
+        on_wire_request=lambda body, key: wire_bodies.append(body),
+        on_delta=deltas.append,
+    )
+    p.close()
+
+    assert seen_requests[0]["stream"] is True
+    assert seen_requests[0]["stream_options"] == {"include_usage": True}
+    assert wire_bodies[0]["stream"] is True
+    assert [(d.kind, d.text) for d in deltas] == [
+        ("thinking", "step 1"),
+        ("thinking", " step 2"),
+        ("text", "Hel"),
+        ("text", "lo!"),
+    ]
+    assert res.message.content == "Hello!"
+    assert res.message.raw_extra["_vendor"] == "deepseek"
+    assert res.message.raw_extra["reasoning_content"] == "step 1"
+    assert res.message.raw_extra["reasoning"] == " step 2"
+    assert res.message.to_dict(vendor="deepseek")["reasoning_content"] == "step 1"
+    assert "reasoning_content" not in res.message.to_dict(vendor="openai")
+    assert res.finish_reason == "stop"
+    assert res.model == "gpt-stream"
+    assert res.usage.prompt_tokens == 50
+    assert res.usage.cached_tokens == 20
+    assert res.raw_response == {
+        "stream": True,
+        "id": "chatcmpl-1",
+        "model": "gpt-stream",
+        "finish_reason": "stop",
+        "usage": {
+            "prompt_tokens": 50,
+            "completion_tokens": 12,
+            "total_tokens": 62,
+            "prompt_tokens_details": {"cached_tokens": 20},
+        },
+    }
+
+
+def test_streaming_multi_index_tool_calls_parse_error_and_missing_usage() -> None:
+    sse = _sse_bytes(
+        [
+            {
+                "choices": [
+                    {
+                        "delta": {
+                            "role": "assistant",
+                            "tool_calls": [
+                                {
+                                    "index": 0,
+                                    "id": "call_0",
+                                    "function": {"name": "noop", "arguments": ""},
+                                },
+                                {
+                                    "index": 1,
+                                    "id": "call_1",
+                                    "function": {"name": "read_file", "arguments": '{"path": '},
+                                },
+                            ],
+                        }
+                    }
+                ]
+            },
+            {
+                "choices": [
+                    {
+                        "delta": {
+                            "tool_calls": [
+                                {"index": 1, "function": {"arguments": '"a.txt"}'}},
+                                {
+                                    "index": 2,
+                                    "id": "call_2",
+                                    "function": {"name": "bash", "arguments": "{bad"},
+                                },
+                                {
+                                    "index": 3,
+                                    "id": "call_3",
+                                    "function": {"name": "edit_file", "arguments": "[1, 2]"},
+                                },
+                            ]
+                        },
+                        "finish_reason": "tool_calls",
+                    }
+                ]
+            },
+            "data: [DONE]",
+        ]
+    )
+    p = _provider(
+        lambda req: httpx.Response(200, headers={"Content-Type": "text/event-stream"}, content=sse),
+        stream=True,
+    )
+    deltas: list[StreamDelta] = []
+    res = p.chat("sys", [Message(role="user", content="go")], [], on_delta=deltas.append)
+    p.close()
+
+    assert res.message.content is None
+    assert res.finish_reason == "tool_calls"
+    assert res.usage.total_tokens == 0
+    calls = res.message.tool_calls
+    assert calls is not None and len(calls) == 4
+    assert [c.id for c in calls] == ["call_0", "call_1", "call_2", "call_3"]
+    assert calls[0].arguments == {} and calls[0].parse_error is None
+    assert calls[1].arguments == {"path": "a.txt"} and calls[1].parse_error is None
+    assert calls[2].raw_arguments == "{bad" and calls[2].parse_error is not None
+    assert calls[3].raw_arguments == "[1, 2]" and calls[3].parse_error is not None
+    starts = [d for d in deltas if d.kind == "tool_call_start"]
+    assert [(s.tool_call_id, s.tool_name) for s in starts] == [
+        ("call_0", "noop"),
+        ("call_1", "read_file"),
+        ("call_2", "bash"),
+        ("call_3", "edit_file"),
+    ]
+    args_deltas = [d for d in deltas if d.kind == "tool_call_args"]
+    assert [(a.tool_call_id, a.text) for a in args_deltas] == [
+        ("call_1", '{"path": '),
+        ("call_1", '"a.txt"}'),
+        ("call_2", "{bad"),
+        ("call_3", "[1, 2]"),
+    ]
+
+
+def test_streaming_cancel_mid_stream_even_with_on_delta_none() -> None:
+    cancel = threading.Event()
+    chunks = [
+        _sse_bytes([{"choices": [{"delta": {"role": "assistant", "content": "part 1"}}]}]),
+        _sse_bytes([{"choices": [{"delta": {"content": "part 2"}}]}]),
+        _sse_bytes(["data: [DONE]"]),
+    ]
+
+    def on_yield(idx: int) -> None:
+        if idx == 0:
+            cancel.set()
+
+    p = _provider(
+        lambda req: httpx.Response(
+            200,
+            headers={"Content-Type": "text/event-stream"},
+            stream=_ChunkByteStream(chunks, on_yield=on_yield),
+        ),
+        stream=True,
+    )
+    with pytest.raises(CancelledError, match="cancelled"):
+        p.chat("sys", [Message(role="user", content="hi")], [], cancel=cancel, on_delta=None)
+    p.close()
+
+
+def test_streaming_non_200_reads_body_before_error_translation() -> None:
+    error_cases: list[tuple[int, dict[str, Any], dict[str, str], type[Exception], bool | None]] = [
+        (401, {"error": {"message": "bad key"}}, {}, AuthError, None),
+        (429, {"error": {"message": "slow"}}, {"Retry-After": "4"}, RateLimitError, None),
+        (
+            400,
+            {"error": {"message": "maximum context length exceeded"}},
+            {},
+            ContextOverflowError,
+            None,
+        ),
+        (400, {"error": {"message": "orphan tool_call_id"}}, {}, InvalidTranscriptError, None),
+        (502, {"error": {"message": "bad gateway"}}, {}, ProviderRequestError, True),
+    ]
+    for status, payload, headers, exc_cls, expected_retryable in error_cases:
+        raw = json.dumps(payload).encode("utf-8")
+        p = _provider(
+            lambda req, st=status, b=raw, h=headers: httpx.Response(
+                st,
+                headers={"Content-Type": "application/json", **h},
+                stream=_ChunkByteStream([b]),
+            ),
+            stream=True,
+        )
+        with pytest.raises(exc_cls) as exc_info:
+            _chat(p)
+        if expected_retryable is not None:
+            assert isinstance(exc_info.value, ProviderRequestError)
+            assert exc_info.value.retryable is expected_retryable
+        p.close()
+
+
+def test_streaming_error_chunks_bad_json_empty_stream_and_transport_drop() -> None:
+    # 1. Invalid JSON inside SSE data
+    p_bad_json = _provider(
+        lambda req: httpx.Response(
+            200,
+            headers={"Content-Type": "text/event-stream"},
+            content=b"data: {not json\n\n",
+        ),
+        stream=True,
+    )
+    with pytest.raises(ProviderRequestError) as exc1:
+        _chat(p_bad_json)
+    assert not exc1.value.retryable
+
+    # 2. Empty stream (only [DONE]) -> malformed
+    p_empty = _provider(
+        lambda req: httpx.Response(
+            200,
+            headers={"Content-Type": "text/event-stream"},
+            content=b"data: [DONE]\n\n",
+        ),
+        stream=True,
+    )
+    with pytest.raises(ProviderRequestError) as exc2:
+        _chat(p_empty)
+    assert not exc2.value.retryable
+
+    # 3. In-stream error chunk
+    p_err_chunk = _provider(
+        lambda req: httpx.Response(
+            200,
+            headers={"Content-Type": "text/event-stream"},
+            content=_sse_bytes(
+                [{"error": {"type": "server_error", "message": "overloaded", "status": 503}}]
+            ),
+        ),
+        stream=True,
+    )
+    with pytest.raises(ProviderRequestError) as exc3:
+        _chat(p_err_chunk)
+    assert exc3.value.retryable and exc3.value.status == 503
+
+    # 4. Mid-stream transport failure after headers -> retryable ProviderRequestError
+    class BrokenStream(httpx.SyncByteStream):
+        def __iter__(self) -> Iterator[bytes]:
+            yield _sse_bytes([{"choices": [{"delta": {"role": "assistant", "content": "hi"}}]}])
+            raise httpx.RemoteProtocolError("stream reset")
+
+    p_drop = _provider(
+        lambda req: httpx.Response(
+            200, headers={"Content-Type": "text/event-stream"}, stream=BrokenStream()
+        ),
+        stream=True,
+    )
+    with pytest.raises(ProviderRequestError) as exc4:
+        _chat(p_drop)
+    assert exc4.value.retryable and exc4.value.status is None
+
+    # 5. Proxy error payload carrying choices: [] after partial text must still raise.
+    p_choices_err = _provider(
+        lambda req: httpx.Response(
+            200,
+            headers={"Content-Type": "text/event-stream"},
+            content=_sse_bytes(
+                [
+                    {"choices": [{"delta": {"role": "assistant", "content": "partial"}}]},
+                    {"choices": [], "error": {"message": "upstream failed", "code": 500}},
+                    "data: [DONE]",
+                ]
+            ),
+        ),
+        stream=True,
+    )
+    with pytest.raises(ProviderRequestError) as exc5:
+        _chat(p_choices_err)
+    assert exc5.value.retryable and exc5.value.status == 500
+
+    # 6. 5xx in-stream error containing overflow/transcript keywords stays retryable 5xx.
+    p_500_kw = _provider(
+        lambda req: httpx.Response(
+            200,
+            headers={"Content-Type": "text/event-stream"},
+            content=_sse_bytes(
+                [{"error": {"status": 500, "message": "upstream token limit checker crashed"}}]
+            ),
+        ),
+        stream=True,
+    )
+    with pytest.raises(ProviderRequestError) as exc6:
+        _chat(p_500_kw)
+    assert exc6.value.retryable and exc6.value.status == 500
+
+    p_503_kw = _provider(
+        lambda req: httpx.Response(
+            200,
+            headers={"Content-Type": "text/event-stream"},
+            content=_sse_bytes(
+                [{"error": {"status": 503, "message": "invalid role validator failed"}}]
+            ),
+        ),
+        stream=True,
+    )
+    with pytest.raises(ProviderRequestError) as exc7:
+        _chat(p_503_kw)
+    assert exc7.value.retryable and exc7.value.status == 503
+
+    # 7. Empty string reasoning_content / extra fields must NOT pollute raw_extra.
+    p_empty_extra = _provider(
+        lambda req: httpx.Response(
+            200,
+            headers={"Content-Type": "text/event-stream"},
+            content=_sse_bytes(
+                [
+                    {
+                        "choices": [
+                            {
+                                "delta": {
+                                    "role": "assistant",
+                                    "reasoning_content": "",
+                                    "custom_empty": "",
+                                    "content": "hi",
+                                },
+                                "finish_reason": "stop",
+                            }
+                        ]
+                    },
+                    "data: [DONE]",
+                ]
+            ),
+        ),
+        stream=True,
+    )
+    res_clean = _chat(p_empty_extra)
+    assert res_clean.message.content == "hi"
+    assert res_clean.message.raw_extra == {}
+    assert "raw_extra" not in res_clean.message.to_dict()
