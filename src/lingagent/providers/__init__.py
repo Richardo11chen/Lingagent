@@ -6,9 +6,15 @@ from collections.abc import Callable
 from typing import Any
 
 from lingagent.core.protocols import Provider
+from lingagent.providers.anthropic import AnthropicProvider
 from lingagent.providers.openai_chat import OpenAIChatProvider
 
-__all__ = ["OpenAIChatProvider", "ProviderRegistry", "default_provider_registry"]
+__all__ = [
+    "AnthropicProvider",
+    "OpenAIChatProvider",
+    "ProviderRegistry",
+    "default_provider_registry",
+]
 
 
 class ProviderRegistry:
@@ -45,7 +51,7 @@ class ProviderRegistry:
 
 
 def default_provider_registry() -> ProviderRegistry:
-    """Build a fresh registry with the built-in presets (openai / openai-compatible)."""
+    """Build a fresh registry with the built-in presets (openai / openai-compatible / anthropic)."""
     registry = ProviderRegistry()
     registry.register("openai", OpenAIChatProvider)
     registry.register(
@@ -53,4 +59,5 @@ def default_provider_registry() -> ProviderRegistry:
         # Dict merge lets callers override the preset name without a kwarg clash.
         lambda **kwargs: OpenAIChatProvider(**{"name": "openai-compatible", **kwargs}),
     )
+    registry.register("anthropic", AnthropicProvider)
     return registry

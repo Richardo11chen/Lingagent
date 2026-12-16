@@ -382,7 +382,7 @@ def test_registry_register_create_and_fail_fast() -> None:
 
 def test_default_registry_presets() -> None:
     registry = default_provider_registry()
-    assert registry.names() == ["openai", "openai-compatible"]
+    assert registry.names() == ["anthropic", "openai", "openai-compatible"]
     compat = registry.create(
         "openai-compatible",
         api_key="sk-x",
