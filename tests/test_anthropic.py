@@ -1,4 +1,4 @@
-"""Offline tests for lingagent.providers.anthropic using httpx.MockTransport (phase 1: sync)."""
+"""Offline tests for lingagent.providers.anthropic using httpx.MockTransport."""
 
 from __future__ import annotations
 
@@ -562,7 +562,9 @@ def _stream_response(*events: dict[str, Any]) -> httpx.Response:
     return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=_sse(*events))
 
 
-def _message_start(input_tokens: int = 100, cache_read: int = 0) -> dict[str, Any]:
+def _message_start(
+    input_tokens: int = 100, cache_read: int = 0, cache_creation: int = 0
+) -> dict[str, Any]:
     return {
         "type": "message_start",
         "message": {
@@ -573,7 +575,7 @@ def _message_start(input_tokens: int = 100, cache_read: int = 0) -> dict[str, An
             "usage": {
                 "input_tokens": input_tokens,
                 "cache_read_input_tokens": cache_read,
-                "cache_creation_input_tokens": 0,
+                "cache_creation_input_tokens": cache_creation,
             },
         },
     }
@@ -637,17 +639,27 @@ def test_stream_text_deltas_final_assembly_and_compact_raw() -> None:
 
 def test_stream_two_phase_usage_not_zeroed_by_message_delta() -> None:
     events = [
-        _message_start(input_tokens=100, cache_read=40),
+        _message_start(input_tokens=100, cache_read=40, cache_creation=10),
         *_text_block_events(["x"]),
-        *_message_end(output_tokens=5),
+        {
+            "type": "message_delta",
+            "delta": {"stop_reason": "end_turn"},
+            # Explicit None fields must not zero the message_start counts.
+            "usage": {
+                "input_tokens": None,
+                "cache_read_input_tokens": None,
+                "output_tokens": 5,
+            },
+        },
+        {"type": "message_stop"},
     ]
     provider = _provider(lambda req: _stream_response(*events), stream=True)
     result = _chat(provider)
-    # message_delta only carries output_tokens; input/cache counts must survive.
-    assert result.usage.prompt_tokens == 140
+    # prompt = 100 + 40 + 10; message_delta only contributes output_tokens.
+    assert result.usage.prompt_tokens == 150
     assert result.usage.cached_tokens == 40
     assert result.usage.completion_tokens == 5
-    assert result.usage.total_tokens == 145
+    assert result.usage.total_tokens == 155
 
 
 def test_stream_tool_args_aggregation_and_start_delta() -> None:
@@ -780,6 +792,8 @@ def test_stream_error_event_translation() -> None:
     with pytest.raises(ProviderRequestError) as exc_info:
         _chat(provider)
     assert exc_info.value.retryable is True
+    # Spec: in-stream overloaded_error carries the 529 semantics.
+    assert exc_info.value.status == 529
 
     rate = [
         _message_start(),
@@ -1018,6 +1032,7 @@ def test_stream_error_event_remaining_branches() -> None:
         ("authentication_error", "bad key", AuthError, None),
         ("request_too_large", "huge", ContextOverflowError, None),
         ("invalid_request_error", "unexpected tool_use id", InvalidTranscriptError, None),
+        ("api_error", "internal", ProviderRequestError, True),
         ("weird_error", "unknown", ProviderRequestError, False),
     ]
     for err_type, message, exc_type, retryable in cases:
@@ -1031,3 +1046,173 @@ def test_stream_error_event_remaining_branches() -> None:
         if retryable is not None:
             assert isinstance(exc_info.value, ProviderRequestError)
             assert exc_info.value.retryable is retryable
+
+
+# --- review fixes (P1/P2) ---
+
+
+def test_stream_signature_delta_fragments_accumulate() -> None:
+    events = [
+        _message_start(),
+        {
+            "type": "content_block_start",
+            "index": 0,
+            "content_block": {"type": "thinking", "thinking": "", "signature": ""},
+        },
+        {
+            "type": "content_block_delta",
+            "index": 0,
+            "delta": {"type": "thinking_delta", "thinking": "hmm"},
+        },
+        {
+            "type": "content_block_delta",
+            "index": 0,
+            "delta": {"type": "signature_delta", "signature": "sig-"},
+        },
+        {
+            "type": "content_block_delta",
+            "index": 0,
+            "delta": {"type": "signature_delta", "signature": "part2"},
+        },
+        {"type": "content_block_stop", "index": 0},
+        *_text_block_events(["answer"], index=1),
+        *_message_end(),
+    ]
+    provider = _provider(lambda req: _stream_response(*events), stream=True)
+    result = _chat(provider)
+    # signature_delta is incremental: overwriting would truncate the signature
+    # and make the next-turn thinking round-trip fail with an API 400.
+    assert result.message.raw_extra["thinking_blocks"] == [
+        {"type": "thinking", "thinking": "hmm", "signature": "sig-part2"}
+    ]
+
+
+def test_stream_event_line_fallback_when_payload_type_missing() -> None:
+    # A compatible proxy may omit the payload "type" and rely on the event: line.
+    def sse_without_type(*events: tuple[str, dict[str, Any]]) -> bytes:
+        parts = [f"event: {name}\ndata: {json.dumps(payload)}\n\n" for name, payload in events]
+        return "".join(parts).encode("utf-8")
+
+    sse = sse_without_type(
+        (
+            "message_start",
+            {"message": {"id": "m1", "model": "claude-test", "usage": {"input_tokens": 10}}},
+        ),
+        ("content_block_start", {"index": 0, "content_block": {"type": "text"}}),
+        ("content_block_delta", {"index": 0, "delta": {"type": "text_delta", "text": "ok"}}),
+        ("message_stop", {}),
+    )
+    provider = _provider(lambda req: httpx.Response(200, content=sse), stream=True)
+    result = _chat(provider)
+    assert result.message.content == "ok"
+    assert result.model == "claude-test"
+
+    error_sse = sse_without_type(
+        ("error", {"error": {"type": "rate_limit_error", "message": "slow"}})
+    )
+    provider = _provider(lambda req: httpx.Response(200, content=error_sse), stream=True)
+    with pytest.raises(RateLimitError):
+        _chat(provider)
+
+
+def test_sync_role_alternation_errors_trigger_invalid_transcript() -> None:
+    messages = [
+        "messages: roles must alternate between user and assistant",
+        'first message must use the "user" role',
+    ]
+    for message in messages:
+        provider = _provider(
+            lambda req, m=message: _error_response(400, m, "invalid_request_error")
+        )
+        with pytest.raises(InvalidTranscriptError):
+            _chat(provider)
+    # 422 carries the same keyword classification as 400 (openai_chat parity).
+    provider = _provider(
+        lambda req: _error_response(422, "unexpected tool_use id", "invalid_request_error")
+    )
+    with pytest.raises(InvalidTranscriptError):
+        _chat(provider)
+
+
+def test_status_precedes_keyword_classification() -> None:
+    # 500 with overflow wording stays retryable, never ContextOverflowError.
+    provider = _provider(lambda req: _error_response(500, "prompt is too long", "api_error"))
+    with pytest.raises(ProviderRequestError) as exc_info:
+        _chat(provider)
+    assert exc_info.value.retryable is True
+    assert not isinstance(exc_info.value, ContextOverflowError)
+
+    # 404 with structure wording stays non-retryable, never InvalidTranscriptError.
+    provider = _provider(
+        lambda req: _error_response(404, "tool_use id not found", "not_found_error")
+    )
+    with pytest.raises(ProviderRequestError) as exc_info:
+        _chat(provider)
+    assert exc_info.value.retryable is False
+    assert not isinstance(exc_info.value, InvalidTranscriptError)
+
+
+def test_stream_start_block_non_empty_initial_values() -> None:
+    events = [
+        _message_start(),
+        {
+            "type": "content_block_start",
+            "index": 0,
+            "content_block": {"type": "text", "text": "Hello"},
+        },
+        {
+            "type": "content_block_delta",
+            "index": 0,
+            "delta": {"type": "text_delta", "text": " world"},
+        },
+        {"type": "content_block_stop", "index": 0},
+        {
+            "type": "content_block_start",
+            "index": 1,
+            "content_block": {"type": "thinking", "thinking": "hm", "signature": "s1"},
+        },
+        {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {"type": "thinking_delta", "thinking": "m"},
+        },
+        {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {"type": "signature_delta", "signature": "s2"},
+        },
+        {"type": "content_block_stop", "index": 1},
+        {
+            "type": "content_block_start",
+            "index": 2,
+            "content_block": {
+                "type": "tool_use",
+                "id": "tu1",
+                "name": "bash",
+                "input": {"command": "ls"},
+            },
+        },
+        {"type": "content_block_stop", "index": 2},
+        *_message_end(stop_reason="tool_use"),
+    ]
+    provider = _provider(lambda req: _stream_response(*events), stream=True)
+    result = _chat(provider)
+    assert result.message.content == "Hello world"
+    assert result.message.raw_extra["thinking_blocks"] == [
+        {"type": "thinking", "thinking": "hmm", "signature": "s1s2"}
+    ]
+    assert result.message.tool_calls is not None
+    assert result.message.tool_calls[0].arguments == {"command": "ls"}
+
+
+def test_empty_system_omitted_from_body() -> None:
+    seen: list[httpx.Request] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        seen.append(req)
+        return _text_response("ok")
+
+    provider = _provider(handler)
+    provider.chat("", [Message(role="user", content="hi")], [])
+    body = json.loads(seen[0].content)
+    assert "system" not in body

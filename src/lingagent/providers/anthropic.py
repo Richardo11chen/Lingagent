@@ -40,7 +40,8 @@ _OVERFLOW_RE = re.compile(
 )
 _TRANSCRIPT_RE = re.compile(
     r"tool_use|tool_result|must be followed by|invalid message|message structure"
-    r"|invalid role|unexpected role|orphan|messages\[\d+\]",
+    r"|invalid role|unexpected role|orphan|messages\[\d+\]"
+    r"|roles? must alternate|first message must use",
     re.IGNORECASE,
 )
 
@@ -115,9 +116,10 @@ class AnthropicProvider:
         body: dict[str, Any] = {
             "model": self._model,
             "max_tokens": self._max_tokens,
-            "system": system,
             "messages": _convert_messages(messages, vendor=self._vendor),
         }
+        if system:
+            body["system"] = system
         if tools:
             body["tools"] = _convert_tools(tools)
         if self._stream:
@@ -176,7 +178,7 @@ class AnthropicProvider:
                     if value is not None:
                         usage_acc[key] = value
 
-        def handle_payload(payload: str) -> bool:
+        def handle_payload(payload: str, event_name: str | None) -> bool:
             nonlocal stream_id, stream_model, stop_reason, saw_message
             try:
                 event = json.loads(payload)
@@ -188,7 +190,9 @@ class AnthropicProvider:
                 raise ProviderRequestError(
                     None, False, "Malformed streaming chunk: expected JSON object"
                 )
-            etype = event.get("type")
+            # Some compatible proxies omit the payload "type" and rely on the SSE
+            # event: line; fall back to the tracked event name before dispatching.
+            etype = event.get("type") or event_name
             if etype == "error":
                 err = event.get("error")
                 raise _translate_stream_error(err if isinstance(err, dict) else {})
@@ -217,17 +221,39 @@ class AnthropicProvider:
                     return False
                 kind = block.get("type")
                 if kind == "text":
-                    blocks[idx] = {"kind": "text", "parts": []}
+                    # Some proxies seed a non-empty initial text in the start block.
+                    initial = block.get("text")
+                    parts = [initial] if isinstance(initial, str) and initial else []
+                    blocks[idx] = {"kind": "text", "parts": parts}
                 elif kind == "thinking":
-                    blocks[idx] = {"kind": "thinking", "parts": [], "signature": ""}
+                    initial_thinking = block.get("thinking")
+                    thinking_parts = (
+                        [initial_thinking]
+                        if isinstance(initial_thinking, str) and initial_thinking
+                        else []
+                    )
+                    initial_sig = block.get("signature")
+                    blocks[idx] = {
+                        "kind": "thinking",
+                        "parts": thinking_parts,
+                        "signature": initial_sig if isinstance(initial_sig, str) else "",
+                    }
                 elif kind == "redacted_thinking":
                     blocks[idx] = {"kind": "redacted", "block": dict(block)}
                 elif kind == "tool_use":
+                    # A proxy may deliver the full input in the start block instead
+                    # of input_json_delta fragments; seed it so args are not lost.
+                    initial_input = block.get("input")
+                    seeded_args = (
+                        [json.dumps(initial_input, ensure_ascii=False)]
+                        if isinstance(initial_input, dict) and initial_input
+                        else []
+                    )
                     acc: dict[str, Any] = {
                         "kind": "tool",
                         "id": str(block.get("id") or ""),
                         "name": str(block.get("name") or ""),
-                        "args_parts": [],
+                        "args_parts": seeded_args,
                         "started": False,
                     }
                     blocks[idx] = acc
@@ -265,7 +291,8 @@ class AnthropicProvider:
                 elif dtype == "signature_delta" and rec["kind"] == "thinking":
                     sig = delta.get("signature")
                     if isinstance(sig, str):
-                        rec["signature"] = sig
+                        # signature_delta arrives in incremental fragments; accumulate.
+                        rec["signature"] += sig
                 elif dtype == "input_json_delta" and rec["kind"] == "tool":
                     piece = delta.get("partial_json")
                     if isinstance(piece, str) and piece:
@@ -312,6 +339,7 @@ class AnthropicProvider:
                     raise self._translate_error(response)
 
                 data_lines: list[str] = []
+                event_name: str | None = None
                 done = False
                 for line in response.iter_lines():
                     if cancel is not None and cancel.is_set():
@@ -320,11 +348,16 @@ class AnthropicProvider:
                         if data_lines:
                             payload = "\n".join(data_lines)
                             data_lines.clear()
-                            if handle_payload(payload):
+                            if handle_payload(payload, event_name):
                                 done = True
                                 break
+                        event_name = None
                         continue
                     if line.startswith(":"):
+                        continue
+                    if line.startswith("event:"):
+                        value = line[6:].strip()
+                        event_name = value or None
                         continue
                     if line.startswith("data:"):
                         value = line[5:]
@@ -333,7 +366,7 @@ class AnthropicProvider:
                         data_lines.append(value)
 
                 if not done and data_lines:
-                    handle_payload("\n".join(data_lines))
+                    handle_payload("\n".join(data_lines), event_name)
         except httpx.TimeoutException as exc:
             raise ProviderRequestError(None, True, f"Request timed out: {exc}") from exc
         except (httpx.NetworkError, httpx.RemoteProtocolError, httpx.ProxyError) as exc:
@@ -383,8 +416,6 @@ class AnthropicProvider:
             raw_extra["thinking_blocks"] = thinking_blocks
             raw_extra["_vendor"] = self._vendor
         content: str | None = "".join(content_parts) if content_parts else None
-        if content == "" and tool_calls:
-            content = None
         message = Message(
             role=cast(Role, "assistant"),
             content=content,
@@ -428,7 +459,7 @@ class AnthropicProvider:
             return ProviderRequestError(status, True, message)
         if status in (408, 409) or status >= 500:
             return ProviderRequestError(status, True, message)
-        if status == 400:
+        if status in (400, 422):
             if _OVERFLOW_RE.search(haystack):
                 return ContextOverflowError(message)
             if _TRANSCRIPT_RE.search(haystack):
@@ -489,7 +520,10 @@ def _translate_stream_error(error: dict[str, Any]) -> ProviderError:
         return RateLimitError(None, message)
     if err_type == "request_too_large":
         return ContextOverflowError(message)
-    if err_type in ("overloaded_error", "api_error"):
+    if err_type == "overloaded_error":
+        # Spec: in-stream overloaded_error carries the 529 semantics.
+        return ProviderRequestError(529, True, message)
+    if err_type == "api_error":
         return ProviderRequestError(None, True, message)
     if err_type == "invalid_request_error":
         if _OVERFLOW_RE.search(message):
