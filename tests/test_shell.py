@@ -581,3 +581,28 @@ def test_run_shell_grace_routing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     )
     assert result.timed_out
     assert graces == [0.5]
+
+    # Cancel takes the same graceful route as timeout.
+    graces.clear()
+    cancel = threading.Event()
+
+    class CancelProc(FakeProc):
+        def wait(self, timeout: float | None = None) -> int:
+            self.wait_calls += 1
+            if self.wait_calls == 1:
+                cancel.set()
+                raise subprocess.TimeoutExpired("c", 0.2)
+            return self.returncode
+
+    monkeypatch.setattr(shell_mod.subprocess, "Popen", lambda *a, **k: CancelProc())
+    result = shell_mod._run_shell(
+        ["true"],
+        cwd=tmp_path,
+        output_file=tmp_path / "o3.log",
+        timeout_s=5,
+        cancel=cancel,
+        env={},
+        kill_grace_s=0.5,
+    )
+    assert result.cancelled
+    assert graces == [0.5]

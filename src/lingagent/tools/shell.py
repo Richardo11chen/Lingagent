@@ -329,9 +329,7 @@ class PosixShellBackend:
                 f"bash not found or not executable: {self._bash}. "
                 "Install bash (e.g. apk add bash on Alpine) or pass bash_path explicitly."
             )
-        grace = require_finite_float(grace_s, "grace_s")
-        if grace < 0:
-            raise ValueError(f"grace_s must be >= 0, got {grace_s!r}")
+        grace = require_finite_float(grace_s, "grace_s", min_value=0.0)
         self._grace_s = grace
 
     def run(

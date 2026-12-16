@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Iterable
 from typing import Any
 
 from lingagent.core.protocols import ShellBackend, ToolContext
@@ -42,7 +42,7 @@ class BashTool:
         *,
         default_timeout_s: int = _DEFAULT_TIMEOUT_S,
         max_timeout_s: int | None = _DEFAULT_MAX_TIMEOUT_S,
-        redact_env_keys: Sequence[str] = (),
+        redact_env_keys: Iterable[str] = (),
     ) -> None:
         default_timeout_s = require_int(default_timeout_s, "default_timeout_s", min_value=1)
         if max_timeout_s is not None:
@@ -56,8 +56,17 @@ class BashTool:
         self._backend = backend
         self._default_timeout_s = default_timeout_s
         self._max_timeout_s = max_timeout_s
-        # Additive on top of the built-in redaction list; validated upstream.
-        self._redact_env_keys = frozenset(redact_env_keys)
+        # Public SDK entry: a bare str is an Iterable[str] of characters, which
+        # would silently shred the key into single letters and disable redaction.
+        if isinstance(redact_env_keys, (str, bytes)):
+            raise ValueError("redact_env_keys must be an iterable of strings, not a string")
+        keys: list[str] = []
+        for i, item in enumerate(redact_env_keys):
+            if not isinstance(item, str) or not item.strip():
+                raise ValueError(f"redact_env_keys[{i}] must be a non-empty string")
+            keys.append(item.strip())
+        # Additive on top of the built-in redaction list.
+        self._redact_env_keys = frozenset(keys)
         self.description = (
             _WINDOWS_DESCRIPTION if backend.os_name == "windows" else _POSIX_DESCRIPTION
         )

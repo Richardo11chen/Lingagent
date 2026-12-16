@@ -139,9 +139,19 @@ def test_bash_tool_init_validation_and_instance_isolation() -> None:
         {"max_timeout_s": True},
         {"max_timeout_s": 1.5},
         {"default_timeout_s": 200, "max_timeout_s": 100},
+        # A bare str is an Iterable[str] of characters: must be rejected, not shredded.
+        {"redact_env_keys": "MY_SECRET"},
+        {"redact_env_keys": b"MY_SECRET"},
+        {"redact_env_keys": [""]},
+        {"redact_env_keys": ["  "]},
+        {"redact_env_keys": [123]},
     ):
         with pytest.raises(ValueError):
             BashTool(backend, **kwargs)  # type: ignore[arg-type]
+
+    # Any non-str iterable of non-empty strings works, including generators.
+    tool = BashTool(backend, redact_env_keys=(k for k in ("MY_SECRET", " GH_TOKEN ")))
+    assert tool._redact_env_keys == frozenset({"MY_SECRET", "GH_TOKEN"})
 
     assisted = BashTool(backend, max_timeout_s=600)
     freehand = BashTool(backend, max_timeout_s=None)

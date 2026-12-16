@@ -188,6 +188,15 @@ def test_resolve_runtime_config_delayed_backfill_and_provider_rules(tmp_path: Pa
         overrides={"model": "gpt-test", "redact_env_keys": ["MY_SECRET", "GH_TOKEN"]},
     )
     assert cfg_redact.redact_env_keys == ("MY_SECRET", "GH_TOKEN")
+    # Python callers may pass tuples via overrides (TOML arrays arrive as lists).
+    cfg_tuple = resolve_runtime_config(
+        workdir=workdir,
+        env={},
+        home=home,
+        cwd=workdir,
+        overrides={"model": "gpt-test", "redact_env_keys": ("MY_SECRET",)},
+    )
+    assert cfg_tuple.redact_env_keys == ("MY_SECRET",)
     cfg_empty = resolve_runtime_config(
         workdir=workdir,
         env={},

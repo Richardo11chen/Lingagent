@@ -398,7 +398,8 @@ def _validate_config_mapping(
 
     if "redact_env_keys" in raw and not (ignore_none and raw["redact_env_keys"] is None):
         val = raw["redact_env_keys"]
-        if not isinstance(val, list):
+        # Python callers may pass tuples via overrides; TOML arrays arrive as lists.
+        if not isinstance(val, (list, tuple)):
             raise ConfigError(f"{source}: 'redact_env_keys' must be a list of strings")
         parsed["redact_env_keys"] = tuple(
             _require_nonempty_str(item, f"redact_env_keys[{i}]", source=source)
