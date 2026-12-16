@@ -2,8 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
-import contextlib
+from collections.abc import Callable, Iterator
 import io
 import json
 import os
@@ -18,17 +17,19 @@ import pytest
 import lingagent
 from lingagent.cli.main import (
     ConfigError,
-    _assemble_runtime,
     _build_arg_parser,
+    _EventRenderer,
+    _print_run_result,
     _run_with_sigint_cancel,
     load_config,
     main,
 )
 from lingagent.context import BatchThresholdStrategy, FileTranscriptStore, PassThroughStrategy
 from lingagent.core.io import PathAccessError, atomic_write_bytes
-from lingagent.core.types import AuthError, ShellRunResult
+from lingagent.core.types import AgentEvent, AgentRunResult, AuthError, ShellRunResult, Usage
 from lingagent.prompts import load_prompt
 from lingagent.providers import OpenAIChatProvider, ProviderRegistry
+from lingagent.runtime import create_runtime
 from lingagent.trace import reconstruct_request
 
 
@@ -75,11 +76,60 @@ def _ok_response(message: dict[str, Any], usage: dict[str, Any] | None = None) -
     return httpx.Response(200, json=body)
 
 
+def _json_to_sse_response(data: dict[str, Any]) -> httpx.Response:
+    chunks: list[str] = []
+    choices = data.get("choices") or []
+    model = data.get("model")
+    if choices:
+        choice = choices[0]
+        msg = choice.get("message") or {}
+        delta: dict[str, Any] = {"role": msg.get("role", "assistant")}
+        if msg.get("content") is not None:
+            delta["content"] = msg["content"]
+        if msg.get("tool_calls"):
+            delta["tool_calls"] = [
+                {
+                    "index": idx,
+                    "id": tc.get("id", ""),
+                    "type": tc.get("type", "function"),
+                    "function": tc.get("function", {}),
+                }
+                for idx, tc in enumerate(msg["tool_calls"])
+            ]
+        event_obj = {
+            "model": model,
+            "choices": [{"delta": delta, "finish_reason": choice.get("finish_reason")}],
+        }
+        chunks.append(f"data: {json.dumps(event_obj)}\n\n")
+    if "usage" in data:
+        usage_obj = {"model": model, "choices": [], "usage": data["usage"]}
+        chunks.append(f"data: {json.dumps(usage_obj)}\n\n")
+    chunks.append("data: [DONE]\n\n")
+    return httpx.Response(
+        200,
+        headers={"Content-Type": "text/event-stream"},
+        content="".join(chunks).encode("utf-8"),
+    )
+
+
 def _mock_registry(
     handler: Callable[[httpx.Request], httpx.Response],
     created_providers: list[OpenAIChatProvider] | None = None,
 ) -> ProviderRegistry:
-    transport = httpx.MockTransport(handler)
+    def wrapped_handler(req: httpx.Request) -> httpx.Response:
+        resp = handler(req)
+        if resp.status_code == 200 and "text/event-stream" not in resp.headers.get(
+            "content-type", ""
+        ):
+            try:
+                req_body = json.loads(req.content)
+            except ValueError:
+                req_body = {}
+            if isinstance(req_body, dict) and req_body.get("stream") is True:
+                return _json_to_sse_response(resp.json())
+        return resp
+
+    transport = httpx.MockTransport(wrapped_handler)
     registry = ProviderRegistry()
 
     def build_openai(**kwargs: Any) -> OpenAIChatProvider:
@@ -128,8 +178,9 @@ def test_load_prompt_assisted_and_validation() -> None:
 
 
 def test_cli_not_leaked_to_top_level_all() -> None:
-    for sym in ("main", "CLIConfig", "ConfigError", "load_config", "load_prompt"):
+    for sym in ("main", "CLIConfig", "load_config", "load_prompt"):
         assert sym not in lingagent.__all__
+    assert "ConfigError" in lingagent.__all__
 
 
 # --- config precedence & strict TOML validation ---
@@ -387,18 +438,16 @@ def test_bash_timeout_clamped_and_api_key_redaction_wired(tmp_path: Path) -> Non
     )
     backend = FakeShellBackend()
 
-    with contextlib.ExitStack() as stack:
-        agent = _assemble_runtime(
-            cfg,
-            env={"CUSTOM_KEY": "sk-custom"},
-            home=home,
-            err=io.StringIO(),
-            stack=stack,
-            provider_registry=_mock_registry(
-                lambda req: _ok_response({"role": "assistant", "content": "ok"})
-            ),
-            shell_backend_factory=lambda: backend,
-        ).agent
+    with create_runtime(
+        cfg,
+        env={"CUSTOM_KEY": "sk-custom"},
+        home=home,
+        provider_registry=_mock_registry(
+            lambda req: _ok_response({"role": "assistant", "content": "ok"})
+        ),
+        shell_backend_factory=lambda: backend,
+    ) as rt:
+        agent = rt.agent
         res = agent._tools.dispatch("bash", {"command": "echo hi"}, agent._tool_ctx)
         assert not res.is_error
         assert backend.calls[0]["timeout_s"] == 30
@@ -559,16 +608,15 @@ def test_running_sigint_sets_cancel_and_restores_handler(tmp_path: Path) -> None
 
     err = io.StringIO()
     prev_handler = signal.getsignal(signal.SIGINT)
-    with contextlib.ExitStack() as stack:
-        agent = _assemble_runtime(
-            cfg,
-            env={"OPENAI_API_KEY": "sk-test"},
-            home=home,
-            err=err,
-            stack=stack,
-            provider_registry=_mock_registry(handler),
-            shell_backend_factory=InterruptingBackend,
-        ).agent
+    with create_runtime(
+        cfg,
+        env={"OPENAI_API_KEY": "sk-test"},
+        home=home,
+        on_event=_EventRenderer(io.StringIO(), err),
+        provider_registry=_mock_registry(handler),
+        shell_backend_factory=InterruptingBackend,
+    ) as rt:
+        agent = rt.agent
         res = _run_with_sigint_cancel(agent, "run slow", err)
     assert res.status == "cancelled"
     assert "[cancelling current run...]" in err.getvalue()
@@ -579,19 +627,16 @@ def test_running_sigint_sets_cancel_and_restores_handler(tmp_path: Path) -> None
     worker_results: list[str] = []
 
     def worker() -> None:
-        with contextlib.ExitStack() as stack:
-            ag = _assemble_runtime(
-                cfg,
-                env={"OPENAI_API_KEY": "sk-test"},
-                home=home,
-                err=io.StringIO(),
-                stack=stack,
-                provider_registry=_mock_registry(
-                    lambda req: _ok_response({"role": "assistant", "content": "thread ok"})
-                ),
-                shell_backend_factory=FakeShellBackend,
-            ).agent
-            worker_results.append(_run_with_sigint_cancel(ag, "hi", io.StringIO()).status)
+        with create_runtime(
+            cfg,
+            env={"OPENAI_API_KEY": "sk-test"},
+            home=home,
+            provider_registry=_mock_registry(
+                lambda req: _ok_response({"role": "assistant", "content": "thread ok"})
+            ),
+            shell_backend_factory=FakeShellBackend,
+        ) as rt_w:
+            worker_results.append(_run_with_sigint_cancel(rt_w.agent, "hi", io.StringIO()).status)
 
     t = threading.Thread(target=worker)
     t.start()
@@ -1053,18 +1098,15 @@ def test_assisted_vs_freehand_wiring_and_seam_integration(tmp_path: Path) -> Non
         home=home,
         cwd=workdir,
     )
-    with contextlib.ExitStack() as stack:
-        rt_a = _assemble_runtime(
-            cfg_a,
-            env={"OPENAI_API_KEY": "sk-test"},
-            home=home,
-            err=io.StringIO(),
-            stack=stack,
-            provider_registry=_mock_registry(
-                lambda req: _ok_response({"role": "assistant", "content": "ok"})
-            ),
-            shell_backend_factory=FakeShellBackend,
-        )
+    with create_runtime(
+        cfg_a,
+        env={"OPENAI_API_KEY": "sk-test"},
+        home=home,
+        provider_registry=_mock_registry(
+            lambda req: _ok_response({"role": "assistant", "content": "ok"})
+        ),
+        shell_backend_factory=FakeShellBackend,
+    ) as rt_a:
         assert isinstance(rt_a.agent._strategy, BatchThresholdStrategy)
         assert rt_a.profile.expose_transcript_path is False
         assert "transcript.json" not in rt_a.agent._system_prompt
@@ -1179,18 +1221,15 @@ def test_assisted_vs_freehand_wiring_and_seam_integration(tmp_path: Path) -> Non
         home=home,
         cwd=workdir,
     )
-    with contextlib.ExitStack() as stack:
-        rt_f = _assemble_runtime(
-            cfg_f,
-            env={"OPENAI_API_KEY": "sk-test"},
-            home=home,
-            err=io.StringIO(),
-            stack=stack,
-            provider_registry=_mock_registry(
-                lambda req: _ok_response({"role": "assistant", "content": "ok"})
-            ),
-            shell_backend_factory=FakeShellBackend,
-        )
+    with create_runtime(
+        cfg_f,
+        env={"OPENAI_API_KEY": "sk-test"},
+        home=home,
+        provider_registry=_mock_registry(
+            lambda req: _ok_response({"role": "assistant", "content": "ok"})
+        ),
+        shell_backend_factory=FakeShellBackend,
+    ) as rt_f:
         assert isinstance(rt_f.agent._strategy, PassThroughStrategy)
         assert rt_f.profile.expose_transcript_path is True
         expected_tx_posix = (sess_f / "transcript.json").resolve(strict=False).as_posix()
@@ -1309,18 +1348,20 @@ def test_composite_trace_warning_wired_to_err(tmp_path: Path) -> None:
         cwd=workdir,
     )
     err = io.StringIO()
-    with contextlib.ExitStack() as stack:
-        rt = _assemble_runtime(
-            cfg,
-            env={"OPENAI_API_KEY": "sk-test"},
-            home=home,
-            err=err,
-            stack=stack,
-            provider_registry=_mock_registry(
-                lambda req: _ok_response({"role": "assistant", "content": "survived"})
-            ),
-            shell_backend_factory=FakeShellBackend,
-        )
+
+    def _warn(msg: str) -> None:
+        err.write(f"[trace] {msg}\n")
+
+    with create_runtime(
+        cfg,
+        env={"OPENAI_API_KEY": "sk-test"},
+        home=home,
+        on_trace_warning=_warn,
+        provider_registry=_mock_registry(
+            lambda req: _ok_response({"role": "assistant", "content": "survived"})
+        ),
+        shell_backend_factory=FakeShellBackend,
+    ) as rt:
         # Replace requests.jsonl with a directory so CallTrace.on_wire_request raises OSError.
         (trace_dir / "requests.jsonl").mkdir()
         res = rt.agent.run("trigger trace warning")
@@ -1510,16 +1551,16 @@ def test_enabled_tools_wiring_and_invalid_store_or_trace_dirs(
 ) -> None:
     import importlib
 
-    cli_main = importlib.import_module("lingagent.cli.main")
+    runtime_mod = importlib.import_module("lingagent.runtime")
 
     home, workdir = _make_home_and_work(tmp_path)
 
-    # P2-1: _assemble_runtime only instantiates tools declared in profile.enabled_tools
+    # P2-1: create_runtime only instantiates tools declared in profile.enabled_tools
     # and skips shell_backend_factory when "bash" is omitted.
     monkeypatch.setitem(
-        cli_main._PROFILE_PRESETS,
+        runtime_mod._PROFILE_PRESETS,
         "readonly_only",
-        cli_main._ProfilePreset(
+        runtime_mod._ProfilePreset(
             prompt_name="assisted.md",
             enabled_tools=("read_file",),
             context_strategy="batch_threshold",
@@ -1527,7 +1568,7 @@ def test_enabled_tools_wiring_and_invalid_store_or_trace_dirs(
             default_bash_max_timeout_s=None,
         ),
     )
-    monkeypatch.setattr(cli_main, "_SUPPORTED_PROFILES", frozenset(cli_main._PROFILE_PRESETS))
+    monkeypatch.setattr(runtime_mod, "_SUPPORTED_PROFILES", frozenset(runtime_mod._PROFILE_PRESETS))
 
     def fail_shell_factory() -> FakeShellBackend:
         raise AssertionError("shell_backend_factory must not be called when bash is disabled")
@@ -1549,18 +1590,15 @@ def test_enabled_tools_wiring_and_invalid_store_or_trace_dirs(
         home=home,
         cwd=workdir,
     )
-    with contextlib.ExitStack() as stack:
-        rt_ro = _assemble_runtime(
-            cfg_ro,
-            env={"OPENAI_API_KEY": "sk-test"},
-            home=home,
-            err=io.StringIO(),
-            stack=stack,
-            provider_registry=_mock_registry(
-                lambda req: _ok_response({"role": "assistant", "content": "ok"})
-            ),
-            shell_backend_factory=fail_shell_factory,  # type: ignore[arg-type]
-        )
+    with create_runtime(
+        cfg_ro,
+        env={"OPENAI_API_KEY": "sk-test"},
+        home=home,
+        provider_registry=_mock_registry(
+            lambda req: _ok_response({"role": "assistant", "content": "ok"})
+        ),
+        shell_backend_factory=fail_shell_factory,  # type: ignore[arg-type]
+    ) as rt_ro:
         tool_names = [
             spec["function"]["name"]
             for spec in rt_ro.agent._tools.specs(rt_ro.profile.enabled_tools)
@@ -1574,9 +1612,9 @@ def test_enabled_tools_wiring_and_invalid_store_or_trace_dirs(
 
     # Unsupported tool name in preset raises ConfigError cleanly.
     monkeypatch.setitem(
-        cli_main._PROFILE_PRESETS,
+        runtime_mod._PROFILE_PRESETS,
         "bad_tool_profile",
-        cli_main._ProfilePreset(
+        runtime_mod._ProfilePreset(
             prompt_name="assisted.md",
             enabled_tools=("nonexistent_tool",),
             context_strategy="batch_threshold",
@@ -1584,7 +1622,7 @@ def test_enabled_tools_wiring_and_invalid_store_or_trace_dirs(
             default_bash_max_timeout_s=None,
         ),
     )
-    monkeypatch.setattr(cli_main, "_SUPPORTED_PROFILES", frozenset(cli_main._PROFILE_PRESETS))
+    monkeypatch.setattr(runtime_mod, "_SUPPORTED_PROFILES", frozenset(runtime_mod._PROFILE_PRESETS))
     err_bad_tool = io.StringIO()
     code_bad_tool = main(
         [
@@ -1742,3 +1780,302 @@ def test_repl_fork_listing_rejects_invalid_message_entry(tmp_path: Path) -> None
     assert code == 0
     assert "Safe fork boundaries:" not in out.getvalue()
     assert "[fork error] InvalidTranscriptError:" in err.getvalue()
+
+
+# --- Stage 4 Wave 1: streaming flags, renderer dedup/newline guards, and seam test ---
+
+
+def test_cli_stream_context_strategy_and_show_thinking_flags(tmp_path: Path) -> None:
+    home, workdir = _make_home_and_work(tmp_path)
+
+    # 1. --no-stream omits "stream" from wire body; --context-strategy overrides default.
+    seen_reqs: list[dict[str, Any]] = []
+    out1, err1 = io.StringIO(), io.StringIO()
+    code1 = main(
+        [
+            "--workdir",
+            str(workdir),
+            "--model",
+            "gpt-test",
+            "--no-stream",
+            "--context-strategy",
+            "pass_through",
+            "-p",
+            "sync check",
+        ],
+        env={"OPENAI_API_KEY": "sk-test"},
+        home=home,
+        out=out1,
+        err=err1,
+        provider_registry=_mock_registry(
+            lambda req: (
+                seen_reqs.append(json.loads(req.content))
+                or _ok_response({"role": "assistant", "content": "sync done"})
+            )
+        ),
+        shell_backend_factory=FakeShellBackend,
+    )
+    assert code1 == 0
+    assert out1.getvalue() == "sync done\n"
+    assert "stream" not in seen_reqs[0]
+
+    cfg_strat = load_config(
+        ["--workdir", str(workdir), "--model", "gpt-test", "--context-strategy", "pass_through"],
+        env={},
+        home=home,
+        cwd=workdir,
+    )
+    assert cfg_strat.context_strategy == "pass_through"
+    with create_runtime(
+        cfg_strat,
+        env={"OPENAI_API_KEY": "sk-test"},
+        home=home,
+        provider_registry=_mock_registry(
+            lambda req: _ok_response({"role": "assistant", "content": "ok"})
+        ),
+        shell_backend_factory=FakeShellBackend,
+    ) as rt_s:
+        assert isinstance(rt_s.agent._strategy, PassThroughStrategy)
+
+    # 2. Thinking rendering: default emits [thinking...] once; --show-thinking streams live.
+    thinking_chunks = [
+        {"choices": [{"delta": {"role": "assistant", "reasoning_content": "step A"}}]},
+        {"choices": [{"delta": {"reasoning_content": " step B"}}]},
+        {"choices": [{"delta": {"content": "Final answer"}, "finish_reason": "stop"}]},
+    ]
+    sse_thinking = (
+        "".join(f"data: {json.dumps(c)}\n\n" for c in thinking_chunks) + "data: [DONE]\n\n"
+    ).encode()
+
+    out_ind, err_ind = io.StringIO(), io.StringIO()
+    code_ind = main(
+        ["--workdir", str(workdir), "--model", "gpt-test", "-p", "think"],
+        env={"OPENAI_API_KEY": "sk-test"},
+        home=home,
+        out=out_ind,
+        err=err_ind,
+        provider_registry=_mock_registry(
+            lambda req: httpx.Response(
+                200, headers={"Content-Type": "text/event-stream"}, content=sse_thinking
+            )
+        ),
+        shell_backend_factory=FakeShellBackend,
+    )
+    assert code_ind == 0
+    assert out_ind.getvalue() == "Final answer\n"
+    assert err_ind.getvalue() == "[thinking...]\n"
+
+    out_show, err_show = io.StringIO(), io.StringIO()
+    code_show = main(
+        ["--workdir", str(workdir), "--model", "gpt-test", "--show-thinking", "-p", "think"],
+        env={"OPENAI_API_KEY": "sk-test"},
+        home=home,
+        out=out_show,
+        err=err_show,
+        provider_registry=_mock_registry(
+            lambda req: httpx.Response(
+                200, headers={"Content-Type": "text/event-stream"}, content=sse_thinking
+            )
+        ),
+        shell_backend_factory=FakeShellBackend,
+    )
+    assert code_show == 0
+    assert out_show.getvalue() == "Final answer\n"
+    assert err_show.getvalue() == "step A step B\n"
+
+
+def test_event_renderer_multiturn_dedup_and_newline_guards() -> None:
+    # Case 1: Turn 1 streams prelude + tool call; Turn 2 streams final answer without duplicating.
+    out1, err1 = io.StringIO(), io.StringIO()
+    r1 = _EventRenderer(out1, err1)
+    r1(AgentEvent(type="run_start", data={}))
+    r1(AgentEvent(type="turn_start", data={"turn": 1}, turn=1))
+    r1(AgentEvent(type="llm_delta", data={"kind": "text", "text": "Checking..."}, turn=1))
+    r1(AgentEvent(type="tool_start", data={"name": "read_file"}, turn=1))
+    r1(AgentEvent(type="tool_end", data={"name": "read_file", "is_error": False}, turn=1))
+    r1(AgentEvent(type="turn_start", data={"turn": 2}, turn=2))
+    assert r1.streamed_text_this_turn is False
+    r1(AgentEvent(type="llm_delta", data={"kind": "text", "text": "Final reply"}, turn=2))
+    r1(AgentEvent(type="run_end", data={"status": "completed"}, turn=2))
+    _print_run_result(
+        AgentRunResult(status="completed", final_text="Final reply", turns=2, usage=Usage()),
+        out1,
+        err1,
+        renderer=r1,
+    )
+    assert out1.getvalue() == "Checking...\nFinal reply\n"
+    assert err1.getvalue() == "[tool] read_file ...\n[tool] read_file -> ok\n"
+
+    # Case 2: Turn 1 streams prelude + tool call; Turn 2 emits NO text delta -> not swallowed.
+    out2, err2 = io.StringIO(), io.StringIO()
+    r2 = _EventRenderer(out2, err2)
+    r2(AgentEvent(type="run_start", data={}))
+    r2(AgentEvent(type="turn_start", data={"turn": 1}, turn=1))
+    r2(AgentEvent(type="llm_delta", data={"kind": "text", "text": "Let me look"}, turn=1))
+    r2(AgentEvent(type="tool_start", data={"name": "bash"}, turn=1))
+    r2(AgentEvent(type="tool_end", data={"name": "bash", "is_error": False}, turn=1))
+    r2(AgentEvent(type="turn_start", data={"turn": 2}, turn=2))
+    r2(AgentEvent(type="run_end", data={"status": "completed"}, turn=2))
+    _print_run_result(
+        AgentRunResult(status="completed", final_text="Recovered final", turns=2, usage=Usage()),
+        out2,
+        err2,
+        renderer=r2,
+    )
+    assert out2.getvalue() == "Let me look\nRecovered final\n"
+
+    # Case 3: Interleaved text -> thinking -> text flushes stdout newline symmetrically.
+    out3, err3 = io.StringIO(), io.StringIO()
+    r3 = _EventRenderer(out3, err3, show_thinking=True)
+    r3(AgentEvent(type="run_start", data={}))
+    r3(AgentEvent(type="turn_start", data={"turn": 1}, turn=1))
+    r3(AgentEvent(type="llm_delta", data={"kind": "text", "text": "Part 1"}, turn=1))
+    r3(AgentEvent(type="llm_delta", data={"kind": "thinking", "text": "hmm"}, turn=1))
+    r3(AgentEvent(type="llm_delta", data={"kind": "text", "text": "Part 2"}, turn=1))
+    r3(AgentEvent(type="run_end", data={"status": "completed"}, turn=1))
+    assert out3.getvalue() == "Part 1\nPart 2\n"
+    assert err3.getvalue() == "hmm\n"
+
+
+def test_stage4_wave1_openai_streaming_seam_and_midstream_cancel(tmp_path: Path) -> None:
+    home, workdir = _make_home_and_work(tmp_path)
+    (workdir / "app.py").write_text("VALUE = 42\n", encoding="utf-8")
+    sess_dir = tmp_path / "seam-sess"
+    trace_dir = tmp_path / "seam-trace"
+
+    wire_bodies: list[dict[str, Any]] = []
+    turn_idx = 0
+
+    def seam_handler(req: httpx.Request) -> httpx.Response:
+        nonlocal turn_idx
+        turn_idx += 1
+        wire_bodies.append(json.loads(req.content))
+        if turn_idx == 1:
+            chunks = [
+                {"choices": [{"delta": {"role": "assistant", "content": "Reading "}}]},
+                {
+                    "choices": [
+                        {
+                            "delta": {
+                                "content": "file",
+                                "tool_calls": [
+                                    {
+                                        "index": 0,
+                                        "id": "call_r",
+                                        "function": {"name": "read_file", "arguments": '{"path": '},
+                                    }
+                                ],
+                            }
+                        }
+                    ]
+                },
+                {
+                    "choices": [
+                        {
+                            "delta": {
+                                "tool_calls": [{"index": 0, "function": {"arguments": '"app.py"}'}}]
+                            },
+                            "finish_reason": "tool_calls",
+                        }
+                    ]
+                },
+                {
+                    "choices": [],
+                    "usage": {"prompt_tokens": 30, "completion_tokens": 10, "total_tokens": 40},
+                },
+            ]
+        else:
+            chunks = [
+                {"choices": [{"delta": {"role": "assistant", "content": "Value is "}}]},
+                {"choices": [{"delta": {"content": "42."}, "finish_reason": "stop"}]},
+                {
+                    "choices": [],
+                    "usage": {"prompt_tokens": 60, "completion_tokens": 8, "total_tokens": 68},
+                },
+            ]
+        sse_text = "".join(f"data: {json.dumps(c)}\n\n" for c in chunks) + "data: [DONE]\n\n"
+        return httpx.Response(
+            200,
+            headers={"Content-Type": "text/event-stream"},
+            content=sse_text.encode("utf-8"),
+        )
+
+    out, err = io.StringIO(), io.StringIO()
+    code = main(
+        [
+            "--workdir",
+            str(workdir),
+            "--session-dir",
+            str(sess_dir),
+            "--trace-dir",
+            str(trace_dir),
+            "--model",
+            "gpt-stream",
+            "-p",
+            "read app.py",
+        ],
+        env={"OPENAI_API_KEY": "sk-test"},
+        home=home,
+        out=out,
+        err=err,
+        provider_registry=_mock_registry(seam_handler),
+        shell_backend_factory=FakeShellBackend,
+    )
+    assert code == 0
+    assert out.getvalue() == "Reading file\nValue is 42.\n"
+    assert "[tool] read_file -> ok" in err.getvalue()
+    assert reconstruct_request(trace_dir, 0) == wire_bodies[0]
+    assert reconstruct_request(trace_dir, 1) == wire_bodies[1]
+    trace_events = [
+        json.loads(line)
+        for line in (trace_dir / "events.jsonl").read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert not any(ev["type"] == "llm_delta" for ev in trace_events)
+    assert any(ev["type"] == "llm_response" for ev in trace_events)
+
+    # Mid-stream SIGINT cancel through real OpenAIChatProvider(stream=True) returns exit code 130.
+    class CancelOnSecondChunk(httpx.SyncByteStream):
+        def __init__(self) -> None:
+            p1 = {"choices": [{"delta": {"role": "assistant", "content": "partial"}}]}
+            p2 = {"choices": [{"delta": {"content": " unreachable"}}]}
+            self._parts = [
+                f"data: {json.dumps(p1)}\n\n".encode(),
+                f"data: {json.dumps(p2)}\n\n".encode(),
+                b"data: [DONE]\n\n",
+            ]
+
+        def __iter__(self) -> Iterator[bytes]:
+            yield self._parts[0]
+            signal.raise_signal(signal.SIGINT)
+            yield self._parts[1]
+            yield self._parts[2]
+
+    out_c, err_c = io.StringIO(), io.StringIO()
+    code_c = main(
+        [
+            "--workdir",
+            str(workdir),
+            "--session-dir",
+            str(tmp_path / "seam-cancel-sess"),
+            "--trace-dir",
+            str(tmp_path / "seam-cancel-trace"),
+            "--model",
+            "gpt-stream",
+            "-p",
+            "cancel mid stream",
+        ],
+        env={"OPENAI_API_KEY": "sk-test"},
+        home=home,
+        out=out_c,
+        err=err_c,
+        provider_registry=_mock_registry(
+            lambda req: httpx.Response(
+                200, headers={"Content-Type": "text/event-stream"}, stream=CancelOnSecondChunk()
+            )
+        ),
+        shell_backend_factory=FakeShellBackend,
+    )
+    assert code_c == 130
+    assert out_c.getvalue() == "partial\n"
+    assert "[cancelled]" in err_c.getvalue()

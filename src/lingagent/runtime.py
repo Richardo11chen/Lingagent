@@ -1,0 +1,716 @@
+"""Zero-I/O configuration loading and runtime assembly factory for lingagent."""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Mapping, Sequence
+import contextlib
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+import os
+from pathlib import Path
+import tomllib
+from typing import Any, Protocol
+from uuid import uuid4
+
+from lingagent.context import BatchThresholdStrategy, FileTranscriptStore, PassThroughStrategy
+from lingagent.core.agent import AgentLoop
+from lingagent.core.io import PathPolicy, paths_overlap, resolve_path
+from lingagent.core.protocols import ContextStrategy, ShellBackend, Tool, ToolHook
+from lingagent.core.types import (
+    MIN_TOOL_OUTPUT_MAX_CHARS,
+    AgentEvent,
+    LingAgentError,
+    Profile,
+    require_finite_float,
+    require_int,
+)
+from lingagent.prompts import load_prompt
+from lingagent.providers import ProviderRegistry, default_provider_registry
+from lingagent.tools import (
+    BashTool,
+    EditFileTool,
+    ReadFileTool,
+    ShellBackendError,
+    ToolContext,
+    ToolRegistry,
+    WriteFileTool,
+    create_shell_backend,
+)
+from lingagent.trace import CallTrace, CompositeTraceSink, RunSummaryCollector
+
+__all__ = [
+    "AgentRuntime",
+    "ConfigError",
+    "RuntimeConfig",
+    "create_runtime",
+    "load_toml_config",
+    "resolve_runtime_config",
+]
+
+
+@dataclass(frozen=True)
+class _ProfilePreset:
+    prompt_name: str
+    enabled_tools: tuple[str, ...]
+    context_strategy: str
+    expose_transcript_path: bool
+    default_bash_max_timeout_s: int | None
+
+
+_PROFILE_PRESETS: dict[str, _ProfilePreset] = {
+    "assisted": _ProfilePreset(
+        prompt_name="assisted.md",
+        enabled_tools=("read_file", "write_file", "edit_file", "bash"),
+        context_strategy="batch_threshold",
+        expose_transcript_path=False,
+        default_bash_max_timeout_s=600,
+    ),
+    "freehand": _ProfilePreset(
+        prompt_name="freehand.md",
+        enabled_tools=("read_file", "write_file", "edit_file", "bash"),
+        context_strategy="pass_through",
+        expose_transcript_path=True,
+        default_bash_max_timeout_s=None,
+    ),
+}
+_SUPPORTED_PROFILES: frozenset[str] = frozenset(_PROFILE_PRESETS)
+_ALLOWED_TOP_LEVEL_KEYS: frozenset[str] = frozenset(
+    {
+        "profile",
+        "provider",
+        "model",
+        "base_url",
+        "api_key_env",
+        "vendor",
+        "timeout_s",
+        "max_turns",
+        "context_window",
+        "tool_output_max_chars",
+        "bash_max_timeout_s",
+        "allow_outside_workdir",
+        "stream",
+        "context_strategy",
+    }
+)
+_STRING_CONFIG_KEYS: tuple[str, ...] = (
+    "profile",
+    "provider",
+    "model",
+    "base_url",
+    "api_key_env",
+    "vendor",
+    "context_strategy",
+)
+_DEFAULT_BASH_TIMEOUT_S = 120
+
+
+class ConfigError(LingAgentError):
+    """Raised when CLI/runtime arguments, TOML configuration, or assembly fail."""
+
+
+class _StrategyRegistryLike(Protocol):
+    """Structural contract for context strategy registries injected into create_runtime()."""
+
+    def create(self, name: str, /, **kwargs: Any) -> ContextStrategy: ...
+
+
+@dataclass(frozen=True)
+class RuntimeConfig:
+    """Pure structured configuration shared across CLI, TUI, and Web entrypoints."""
+
+    profile: str
+    provider: str
+    model: str
+    base_url: str | None
+    api_key_env: str
+    vendor: str | None
+    timeout_s: float
+    max_turns: int
+    context_window: int | None
+    tool_output_max_chars: int
+    bash_max_timeout_s: int | None
+    allow_outside_workdir: bool
+    workdir: Path
+    session_dir: Path | None
+    resume: bool = False
+    trace_dir: Path | None = None
+    stream: bool = True
+    context_strategy: str | None = None
+
+
+@dataclass
+class AgentRuntime:
+    """Context-managed bundle of assembled session dependencies."""
+
+    agent: AgentLoop
+    session_dir: Path
+    output_dir: Path
+    trace_dir: Path
+    profile: Profile
+    policy: PathPolicy
+    _stack: contextlib.ExitStack = field(repr=False)
+
+    def close(self) -> None:
+        """Release resources registered during runtime assembly (e.g. HTTP pools)."""
+        self._stack.close()
+
+    def __enter__(self) -> AgentRuntime:
+        return self
+
+    def __exit__(self, *exc_info: object) -> None:
+        self.close()
+
+
+def _require_nonempty_str(value: object, name: str, *, source: str) -> str:
+    if not isinstance(value, str):
+        raise ConfigError(f"{source}: '{name}' must be a non-empty string")
+    stripped = value.strip()
+    if not stripped:
+        raise ConfigError(f"{source}: '{name}' must be a non-empty string")
+    return stripped
+
+
+def _require_bool(value: object, name: str, *, source: str) -> bool:
+    if not isinstance(value, bool):
+        raise ConfigError(f"{source}: '{name}' must be a boolean")
+    return value
+
+
+def _validate_config_mapping(
+    raw: Mapping[str, Any],
+    *,
+    source: str,
+    ignore_none: bool = False,
+) -> dict[str, Any]:
+    """Strictly validate a configuration mapping against the allowed key whitelist."""
+    if "api_key" in raw and raw["api_key"] is not None:
+        raise ConfigError(
+            f"{source}: plaintext 'api_key' is forbidden in TOML; configure 'api_key_env' instead."
+        )
+
+    unknown = sorted(set(raw) - _ALLOWED_TOP_LEVEL_KEYS)
+    if unknown:
+        allowed = ", ".join(sorted(_ALLOWED_TOP_LEVEL_KEYS))
+        raise ConfigError(
+            f"{source}: unknown configuration key(s): {', '.join(unknown)}. Allowed keys: {allowed}"
+        )
+
+    parsed: dict[str, Any] = {}
+    for key in _STRING_CONFIG_KEYS:
+        if key in raw:
+            val = raw[key]
+            if ignore_none and val is None:
+                continue
+            parsed[key] = _require_nonempty_str(val, key, source=source)
+
+    for bool_key in ("allow_outside_workdir", "stream"):
+        if bool_key in raw:
+            val = raw[bool_key]
+            if ignore_none and val is None:
+                continue
+            parsed[bool_key] = _require_bool(val, bool_key, source=source)
+
+    try:
+        if "timeout_s" in raw and not (ignore_none and raw["timeout_s"] is None):
+            timeout_s = require_finite_float(raw["timeout_s"], "timeout_s")
+            if timeout_s <= 0:
+                raise ValueError(f"timeout_s must be > 0, got {raw['timeout_s']!r}")
+            parsed["timeout_s"] = timeout_s
+        if "max_turns" in raw and not (ignore_none and raw["max_turns"] is None):
+            parsed["max_turns"] = require_int(raw["max_turns"], "max_turns", min_value=1)
+        if "context_window" in raw and not (ignore_none and raw["context_window"] is None):
+            parsed["context_window"] = require_int(
+                raw["context_window"], "context_window", min_value=1
+            )
+        if "tool_output_max_chars" in raw and not (
+            ignore_none and raw["tool_output_max_chars"] is None
+        ):
+            parsed["tool_output_max_chars"] = require_int(
+                raw["tool_output_max_chars"],
+                "tool_output_max_chars",
+                min_value=MIN_TOOL_OUTPUT_MAX_CHARS,
+            )
+        if "bash_max_timeout_s" in raw and not (ignore_none and raw["bash_max_timeout_s"] is None):
+            parsed["bash_max_timeout_s"] = require_int(
+                raw["bash_max_timeout_s"], "bash_max_timeout_s", min_value=1
+            )
+    except ValueError as exc:
+        raise ConfigError(f"{source}: {exc}") from exc
+
+    return parsed
+
+
+def load_toml_config(path: Path) -> dict[str, Any]:
+    """Load and validate a lingagent TOML configuration file."""
+    source = str(path)
+    try:
+        raw_text = path.read_text(encoding="utf-8")
+        data = tomllib.loads(raw_text)
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
+        raise ConfigError(f"{source}: failed to parse TOML configuration: {exc}") from exc
+    return _validate_config_mapping(data, source=source, ignore_none=False)
+
+
+def _find_user_config_path(home: Path) -> Path | None:
+    """Return user config path preferring ~/.lingagent/config.toml over lingagent.toml."""
+    base_dir = home / ".lingagent"
+    primary = base_dir / "config.toml"
+    if primary.is_file():
+        return primary
+    fallback = base_dir / "lingagent.toml"
+    if fallback.is_file():
+        return fallback
+    return None
+
+
+def _extract_env_overrides(env: Mapping[str, str]) -> dict[str, Any]:
+    mapping = {
+        "LINGAGENT_PROVIDER": "provider",
+        "LINGAGENT_MODEL": "model",
+        "LINGAGENT_BASE_URL": "base_url",
+        "LINGAGENT_API_KEY_ENV": "api_key_env",
+        "LINGAGENT_VENDOR": "vendor",
+    }
+    overrides: dict[str, Any] = {}
+    for env_key, cfg_key in mapping.items():
+        val = env.get(env_key)
+        if val is not None:
+            stripped = val.strip()
+            if stripped:
+                overrides[cfg_key] = stripped
+    return overrides
+
+
+def _resolve_optional_dir_arg(
+    raw_value: str | Path,
+    *,
+    flag_name: str,
+    base_cwd: Path,
+) -> Path:
+    if isinstance(raw_value, Path):
+        text = str(raw_value)
+    elif isinstance(raw_value, str):
+        text = raw_value
+    else:
+        raise ConfigError(f"Runtime: '{flag_name}' must be a path or non-empty string")
+    cleaned = _require_nonempty_str(text, flag_name, source="Runtime")
+    return resolve_path(cleaned, base_cwd)
+
+
+def resolve_runtime_config(
+    *,
+    workdir: str | Path | None = None,
+    env: Mapping[str, str] | None = None,
+    home: Path | None = None,
+    cwd: Path | None = None,
+    overrides: Mapping[str, Any] | None = None,
+    session_dir: str | Path | None = None,
+    resume: str | Path | None = None,
+    trace_dir: str | Path | None = None,
+) -> RuntimeConfig:
+    """Merge defaults < user TOML < project TOML < env < explicit overrides."""
+    eff_env: Mapping[str, str] = os.environ if env is None else env
+    eff_home = Path.home() if home is None else home
+    base_cwd = (Path.cwd() if cwd is None else cwd).resolve(strict=False)
+
+    resolved_workdir = (
+        _resolve_optional_dir_arg(workdir, flag_name="--workdir", base_cwd=base_cwd)
+        if workdir is not None
+        else base_cwd
+    )
+    if not resolved_workdir.exists() or not resolved_workdir.is_dir():
+        raise ConfigError(f"workdir does not exist or is not a directory: {resolved_workdir}")
+
+    if resume is not None and session_dir is not None:
+        raise ConfigError("--resume and --session-dir are mutually exclusive.")
+
+    is_resume = resume is not None
+    resolved_session_dir: Path | None = None
+    if resume is not None:
+        resolved_session_dir = _resolve_optional_dir_arg(
+            resume, flag_name="--resume", base_cwd=base_cwd
+        )
+        if (
+            not resolved_session_dir.is_dir()
+            or not (resolved_session_dir / "transcript.json").is_file()
+        ):
+            raise ConfigError(
+                f"Cannot resume session: {resolved_session_dir / 'transcript.json'} does not exist."
+            )
+    elif session_dir is not None:
+        resolved_session_dir = _resolve_optional_dir_arg(
+            session_dir, flag_name="--session-dir", base_cwd=base_cwd
+        )
+
+    resolved_trace_dir: Path | None = (
+        _resolve_optional_dir_arg(trace_dir, flag_name="--trace-dir", base_cwd=base_cwd)
+        if trace_dir is not None
+        else None
+    )
+
+    # Do NOT prefill profile/provider-dependent defaults (api_key_env, context_strategy,
+    # bash_max_timeout_s) before merging so lower-layer presets never shadow explicit overrides
+    # or get misattributed across profiles/providers.
+    merged: dict[str, Any] = {
+        "profile": "assisted",
+        "provider": "openai",
+        "model": None,
+        "base_url": None,
+        "vendor": None,
+        "timeout_s": 120.0,
+        "max_turns": 100,
+        "context_window": None,
+        "tool_output_max_chars": 40_000,
+        "allow_outside_workdir": False,
+        "stream": True,
+    }
+
+    user_toml = _find_user_config_path(eff_home)
+    if user_toml is not None:
+        merged.update(load_toml_config(user_toml))
+
+    project_toml = resolved_workdir / "lingagent.toml"
+    if project_toml.is_file():
+        merged.update(load_toml_config(project_toml))
+
+    merged.update(_extract_env_overrides(eff_env))
+    if overrides is not None:
+        merged.update(_validate_config_mapping(overrides, source="overrides", ignore_none=True))
+
+    profile_name = str(merged["profile"])
+    if profile_name not in _SUPPORTED_PROFILES:
+        supported = ", ".join(sorted(_SUPPORTED_PROFILES))
+        raise ConfigError(f"Unsupported profile '{profile_name}'. Supported profiles: {supported}")
+    preset = _PROFILE_PRESETS[profile_name]
+
+    bash_max_timeout_s = (
+        merged["bash_max_timeout_s"]
+        if "bash_max_timeout_s" in merged
+        else preset.default_bash_max_timeout_s
+    )
+    context_strategy = (
+        str(merged["context_strategy"]) if "context_strategy" in merged else preset.context_strategy
+    )
+
+    model = merged["model"]
+    if not model:
+        raise ConfigError(
+            "No model configured. Pass --model, set LINGAGENT_MODEL, or set 'model' in "
+            "lingagent.toml."
+        )
+
+    provider_name = str(merged["provider"])
+    api_key_env = (
+        str(merged["api_key_env"])
+        if "api_key_env" in merged
+        else ("ANTHROPIC_API_KEY" if provider_name == "anthropic" else "OPENAI_API_KEY")
+    )
+
+    base_url: str | None = merged["base_url"]
+    if provider_name == "openai-compatible" and not base_url:
+        raise ConfigError(
+            "Provider 'openai-compatible' requires 'base_url' (--base-url, LINGAGENT_BASE_URL, "
+            "or 'base_url' in lingagent.toml)."
+        )
+    if base_url is not None and not base_url.startswith(("http://", "https://")):
+        raise ConfigError(f"base_url must start with http:// or https://, got {base_url!r}")
+
+    return RuntimeConfig(
+        profile=profile_name,
+        provider=provider_name,
+        model=str(model),
+        base_url=base_url,
+        api_key_env=api_key_env,
+        vendor=merged["vendor"],
+        timeout_s=float(merged["timeout_s"]),
+        max_turns=int(merged["max_turns"]),
+        context_window=merged["context_window"],
+        tool_output_max_chars=int(merged["tool_output_max_chars"]),
+        bash_max_timeout_s=bash_max_timeout_s,
+        allow_outside_workdir=bool(merged["allow_outside_workdir"]),
+        workdir=resolved_workdir,
+        session_dir=resolved_session_dir,
+        resume=is_resume,
+        trace_dir=resolved_trace_dir,
+        stream=bool(merged["stream"]),
+        context_strategy=context_strategy,
+    )
+
+
+def _build_tool_registry(
+    profile: Profile,
+    shell_backend_factory: Callable[[], ShellBackend],
+    hooks: Sequence[ToolHook] = (),
+) -> ToolRegistry:
+    """Instantiate only the tools declared in profile.enabled_tools."""
+    built: list[Tool] = []
+    for tool_name in profile.enabled_tools:
+        if tool_name == "read_file":
+            built.append(ReadFileTool())
+        elif tool_name == "write_file":
+            built.append(WriteFileTool())
+        elif tool_name == "edit_file":
+            built.append(EditFileTool())
+        elif tool_name == "bash":
+            try:
+                backend = shell_backend_factory()
+            except ShellBackendError as exc:
+                raise ConfigError(f"Shell backend unavailable: {exc}") from exc
+            default_bash_timeout = (
+                min(_DEFAULT_BASH_TIMEOUT_S, profile.bash_max_timeout_s)
+                if profile.bash_max_timeout_s is not None
+                else _DEFAULT_BASH_TIMEOUT_S
+            )
+            built.append(
+                BashTool(
+                    backend,
+                    default_timeout_s=default_bash_timeout,
+                    max_timeout_s=profile.bash_max_timeout_s,
+                )
+            )
+        else:
+            raise ConfigError(f"Unsupported tool in profile: {tool_name!r}")
+    try:
+        return ToolRegistry(built, hooks=hooks)
+    except ValueError as exc:
+        raise ConfigError(f"Invalid enabled_tools configuration: {exc}") from exc
+
+
+def _build_default_strategy(name: str, *, output_dir: Path) -> ContextStrategy:
+    if name == "batch_threshold":
+        return BatchThresholdStrategy(output_dir=output_dir)
+    if name == "pass_through":
+        return PassThroughStrategy(output_dir=output_dir)
+    raise ConfigError(f"Unsupported context_strategy: {name!r}")
+
+
+def create_runtime(
+    config: RuntimeConfig,
+    *,
+    env: Mapping[str, str] | None = None,
+    home: Path | None = None,
+    on_event: Callable[[AgentEvent], None] | None = None,
+    on_trace_warning: Callable[[str], None] | None = None,
+    provider_registry: ProviderRegistry | None = None,
+    strategy_registry: _StrategyRegistryLike | None = None,
+    tool_hooks: Sequence[ToolHook] | None = None,
+    shell_backend_factory: Callable[[], ShellBackend] | None = None,
+) -> AgentRuntime:
+    """Validate layout and assemble Profile, tools, store, strategy, trace, and AgentLoop."""
+    eff_env: Mapping[str, str] = os.environ if env is None else env
+    eff_home = (Path.home() if home is None else home).resolve(strict=False)
+    eff_registry = default_provider_registry() if provider_registry is None else provider_registry
+    eff_shell_factory = (
+        create_shell_backend if shell_backend_factory is None else shell_backend_factory
+    )
+
+    if config.profile not in _SUPPORTED_PROFILES:
+        supported = ", ".join(sorted(_SUPPORTED_PROFILES))
+        raise ConfigError(
+            f"Unsupported profile '{config.profile}'. Supported profiles: {supported}"
+        )
+
+    if config.provider not in eff_registry.names():
+        available = ", ".join(eff_registry.names()) or "(none)"
+        raise ConfigError(
+            f"Unknown provider '{config.provider}'. Available providers: {available}."
+        )
+
+    if config.provider == "openai-compatible" and not config.base_url:
+        raise ConfigError(
+            "Provider 'openai-compatible' requires 'base_url' (--base-url, LINGAGENT_BASE_URL, "
+            "or 'base_url' in lingagent.toml)."
+        )
+    if config.base_url is not None and not config.base_url.startswith(("http://", "https://")):
+        raise ConfigError(f"base_url must start with http:// or https://, got {config.base_url!r}")
+
+    api_key = eff_env.get(config.api_key_env, "").strip()
+    if not api_key:
+        raise ConfigError(
+            f"Missing API key: environment variable '{config.api_key_env}' is not set or empty."
+        )
+
+    workdir = config.workdir.resolve(strict=False)
+    if not workdir.exists() or not workdir.is_dir():
+        raise ConfigError(f"workdir does not exist or is not a directory: {workdir}")
+
+    stamp = datetime.now(UTC).strftime("%Y%m%d-%H%M%S")
+    rand_suffix = uuid4().hex[:8]
+    if config.resume:
+        if config.session_dir is None:
+            raise ConfigError(
+                "Cannot resume session: session_dir must be provided when resume=True."
+            )
+        session_dir = config.session_dir.resolve(strict=False)
+        if not session_dir.is_dir() or not (session_dir / "transcript.json").is_file():
+            raise ConfigError(
+                f"Cannot resume session: {session_dir / 'transcript.json'} does not exist."
+            )
+    elif config.session_dir is not None:
+        session_dir = config.session_dir.resolve(strict=False)
+    else:
+        session_dir = (eff_home / ".lingagent" / "sessions" / f"{stamp}-{rand_suffix}").resolve(
+            strict=False
+        )
+    output_dir = (session_dir / "log" / "outputs").resolve(strict=False)
+
+    if config.trace_dir is not None:
+        trace_dir = config.trace_dir.resolve(strict=False)
+    else:
+        session_id = session_dir.name or "session"
+        if config.resume:
+            trace_dir = (
+                eff_home / ".lingagent" / "traces" / f"{session_id}-resume-{stamp}-{rand_suffix}"
+            ).resolve(strict=False)
+        else:
+            trace_dir = (eff_home / ".lingagent" / "traces" / session_id).resolve(strict=False)
+
+    preset = _PROFILE_PRESETS[config.profile]
+    strategy_name = (
+        config.context_strategy if config.context_strategy is not None else preset.context_strategy
+    )
+    try:
+        profile = Profile(
+            name=config.profile,
+            prompt_name=preset.prompt_name,
+            enabled_tools=list(preset.enabled_tools),
+            context_strategy=strategy_name,
+            expose_transcript_path=preset.expose_transcript_path,
+            enable_status_line=True,
+            max_turns=config.max_turns,
+            tool_output_max_chars=config.tool_output_max_chars,
+            allow_outside_workdir=config.allow_outside_workdir,
+            bash_max_timeout_s=config.bash_max_timeout_s,
+        )
+    except ValueError as exc:
+        raise ConfigError(f"Invalid profile configuration: {exc}") from exc
+
+    try:
+        policy = PathPolicy.from_dirs(
+            workdir,
+            output_dir=output_dir,
+            session_dir=session_dir,
+            expose_transcript_path=profile.expose_transcript_path,
+            allow_outside_workdir=profile.allow_outside_workdir,
+        )
+    except ValueError as exc:
+        raise ConfigError(
+            f"Invalid workspace/session directory layout ({exc}). "
+            "If running from ~ or ~/.lingagent, pass --session-dir and --trace-dir outside workdir."
+        ) from exc
+
+    for label, other in (
+        ("workdir", workdir),
+        ("session_dir", session_dir),
+        ("output_dir", output_dir),
+    ):
+        if paths_overlap(trace_dir, other):
+            raise ConfigError(
+                f"trace_dir ({trace_dir}) must be physically isolated from {label} ({other}). "
+                "Pass --trace-dir outside workdir and session_dir."
+            )
+
+    if session_dir.exists() and not session_dir.is_dir():
+        raise ConfigError(f"session_dir must be a directory, not a file: {session_dir}")
+    if trace_dir.exists() and not trace_dir.is_dir():
+        raise ConfigError(f"trace_dir must be a directory, not a file: {trace_dir}")
+
+    if strategy_registry is not None:
+        try:
+            strategy = strategy_registry.create(profile.context_strategy, output_dir=output_dir)
+        except (ValueError, TypeError) as exc:
+            raise ConfigError(f"Unsupported context_strategy: {exc}") from exc
+    else:
+        strategy = _build_default_strategy(profile.context_strategy, output_dir=output_dir)
+
+    tools = _build_tool_registry(profile, eff_shell_factory, hooks=tool_hooks or ())
+    tool_ctx = ToolContext(
+        workdir=workdir,
+        policy=policy,
+        output_dir=output_dir,
+        api_key_env=config.api_key_env,
+        tool_output_max_chars=profile.tool_output_max_chars,
+    )
+
+    system_prompt = load_prompt(profile.prompt_name)
+    if profile.expose_transcript_path:
+        transcript_posix = (session_dir / "transcript.json").resolve(strict=False).as_posix()
+        system_prompt = (
+            f"{system_prompt.rstrip()}\n\n"
+            "## Session Transcript\n"
+            f"- Path: `{transcript_posix}` "
+            '(JSON object `{"items": [...]}` in OpenAI Chat message format).\n'
+            "- You may inspect or carefully edit this file to trim stale context, "
+            "preserving valid tool-call/result pairings. "
+            "Invalid edits trigger automatic rollback to `.state/transcript.last_good.json`.\n"
+        )
+
+    provider_kwargs: dict[str, Any] = {
+        "api_key": api_key,
+        "model": config.model,
+        "timeout_s": config.timeout_s,
+        "stream": config.stream,
+    }
+    if config.base_url is not None:
+        provider_kwargs["base_url"] = config.base_url
+    if config.vendor is not None:
+        provider_kwargs["vendor"] = config.vendor
+
+    stack = contextlib.ExitStack()
+    try:
+        try:
+            provider = eff_registry.create(config.provider, **provider_kwargs)
+        except (ValueError, TypeError) as exc:
+            raise ConfigError(f"Failed to initialize provider '{config.provider}': {exc}") from exc
+        close_fn = getattr(provider, "close", None)
+        if callable(close_fn):
+            stack.callback(close_fn)
+
+        try:
+            store = FileTranscriptStore(session_dir)
+        except (OSError, ValueError) as exc:
+            raise ConfigError(f"Failed to initialize session store ({session_dir}): {exc}") from exc
+
+        try:
+            call_trace = CallTrace(trace_dir)
+            summary_collector = RunSummaryCollector(
+                trace_dir,
+                profile=profile.name,
+                provider=config.provider,
+                model=config.model,
+            )
+        except (OSError, ValueError) as exc:
+            raise ConfigError(f"Failed to initialize trace directory ({trace_dir}): {exc}") from exc
+        trace_sink = CompositeTraceSink(
+            [call_trace, summary_collector],
+            on_warning=on_trace_warning,
+        )
+
+        try:
+            agent = AgentLoop(
+                provider=provider,
+                tools=tools,
+                tool_ctx=tool_ctx,
+                profile=profile,
+                system_prompt=system_prompt,
+                store=store,
+                strategy=strategy,
+                trace=trace_sink,
+                on_event=on_event,
+                context_window=config.context_window,
+            )
+        except ValueError as exc:
+            raise ConfigError(f"Invalid runtime configuration: {exc}") from exc
+    except BaseException:
+        stack.close()
+        raise
+
+    return AgentRuntime(
+        agent=agent,
+        session_dir=session_dir,
+        output_dir=output_dir,
+        trace_dir=trace_dir,
+        profile=profile,
+        policy=policy,
+        _stack=stack,
+    )

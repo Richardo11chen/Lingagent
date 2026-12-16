@@ -1553,3 +1553,155 @@ def test_compaction_usage_metadata_and_superseded_event(tmp_path: Path) -> None:
         },
     }
     assert agent2.total_usage.total_tokens == 290
+
+
+def test_streaming_gate_trace_isolation_and_no_retry_after_delta(tmp_path: Path) -> None:
+    # 1. Legacy Provider without on_delta kwarg and uninspectable callable fall back cleanly.
+    class LegacyProvider:
+        def chat(
+            self,
+            system: str,
+            messages: list[Message],
+            tools: list[dict[str, Any]],
+            *,
+            cancel: threading.Event | None = None,
+            on_wire_request: Callable[[dict[str, Any], str], None] | None = None,
+        ) -> LLMResponse:
+            return LLMResponse(message=Message(role="assistant", content="legacy ok"))
+
+    legacy_agent = AgentLoop(
+        provider=LegacyProvider(),  # type: ignore[arg-type]
+        tools=FakeTools(),
+        tool_ctx=_make_ctx(tmp_path, "legacy"),
+        profile=_make_profile(),
+        system_prompt="SYS",
+    )
+    assert legacy_agent._provider_supports_on_delta is False
+    assert legacy_agent.run("hi").final_text == "legacy ok"
+
+    class TypeErrorProvider:
+        chat = object()
+
+    class BadSigCallable:
+        @property
+        def __signature__(self) -> Any:
+            raise ValueError("uninspectable signature")
+
+        def __call__(self, *args: Any, **kwargs: Any) -> Any:
+            raise AssertionError("not called")
+
+    class ValueErrorProvider:
+        chat = BadSigCallable()
+
+    assert agent_mod._supports_on_delta(TypeErrorProvider()) is False  # type: ignore[arg-type]
+    assert agent_mod._supports_on_delta(ValueErrorProvider()) is False  # type: ignore[arg-type]
+
+    # 2. acceptUpdates gate closes after return/exception; empty deltas do NOT emit or block retry.
+    captured_late_cb: list[Callable[[StreamDelta], None]] = []
+
+    class EmptyThenRetryProvider:
+        name = "empty_retry"
+
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def chat(
+            self,
+            system: str,
+            messages: list[Message],
+            tools: list[dict[str, Any]],
+            *,
+            cancel: threading.Event | None = None,
+            on_wire_request: Callable[[dict[str, Any], str], None] | None = None,
+            on_delta: Callable[[StreamDelta], None] | None = None,
+        ) -> LLMResponse:
+            self.calls += 1
+            assert on_delta is not None
+            captured_late_cb.append(on_delta)
+            if self.calls == 1:
+                # Empty delta has no payload -> must NOT lock retry or emit llm_delta.
+                on_delta(StreamDelta(kind="text", text=""))
+                raise ProviderRequestError(503, True, "transient before real tokens")
+            on_delta(StreamDelta(kind="thinking", text="ponder"))
+            on_delta(StreamDelta(kind="text", text="hello "))
+            on_delta(StreamDelta(kind="tool_call_start", tool_call_id="c1", tool_name="bash"))
+            return LLMResponse(message=Message(role="assistant", content="hello world"))
+
+    trace = RecordingTrace()
+    events: list[AgentEvent] = []
+    agent = AgentLoop(
+        provider=EmptyThenRetryProvider(),
+        tools=FakeTools(),
+        tool_ctx=_make_ctx(tmp_path, "stream"),
+        profile=_make_profile(),
+        system_prompt="SYS",
+        trace=trace,
+        on_event=events.append,
+        retry_base_delay_s=0.0,
+        retry_max_delay_s=0.0,
+    )
+    res = agent.run("go")
+    assert res.status == "completed"
+    # Retried cleanly after empty delta and transient error.
+    assert any(e.type == "retry" for e in events)
+    delta_events = [e for e in events if e.type == "llm_delta"]
+    assert [e.data for e in delta_events] == [
+        {"kind": "thinking", "text": "ponder", "tool_call_id": None, "tool_name": None},
+        {"kind": "text", "text": "hello ", "tool_call_id": None, "tool_name": None},
+        {
+            "kind": "tool_call_start",
+            "text": "",
+            "tool_call_id": "c1",
+            "tool_name": "bash",
+        },
+    ]
+    # Pure JSON dicts only (no StreamDelta object) and ZERO llm_delta inside TraceSink.
+    assert all(isinstance(e.data, dict) for e in delta_events)
+    assert not any(e.type == "llm_delta" for e in trace.events)
+
+    # Late callback invocation after return is blocked by acceptingUpdates gate.
+    captured_late_cb[-1](StreamDelta(kind="text", text="stale late chunk"))
+    assert len([e for e in events if e.type == "llm_delta"]) == 3
+
+    # 3. Once a payload delta is emitted, retryable errors must NOT silently retry.
+    class MidStreamFailProvider:
+        name = "mid_fail"
+
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def chat(
+            self,
+            system: str,
+            messages: list[Message],
+            tools: list[dict[str, Any]],
+            *,
+            cancel: threading.Event | None = None,
+            on_wire_request: Callable[[dict[str, Any], str], None] | None = None,
+            on_delta: Callable[[StreamDelta], None] | None = None,
+        ) -> LLMResponse:
+            self.calls += 1
+            assert on_delta is not None
+            on_delta(StreamDelta(kind="text", text="partial "))
+            captured_late_cb.append(on_delta)
+            raise RateLimitError(0.0, "mid-stream drop")
+
+    mid_provider = MidStreamFailProvider()
+    mid_events: list[AgentEvent] = []
+    mid_agent = AgentLoop(
+        provider=mid_provider,
+        tools=FakeTools(),
+        tool_ctx=_make_ctx(tmp_path, "midfail"),
+        profile=_make_profile(),
+        system_prompt="SYS",
+        on_event=mid_events.append,
+        retry_base_delay_s=0.0,
+        retry_max_delay_s=0.0,
+    )
+    mid_res = mid_agent.run("go")
+    assert mid_res.status == "error"
+    assert mid_provider.calls == 1
+    assert not any(e.type == "retry" for e in mid_events)
+    # Gate also closed after exception.
+    captured_late_cb[-1](StreamDelta(kind="text", text="after exception"))
+    assert len([e for e in mid_events if e.type == "llm_delta"]) == 1

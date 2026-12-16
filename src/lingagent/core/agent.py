@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 import copy
+import inspect
 import threading
 import time
 from typing import Any
@@ -30,6 +31,7 @@ from lingagent.core.types import (
     ProviderRequestError,
     RateLimitError,
     RunStatus,
+    StreamDelta,
     ToolCall,
     ToolResult,
     Usage,
@@ -69,6 +71,41 @@ def _serialize_usage(usage: Usage) -> dict[str, Any]:
 def _format_tokens(count: int) -> str:
     """Format a token count compactly for status lines."""
     return f"{count / 1000:.1f}k" if count >= 1_000 else str(count)
+
+
+class _StreamAttemptGate:
+    """Per-attempt gate enforcing acceptingUpdates and emitted-delta retry lockout."""
+
+    def __init__(self, emit: Callable[[StreamDelta], None]) -> None:
+        self._emit = emit
+        self.accepting = True
+        self.emitted_delta = False
+
+    def __call__(self, delta: StreamDelta) -> None:
+        if not self.accepting or not delta.has_payload():
+            return
+        self.emitted_delta = True
+        self._emit(delta)
+
+    def close(self) -> None:
+        self.accepting = False
+
+
+def _supports_on_delta(provider: Provider) -> bool:
+    """Check whether provider.chat accepts the optional on_delta keyword argument."""
+    try:
+        sig = inspect.signature(provider.chat)
+    except (ValueError, TypeError):
+        return False
+    for param in sig.parameters.values():
+        if param.kind == inspect.Parameter.VAR_KEYWORD:
+            return True
+        if param.name == "on_delta" and param.kind in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        ):
+            return True
+    return False
 
 
 class InMemoryTranscriptStore:
@@ -194,6 +231,7 @@ class AgentLoop:
 
         # Fail fast on unknown tool names and keep wire tool specs stable for prompt caching.
         self._tool_specs: list[dict[str, Any]] = tools.specs(profile.enabled_tools)
+        self._provider_supports_on_delta = _supports_on_delta(provider)
         self._total_usage = Usage()
         self._last_prompt_tokens = 0
 
@@ -224,6 +262,12 @@ class AgentLoop:
             self._trace.on_event(event)
         if self._on_event is not None:
             self._on_event(event)
+
+    def _emit_stream_delta(self, delta: StreamDelta, *, turn: int) -> None:
+        """Forward a live streaming delta solely to on_event (never into TraceSink)."""
+        if self._on_event is None:
+            return
+        self._on_event(AgentEvent(type="llm_delta", data=delta.to_dict(), turn=turn))
 
     def _build_status_line(self, turn: int) -> str:
         parts = [f"turn={turn}/{self._profile.max_turns}"]
@@ -322,15 +366,30 @@ class AgentLoop:
         for attempt in range(self._max_retries + 1):
             if cancel is not None and cancel.is_set():
                 raise CancelledError("Cancelled before provider request")
+            gate = _StreamAttemptGate(lambda delta: self._emit_stream_delta(delta, turn=turn))
             try:
-                return self._provider.chat(
-                    self._system_prompt,
-                    wire_messages,
-                    self._tool_specs,
-                    cancel=cancel,
-                    on_wire_request=on_wire,
-                )
+                try:
+                    if self._provider_supports_on_delta:
+                        return self._provider.chat(
+                            self._system_prompt,
+                            wire_messages,
+                            self._tool_specs,
+                            cancel=cancel,
+                            on_wire_request=on_wire,
+                            on_delta=gate,
+                        )
+                    return self._provider.chat(
+                        self._system_prompt,
+                        wire_messages,
+                        self._tool_specs,
+                        cancel=cancel,
+                        on_wire_request=on_wire,
+                    )
+                finally:
+                    gate.close()
             except (RateLimitError, ProviderRequestError) as exc:
+                if gate.emitted_delta:
+                    raise
                 if isinstance(exc, ProviderRequestError) and not exc.retryable:
                     raise
                 if attempt >= self._max_retries:

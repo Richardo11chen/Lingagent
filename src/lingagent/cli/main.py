@@ -1,10 +1,9 @@
-"""CLI composition root: configuration loading, agent assembly, and REPL."""
+"""CLI composition root: argument parsing, streaming event rendering, and REPL."""
 
 from __future__ import annotations
 
 import argparse
 from collections.abc import Callable, Mapping, Sequence
-import contextlib
 from dataclasses import dataclass
 from datetime import UTC, datetime
 import os
@@ -13,204 +12,57 @@ import signal
 import sys
 import threading
 import time
-import tomllib
 from typing import Any, TextIO
 from uuid import uuid4
 
 from lingagent.context import (
-    BatchThresholdStrategy,
-    FileTranscriptStore,
-    PassThroughStrategy,
     clone_session,
     find_safe_turn_boundaries,
     fork_session,
     read_transcript_items,
 )
 from lingagent.core.agent import AgentLoop
-from lingagent.core.io import PathPolicy, paths_overlap, resolve_path
-from lingagent.core.protocols import ContextStrategy, ShellBackend, Tool
+from lingagent.core.io import paths_overlap, resolve_path
+from lingagent.core.protocols import ShellBackend
 from lingagent.core.types import (
     MIN_TOOL_OUTPUT_MAX_CHARS,
     AgentEvent,
     AgentRunResult,
     LingAgentError,
-    Profile,
     ProviderError,
     Usage,
     require_finite_float,
     require_int,
 )
-from lingagent.prompts import load_prompt
 from lingagent.providers import ProviderRegistry, default_provider_registry
-from lingagent.tools import (
-    BashTool,
-    EditFileTool,
-    ReadFileTool,
-    ShellBackendError,
-    ToolContext,
-    ToolRegistry,
-    WriteFileTool,
-    create_shell_backend,
+from lingagent.runtime import (
+    ConfigError,
+    RuntimeConfig,
+    create_runtime,
+    resolve_runtime_config,
 )
-from lingagent.trace import CallTrace, CompositeTraceSink, RunSummaryCollector
+from lingagent.tools import create_shell_backend
 
+__all__ = ["CLIConfig", "ConfigError", "load_config", "main"]
 
-@dataclass(frozen=True)
-class _ProfilePreset:
-    prompt_name: str
-    enabled_tools: tuple[str, ...]
-    context_strategy: str
-    expose_transcript_path: bool
-    default_bash_max_timeout_s: int | None
-
-
-_PROFILE_PRESETS: dict[str, _ProfilePreset] = {
-    "assisted": _ProfilePreset(
-        prompt_name="assisted.md",
-        enabled_tools=("read_file", "write_file", "edit_file", "bash"),
-        context_strategy="batch_threshold",
-        expose_transcript_path=False,
-        default_bash_max_timeout_s=600,
-    ),
-    "freehand": _ProfilePreset(
-        prompt_name="freehand.md",
-        enabled_tools=("read_file", "write_file", "edit_file", "bash"),
-        context_strategy="pass_through",
-        expose_transcript_path=True,
-        default_bash_max_timeout_s=None,
-    ),
-}
-_SUPPORTED_PROFILES: frozenset[str] = frozenset(_PROFILE_PRESETS)
-_ALLOWED_TOP_LEVEL_KEYS: frozenset[str] = frozenset(
-    {
-        "profile",
-        "provider",
-        "model",
-        "base_url",
-        "api_key_env",
-        "vendor",
-        "timeout_s",
-        "max_turns",
-        "context_window",
-        "tool_output_max_chars",
-        "bash_max_timeout_s",
-        "allow_outside_workdir",
-    }
-)
-_DEFAULT_BASH_TIMEOUT_S = 120
 _IDLE_EXIT_CONFIRM_WINDOW_S = 2.0
 
 
-class ConfigError(LingAgentError):
-    """Raised when CLI arguments, TOML configuration, or runtime assembly fail."""
-
-
 @dataclass(frozen=True)
-class CLIConfig:
-    """Resolved, validated runtime configuration for a CLI session."""
+class CLIConfig(RuntimeConfig):
+    """Runtime configuration extended with CLI-only execution flags."""
 
-    profile: str
-    provider: str
-    model: str
-    base_url: str | None
-    api_key_env: str
-    vendor: str | None
-    timeout_s: float
-    max_turns: int
-    context_window: int | None
-    tool_output_max_chars: int
-    bash_max_timeout_s: int | None
-    allow_outside_workdir: bool
-    workdir: Path
-    session_dir: Path | None
-    prompt: str | None
-    resume: bool = False
-    trace_dir: Path | None = None
+    prompt: str | None = None
+    show_thinking: bool = False
 
 
-def _require_nonempty_str(value: object, name: str, *, source: str) -> str:
+def _require_cli_nonempty_str(value: object, name: str) -> str:
     if not isinstance(value, str):
-        raise ConfigError(f"{source}: '{name}' must be a non-empty string")
+        raise ConfigError(f"CLI: '{name}' must be a non-empty string")
     stripped = value.strip()
     if not stripped:
-        raise ConfigError(f"{source}: '{name}' must be a non-empty string")
+        raise ConfigError(f"CLI: '{name}' must be a non-empty string")
     return stripped
-
-
-def _require_bool(value: object, name: str, *, source: str) -> bool:
-    if not isinstance(value, bool):
-        raise ConfigError(f"{source}: '{name}' must be a boolean")
-    return value
-
-
-def _load_toml_file(path: Path) -> dict[str, Any]:
-    source = str(path)
-    try:
-        raw_text = path.read_text(encoding="utf-8")
-        data = tomllib.loads(raw_text)
-    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
-        raise ConfigError(f"{source}: failed to parse TOML configuration: {exc}") from exc
-
-    if "api_key" in data:
-        raise ConfigError(
-            f"{source}: plaintext 'api_key' is forbidden in TOML; configure 'api_key_env' instead."
-        )
-
-    unknown = sorted(set(data) - _ALLOWED_TOP_LEVEL_KEYS)
-    if unknown:
-        allowed = ", ".join(sorted(_ALLOWED_TOP_LEVEL_KEYS))
-        raise ConfigError(
-            f"{source}: unknown configuration key(s): {', '.join(unknown)}. Allowed keys: {allowed}"
-        )
-
-    parsed: dict[str, Any] = {}
-    for key in ("profile", "provider", "model", "base_url", "api_key_env", "vendor"):
-        if key in data:
-            parsed[key] = _require_nonempty_str(data[key], key, source=source)
-
-    if "allow_outside_workdir" in data:
-        parsed["allow_outside_workdir"] = _require_bool(
-            data["allow_outside_workdir"], "allow_outside_workdir", source=source
-        )
-
-    try:
-        if "timeout_s" in data:
-            timeout_s = require_finite_float(data["timeout_s"], "timeout_s")
-            if timeout_s <= 0:
-                raise ValueError(f"timeout_s must be > 0, got {data['timeout_s']!r}")
-            parsed["timeout_s"] = timeout_s
-        if "max_turns" in data:
-            parsed["max_turns"] = require_int(data["max_turns"], "max_turns", min_value=1)
-        if "context_window" in data:
-            parsed["context_window"] = require_int(
-                data["context_window"], "context_window", min_value=1
-            )
-        if "tool_output_max_chars" in data:
-            parsed["tool_output_max_chars"] = require_int(
-                data["tool_output_max_chars"],
-                "tool_output_max_chars",
-                min_value=MIN_TOOL_OUTPUT_MAX_CHARS,
-            )
-        if "bash_max_timeout_s" in data:
-            parsed["bash_max_timeout_s"] = require_int(
-                data["bash_max_timeout_s"], "bash_max_timeout_s", min_value=1
-            )
-    except ValueError as exc:
-        raise ConfigError(f"{source}: {exc}") from exc
-
-    return parsed
-
-
-def _find_user_config_path(home: Path) -> Path | None:
-    """Return user config path preferring ~/.lingagent/config.toml over lingagent.toml."""
-    base_dir = home / ".lingagent"
-    primary = base_dir / "config.toml"
-    if primary.is_file():
-        return primary
-    fallback = base_dir / "lingagent.toml"
-    if fallback.is_file():
-        return fallback
-    return None
 
 
 def _build_arg_parser() -> argparse.ArgumentParser:
@@ -227,14 +79,17 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--provider",
         default=None,
-        help="Provider name (e.g. openai, openai-compatible).",
+        help="Provider name (e.g. openai, openai-compatible, anthropic).",
     )
     parser.add_argument("--model", default=None, help="Model identifier.")
     parser.add_argument("--base-url", default=None, help="Provider API base URL.")
     parser.add_argument(
         "--api-key-env",
         default=None,
-        help="Environment variable holding the API key (default: OPENAI_API_KEY).",
+        help=(
+            "Environment variable holding the API key "
+            "(default: provider-specific, e.g. OPENAI_API_KEY / ANTHROPIC_API_KEY)."
+        ),
     )
     parser.add_argument("--vendor", default=None, help="Vendor tag for raw_extra isolation.")
     parser.add_argument(
@@ -243,6 +98,23 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--max-turns", type=int, default=None, help="Max turns per run.")
     parser.add_argument(
         "--context-window", type=int, default=None, help="Model context window in tokens."
+    )
+    parser.add_argument(
+        "--context-strategy",
+        default=None,
+        help="Context compaction strategy name (overrides profile default).",
+    )
+    parser.add_argument(
+        "--stream",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Enable or disable SSE response streaming (default: enabled).",
+    )
+    parser.add_argument(
+        "--show-thinking",
+        action="store_true",
+        default=False,
+        help="Stream model thinking output live to stderr instead of a turn indicator.",
     )
     parser.add_argument(
         "--tool-output-max-chars",
@@ -293,30 +165,20 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _extract_env_overrides(env: Mapping[str, str]) -> dict[str, Any]:
-    mapping = {
-        "LINGAGENT_PROVIDER": "provider",
-        "LINGAGENT_MODEL": "model",
-        "LINGAGENT_BASE_URL": "base_url",
-        "LINGAGENT_API_KEY_ENV": "api_key_env",
-        "LINGAGENT_VENDOR": "vendor",
-    }
-    overrides: dict[str, Any] = {}
-    for env_key, cfg_key in mapping.items():
-        val = env.get(env_key)
-        if val is not None:
-            stripped = val.strip()
-            if stripped:
-                overrides[cfg_key] = stripped
-    return overrides
-
-
 def _extract_cli_overrides(ns: argparse.Namespace) -> dict[str, Any]:
     overrides: dict[str, Any] = {}
-    for key in ("profile", "provider", "model", "base_url", "api_key_env", "vendor"):
+    for key in (
+        "profile",
+        "provider",
+        "model",
+        "base_url",
+        "api_key_env",
+        "vendor",
+        "context_strategy",
+    ):
         val = getattr(ns, key)
         if val is not None:
-            overrides[key] = _require_nonempty_str(val, f"--{key.replace('_', '-')}", source="CLI")
+            overrides[key] = _require_cli_nonempty_str(val, f"--{key.replace('_', '-')}")
 
     try:
         if ns.timeout_s is not None:
@@ -345,6 +207,8 @@ def _extract_cli_overrides(ns: argparse.Namespace) -> dict[str, Any]:
 
     if ns.allow_outside_workdir is not None:
         overrides["allow_outside_workdir"] = ns.allow_outside_workdir
+    if ns.stream is not None:
+        overrides["stream"] = ns.stream
     return overrides
 
 
@@ -359,115 +223,41 @@ def load_config(
     parser = _build_arg_parser()
     ns = parser.parse_args(list(argv) if argv is not None else None)
 
-    base_cwd = cwd.resolve(strict=False)
-    workdir = (
-        resolve_path(_require_nonempty_str(ns.workdir, "--workdir", source="CLI"), base_cwd)
-        if ns.workdir is not None
-        else base_cwd
-    )
-    if not workdir.exists() or not workdir.is_dir():
-        raise ConfigError(f"workdir does not exist or is not a directory: {workdir}")
-
-    if ns.resume is not None and ns.session_dir is not None:
-        raise ConfigError("--resume and --session-dir are mutually exclusive.")
-
-    resume = ns.resume is not None
-    session_dir: Path | None = None
-    if ns.resume is not None:
-        session_dir = resolve_path(
-            _require_nonempty_str(ns.resume, "--resume", source="CLI"), base_cwd
-        )
-        if not session_dir.is_dir() or not (session_dir / "transcript.json").is_file():
-            raise ConfigError(
-                f"Cannot resume session: {session_dir / 'transcript.json'} does not exist."
-            )
-    elif ns.session_dir is not None:
-        session_dir = resolve_path(
-            _require_nonempty_str(ns.session_dir, "--session-dir", source="CLI"), base_cwd
-        )
-
-    trace_dir: Path | None = (
-        resolve_path(_require_nonempty_str(ns.trace_dir, "--trace-dir", source="CLI"), base_cwd)
-        if ns.trace_dir is not None
-        else None
-    )
     prompt: str | None = (
-        _require_nonempty_str(ns.prompt, "--prompt", source="CLI")
-        if ns.prompt is not None
-        else None
+        _require_cli_nonempty_str(ns.prompt, "--prompt") if ns.prompt is not None else None
     )
-
-    merged: dict[str, Any] = {
-        "profile": "assisted",
-        "provider": "openai",
-        "model": None,
-        "base_url": None,
-        "api_key_env": "OPENAI_API_KEY",
-        "vendor": None,
-        "timeout_s": 120.0,
-        "max_turns": 100,
-        "context_window": None,
-        "tool_output_max_chars": 40_000,
-        "allow_outside_workdir": False,
-    }
-
-    user_toml = _find_user_config_path(home)
-    if user_toml is not None:
-        merged.update(_load_toml_file(user_toml))
-
-    project_toml = workdir / "lingagent.toml"
-    if project_toml.is_file():
-        merged.update(_load_toml_file(project_toml))
-
-    merged.update(_extract_env_overrides(env))
-    merged.update(_extract_cli_overrides(ns))
-
-    profile_name = str(merged["profile"])
-    if profile_name not in _SUPPORTED_PROFILES:
-        supported = ", ".join(sorted(_SUPPORTED_PROFILES))
-        raise ConfigError(f"Unsupported profile '{profile_name}'. Supported profiles: {supported}")
-    preset = _PROFILE_PRESETS[profile_name]
-    bash_max_timeout_s = (
-        merged["bash_max_timeout_s"]
-        if "bash_max_timeout_s" in merged
-        else preset.default_bash_max_timeout_s
+    overrides = _extract_cli_overrides(ns)
+    rt_cfg = resolve_runtime_config(
+        workdir=ns.workdir,
+        env=env,
+        home=home,
+        cwd=cwd,
+        overrides=overrides,
+        session_dir=ns.session_dir,
+        resume=ns.resume,
+        trace_dir=ns.trace_dir,
     )
-
-    model = merged["model"]
-    if not model:
-        raise ConfigError(
-            "No model configured. Pass --model, set LINGAGENT_MODEL, or set 'model' in "
-            "lingagent.toml."
-        )
-
-    provider_name = str(merged["provider"])
-    base_url: str | None = merged["base_url"]
-    if provider_name == "openai-compatible" and not base_url:
-        raise ConfigError(
-            "Provider 'openai-compatible' requires 'base_url' (--base-url, LINGAGENT_BASE_URL, "
-            "or 'base_url' in lingagent.toml)."
-        )
-    if base_url is not None and not base_url.startswith(("http://", "https://")):
-        raise ConfigError(f"base_url must start with http:// or https://, got {base_url!r}")
-
     return CLIConfig(
-        profile=profile_name,
-        provider=provider_name,
-        model=str(model),
-        base_url=base_url,
-        api_key_env=str(merged["api_key_env"]),
-        vendor=merged["vendor"],
-        timeout_s=float(merged["timeout_s"]),
-        max_turns=int(merged["max_turns"]),
-        context_window=merged["context_window"],
-        tool_output_max_chars=int(merged["tool_output_max_chars"]),
-        bash_max_timeout_s=bash_max_timeout_s,
-        allow_outside_workdir=bool(merged["allow_outside_workdir"]),
-        workdir=workdir,
-        session_dir=session_dir,
+        profile=rt_cfg.profile,
+        provider=rt_cfg.provider,
+        model=rt_cfg.model,
+        base_url=rt_cfg.base_url,
+        api_key_env=rt_cfg.api_key_env,
+        vendor=rt_cfg.vendor,
+        timeout_s=rt_cfg.timeout_s,
+        max_turns=rt_cfg.max_turns,
+        context_window=rt_cfg.context_window,
+        tool_output_max_chars=rt_cfg.tool_output_max_chars,
+        bash_max_timeout_s=rt_cfg.bash_max_timeout_s,
+        allow_outside_workdir=rt_cfg.allow_outside_workdir,
+        workdir=rt_cfg.workdir,
+        session_dir=rt_cfg.session_dir,
+        resume=rt_cfg.resume,
+        trace_dir=rt_cfg.trace_dir,
+        stream=rt_cfg.stream,
+        context_strategy=rt_cfg.context_strategy,
         prompt=prompt,
-        resume=resume,
-        trace_dir=trace_dir,
+        show_thinking=bool(ns.show_thinking),
     )
 
 
@@ -479,13 +269,64 @@ def _format_usage_line(usage: Usage) -> str:
 
 
 class _EventRenderer:
-    """Render AgentEvent progress concisely without polluting stdout final answers."""
+    """Render live streaming deltas to stdout and lifecycle status concisely to stderr."""
 
-    def __init__(self, err: TextIO) -> None:
+    def __init__(self, out: TextIO, err: TextIO, *, show_thinking: bool = False) -> None:
+        self._out = out
         self._err = err
+        self._show_thinking = show_thinking
+        self.streamed_text_this_turn = False
+        self.stdout_needs_newline = False
+        self.shown_thinking_notice_this_turn = False
+        self.stderr_thinking_needs_newline = False
+
+    def _flush_stdout_newline(self) -> None:
+        if self.stdout_needs_newline:
+            self._out.write("\n")
+            self._out.flush()
+            self.stdout_needs_newline = False
+
+    def _flush_thinking_newline(self) -> None:
+        if self.stderr_thinking_needs_newline:
+            self._err.write("\n")
+            self._err.flush()
+            self.stderr_thinking_needs_newline = False
+
+    def _reset_turn_state(self) -> None:
+        self.streamed_text_this_turn = False
+        self.stdout_needs_newline = False
+        self.shown_thinking_notice_this_turn = False
+        self.stderr_thinking_needs_newline = False
 
     def __call__(self, event: AgentEvent) -> None:
-        if event.type == "tool_start":
+        if event.type == "run_start":
+            self._reset_turn_state()
+        elif event.type == "turn_start":
+            self._flush_thinking_newline()
+            self._flush_stdout_newline()
+            self._reset_turn_state()
+        elif event.type == "llm_delta":
+            kind = event.data.get("kind")
+            text = event.data.get("text", "")
+            if kind == "thinking" and isinstance(text, str) and text:
+                self._flush_stdout_newline()
+                if self._show_thinking:
+                    self._err.write(text)
+                    self._err.flush()
+                    self.stderr_thinking_needs_newline = not text.endswith("\n")
+                elif not self.shown_thinking_notice_this_turn:
+                    self._err.write("[thinking...]\n")
+                    self._err.flush()
+                    self.shown_thinking_notice_this_turn = True
+            elif kind == "text" and isinstance(text, str) and text:
+                self._flush_thinking_newline()
+                self._out.write(text)
+                self._out.flush()
+                self.streamed_text_this_turn = True
+                self.stdout_needs_newline = not text.endswith("\n")
+        elif event.type == "tool_start":
+            self._flush_thinking_newline()
+            self._flush_stdout_newline()
             name = event.data.get("name", "?")
             self._err.write(f"[tool] {name} ...\n")
             self._err.flush()
@@ -498,6 +339,8 @@ class _EventRenderer:
                 self._err.write(f"[tool] {name} -> {status}\n")
             self._err.flush()
         elif event.type == "retry":
+            self._flush_thinking_newline()
+            self._flush_stdout_newline()
             attempt = event.data.get("attempt", "?")
             max_retries = event.data.get("max_retries", "?")
             delay_s = event.data.get("delay_s", 0.0)
@@ -505,16 +348,23 @@ class _EventRenderer:
             self._err.write(f"[retry {attempt}/{max_retries}] waiting {delay_s:.1f}s ({error})\n")
             self._err.flush()
         elif event.type == "context_compacted":
+            self._flush_thinking_newline()
+            self._flush_stdout_newline()
             kind = event.data.get("kind", "compaction")
             before = event.data.get("before_tokens", 0)
             after = event.data.get("after_tokens", 0)
             self._err.write(f"[compact] {kind}: {before} -> {after} tokens\n")
             self._err.flush()
         elif event.type == "error":
+            self._flush_thinking_newline()
+            self._flush_stdout_newline()
             err_type = event.data.get("error_type", "Error")
             msg = event.data.get("error", "")
             self._err.write(f"[error] {err_type}: {msg}\n")
             self._err.flush()
+        elif event.type == "run_end":
+            self._flush_thinking_newline()
+            self._flush_stdout_newline()
 
 
 def _run_with_sigint_cancel(agent: AgentLoop, prompt: str, err: TextIO) -> AgentRunResult:
@@ -556,12 +406,23 @@ def _exit_code_for_run(result: AgentRunResult) -> int:
     return 1
 
 
-def _print_run_result(result: AgentRunResult, out: TextIO, err: TextIO) -> None:
-    if result.final_text:
+def _print_run_result(
+    result: AgentRunResult,
+    out: TextIO,
+    err: TextIO,
+    *,
+    renderer: _EventRenderer | None = None,
+) -> None:
+    already_streamed = renderer is not None and renderer.streamed_text_this_turn
+    if not already_streamed and result.final_text:
         out.write(result.final_text)
         if not result.final_text.endswith("\n"):
             out.write("\n")
         out.flush()
+    elif already_streamed and renderer is not None and renderer.stdout_needs_newline:
+        out.write("\n")
+        out.flush()
+        renderer.stdout_needs_newline = False
     if result.status == "cancelled":
         err.write("[cancelled]\n")
         err.flush()
@@ -597,44 +458,6 @@ def _resolve_session_target(
             f"trace_dir ({trace_dir.as_posix()})."
         )
     return target_dir
-
-
-def _build_tool_registry(
-    profile: Profile,
-    shell_backend_factory: Callable[[], ShellBackend],
-) -> ToolRegistry:
-    """Instantiate only the tools declared in profile.enabled_tools."""
-    built: list[Tool] = []
-    for tool_name in profile.enabled_tools:
-        if tool_name == "read_file":
-            built.append(ReadFileTool())
-        elif tool_name == "write_file":
-            built.append(WriteFileTool())
-        elif tool_name == "edit_file":
-            built.append(EditFileTool())
-        elif tool_name == "bash":
-            try:
-                backend = shell_backend_factory()
-            except ShellBackendError as exc:
-                raise ConfigError(f"Shell backend unavailable: {exc}") from exc
-            default_bash_timeout = (
-                min(_DEFAULT_BASH_TIMEOUT_S, profile.bash_max_timeout_s)
-                if profile.bash_max_timeout_s is not None
-                else _DEFAULT_BASH_TIMEOUT_S
-            )
-            built.append(
-                BashTool(
-                    backend,
-                    default_timeout_s=default_bash_timeout,
-                    max_timeout_s=profile.bash_max_timeout_s,
-                )
-            )
-        else:
-            raise ConfigError(f"Unsupported tool in profile: {tool_name!r}")
-    try:
-        return ToolRegistry(built)
-    except ValueError as exc:
-        raise ConfigError(f"Invalid enabled_tools configuration: {exc}") from exc
 
 
 def _summarize_fork_boundary(items: Sequence[dict[str, Any]], cut_idx: int) -> str:
@@ -813,6 +636,7 @@ def _run_repl(
     home: Path,
     out: TextIO,
     err: TextIO,
+    renderer: _EventRenderer,
     input_fn: Callable[[str], str],
     clock: Callable[[], float],
 ) -> int:
@@ -865,195 +689,7 @@ def _run_repl(
             continue
 
         result = _run_with_sigint_cancel(agent, line, err)
-        _print_run_result(result, out, err)
-
-
-@dataclass(frozen=True)
-class _AssembledSession:
-    """Runtime bundle returned by _assemble_runtime for single-shot or REPL execution."""
-
-    agent: AgentLoop
-    session_dir: Path
-    output_dir: Path
-    trace_dir: Path
-    profile: Profile
-    policy: PathPolicy
-
-
-def _assemble_runtime(
-    config: CLIConfig,
-    *,
-    env: Mapping[str, str],
-    home: Path,
-    err: TextIO,
-    stack: contextlib.ExitStack,
-    provider_registry: ProviderRegistry,
-    shell_backend_factory: Callable[[], ShellBackend],
-) -> _AssembledSession:
-    """Validate layout and assemble Profile, tools, store, strategy, trace, and AgentLoop."""
-    if config.provider not in provider_registry.names():
-        available = ", ".join(provider_registry.names()) or "(none)"
-        raise ConfigError(
-            f"Unknown provider '{config.provider}'. Available providers: {available}."
-        )
-
-    api_key = env.get(config.api_key_env, "").strip()
-    if not api_key:
-        raise ConfigError(
-            f"Missing API key: environment variable '{config.api_key_env}' is not set or empty."
-        )
-
-    stamp = datetime.now(UTC).strftime("%Y%m%d-%H%M%S")
-    rand_suffix = uuid4().hex[:8]
-    session_dir = config.session_dir
-    if session_dir is None:
-        session_dir = home / ".lingagent" / "sessions" / f"{stamp}-{rand_suffix}"
-    output_dir = session_dir / "log" / "outputs"
-
-    if config.trace_dir is not None:
-        trace_dir = config.trace_dir
-    else:
-        session_id = session_dir.resolve(strict=False).name or "session"
-        if config.resume:
-            trace_dir = (
-                home / ".lingagent" / "traces" / f"{session_id}-resume-{stamp}-{rand_suffix}"
-            )
-        else:
-            trace_dir = home / ".lingagent" / "traces" / session_id
-
-    preset = _PROFILE_PRESETS[config.profile]
-    profile = Profile(
-        name=config.profile,
-        prompt_name=preset.prompt_name,
-        enabled_tools=list(preset.enabled_tools),
-        context_strategy=preset.context_strategy,
-        expose_transcript_path=preset.expose_transcript_path,
-        enable_status_line=True,
-        max_turns=config.max_turns,
-        tool_output_max_chars=config.tool_output_max_chars,
-        allow_outside_workdir=config.allow_outside_workdir,
-        bash_max_timeout_s=config.bash_max_timeout_s,
-    )
-
-    try:
-        policy = PathPolicy.from_dirs(
-            config.workdir,
-            output_dir=output_dir,
-            session_dir=session_dir,
-            expose_transcript_path=profile.expose_transcript_path,
-            allow_outside_workdir=profile.allow_outside_workdir,
-        )
-    except ValueError as exc:
-        raise ConfigError(
-            f"Invalid workspace/session directory layout ({exc}). "
-            "If running from ~ or ~/.lingagent, pass --session-dir and --trace-dir outside workdir."
-        ) from exc
-
-    for label, other in (
-        ("workdir", config.workdir),
-        ("session_dir", session_dir),
-        ("output_dir", output_dir),
-    ):
-        if paths_overlap(trace_dir, other):
-            raise ConfigError(
-                f"trace_dir ({trace_dir}) must be physically isolated from {label} ({other}). "
-                "Pass --trace-dir outside workdir and session_dir."
-            )
-
-    if session_dir.exists() and not session_dir.is_dir():
-        raise ConfigError(f"session_dir must be a directory, not a file: {session_dir}")
-    if trace_dir.exists() and not trace_dir.is_dir():
-        raise ConfigError(f"trace_dir must be a directory, not a file: {trace_dir}")
-
-    tools = _build_tool_registry(profile, shell_backend_factory)
-    tool_ctx = ToolContext(
-        workdir=config.workdir,
-        policy=policy,
-        output_dir=output_dir,
-        api_key_env=config.api_key_env,
-        tool_output_max_chars=profile.tool_output_max_chars,
-    )
-
-    strategy: ContextStrategy
-    if profile.context_strategy == "batch_threshold":
-        strategy = BatchThresholdStrategy(output_dir=output_dir)
-    elif profile.context_strategy == "pass_through":
-        strategy = PassThroughStrategy(output_dir=output_dir)
-    else:
-        raise ConfigError(f"Unsupported context_strategy: {profile.context_strategy!r}")
-
-    system_prompt = load_prompt(profile.prompt_name)
-    if profile.expose_transcript_path:
-        transcript_posix = (session_dir / "transcript.json").resolve(strict=False).as_posix()
-        system_prompt = (
-            f"{system_prompt.rstrip()}\n\n"
-            "## Session Transcript\n"
-            f"- Path: `{transcript_posix}` "
-            '(JSON object `{"items": [...]}` in OpenAI Chat message format).\n'
-            "- You may inspect or carefully edit this file to trim stale context, "
-            "preserving valid tool-call/result pairings. "
-            "Invalid edits trigger automatic rollback to `.state/transcript.last_good.json`.\n"
-        )
-
-    provider_kwargs: dict[str, Any] = {
-        "api_key": api_key,
-        "model": config.model,
-        "timeout_s": config.timeout_s,
-    }
-    if config.base_url is not None:
-        provider_kwargs["base_url"] = config.base_url
-    if config.vendor is not None:
-        provider_kwargs["vendor"] = config.vendor
-
-    provider = provider_registry.create(config.provider, **provider_kwargs)
-    close_fn = getattr(provider, "close", None)
-    if callable(close_fn):
-        stack.callback(close_fn)
-
-    def _on_trace_warning(message: str) -> None:
-        err.write(f"[trace] {message}\n")
-        err.flush()
-
-    try:
-        store = FileTranscriptStore(session_dir)
-    except (OSError, ValueError) as exc:
-        raise ConfigError(f"Failed to initialize session store ({session_dir}): {exc}") from exc
-
-    try:
-        call_trace = CallTrace(trace_dir)
-        summary_collector = RunSummaryCollector(
-            trace_dir,
-            profile=profile.name,
-            provider=config.provider,
-            model=config.model,
-        )
-    except (OSError, ValueError) as exc:
-        raise ConfigError(f"Failed to initialize trace directory ({trace_dir}): {exc}") from exc
-    trace_sink = CompositeTraceSink(
-        [call_trace, summary_collector],
-        on_warning=_on_trace_warning,
-    )
-
-    agent = AgentLoop(
-        provider=provider,
-        tools=tools,
-        tool_ctx=tool_ctx,
-        profile=profile,
-        system_prompt=system_prompt,
-        store=store,
-        strategy=strategy,
-        trace=trace_sink,
-        on_event=_EventRenderer(err),
-        context_window=config.context_window,
-    )
-    return _AssembledSession(
-        agent=agent,
-        session_dir=session_dir,
-        output_dir=output_dir,
-        trace_dir=trace_dir,
-        profile=profile,
-        policy=policy,
-    )
+        _print_run_result(result, out, err, renderer=renderer)
 
 
 def main(
@@ -1080,19 +716,24 @@ def main(
 
     try:
         config = load_config(argv, env=eff_env, home=eff_home, cwd=Path.cwd())
-        with contextlib.ExitStack() as stack:
-            runtime = _assemble_runtime(
-                config,
-                env=eff_env,
-                home=eff_home,
-                err=eff_err,
-                stack=stack,
-                provider_registry=eff_registry,
-                shell_backend_factory=eff_shell_factory,
-            )
+        renderer = _EventRenderer(eff_out, eff_err, show_thinking=config.show_thinking)
+
+        def _on_trace_warning(message: str) -> None:
+            eff_err.write(f"[trace] {message}\n")
+            eff_err.flush()
+
+        with create_runtime(
+            config,
+            env=eff_env,
+            home=eff_home,
+            on_event=renderer,
+            on_trace_warning=_on_trace_warning,
+            provider_registry=eff_registry,
+            shell_backend_factory=eff_shell_factory,
+        ) as runtime:
             if config.prompt is not None:
                 result = _run_with_sigint_cancel(runtime.agent, config.prompt, eff_err)
-                _print_run_result(result, eff_out, eff_err)
+                _print_run_result(result, eff_out, eff_err, renderer=renderer)
                 return _exit_code_for_run(result)
             return _run_repl(
                 agent=runtime.agent,
@@ -1102,6 +743,7 @@ def main(
                 home=eff_home,
                 out=eff_out,
                 err=eff_err,
+                renderer=renderer,
                 input_fn=input_fn,
                 clock=clock,
             )

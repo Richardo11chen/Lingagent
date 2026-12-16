@@ -10,6 +10,7 @@ SRC_ROOT = Path(__file__).resolve().parent.parent / "src" / "lingagent"
 PACKAGE_SRC_ROOT = SRC_ROOT.parent
 EXTENSION_PACKAGES = ("tools", "providers", "context", "trace")
 ENTRY_PACKAGES = ("cli", "tui", "web")
+SHARED_ENTRY_MODULES = ("runtime",)
 
 
 def _is_subpackage(module_name: str, target_prefix: str) -> bool:
@@ -90,7 +91,9 @@ def test_extension_packages_do_not_cross_import() -> None:
         if not pkg_dir.exists():
             continue
         forbidden_targets = tuple(
-            f"lingagent.{other}" for other in (*EXTENSION_PACKAGES, *ENTRY_PACKAGES) if other != pkg
+            f"lingagent.{other}"
+            for other in (*EXTENSION_PACKAGES, *ENTRY_PACKAGES, *SHARED_ENTRY_MODULES)
+            if other != pkg
         )
         for py_file in pkg_dir.rglob("*.py"):
             for mod in _extract_imported_modules(py_file):
@@ -105,14 +108,17 @@ def test_import_extractor_catches_relative_top_level_and_third_party() -> None:
         [
             "from ..tools import registry",
             "from .. import tui",
+            "from .. import runtime",
             "from . import io",
             "from lingagent import tools, web",
+            "from lingagent import runtime",
             "import httpx",
         ]
     )
     extracted = _extract_imported_modules_from_source(sample, core_types)
     assert "lingagent.tools.registry" in extracted
     assert "lingagent.tui" in extracted
+    assert "lingagent.runtime" in extracted
     assert "lingagent.core.io" in extracted
     assert "lingagent.tools" in extracted
     assert "lingagent.web" in extracted
