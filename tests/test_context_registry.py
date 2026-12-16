@@ -52,10 +52,14 @@ def test_register_create_and_names_sorted() -> None:
 def test_duplicate_name_fail_fast() -> None:
     registry = ContextStrategyRegistry()
     registry.register("dup", _CustomStrategy)
+    # A different factory makes an overwrite-then-raise regression observable.
     with pytest.raises(ValueError, match="Duplicate context strategy name: dup"):
-        registry.register("dup", _CustomStrategy)
+        registry.register("dup", lambda **kwargs: _CustomStrategy(marker="usurper"))
     # The original factory stays intact after the rejected re-registration.
     assert registry.names() == ["dup"]
+    strategy = registry.create("dup")
+    assert isinstance(strategy, _CustomStrategy)
+    assert strategy.marker == "default"
 
 
 def test_unknown_name_fail_fast_lists_available() -> None:
