@@ -10,7 +10,7 @@ import json
 from pathlib import Path
 from typing import Any
 
-from lingagent.core.io import atomic_write_bytes
+from lingagent.core.io import atomic_write_bytes, paths_overlap
 from lingagent.core.types import InvalidTranscriptError, Message, require_int
 
 _INTERRUPTED_TOOL_CONTENT = "[Interrupted before tool finished]"
@@ -61,11 +61,19 @@ def _is_tool_message(item: object) -> bool:
 def _validate_session_dirs(source_session_dir: Path, target_session_dir: Path) -> tuple[Path, Path]:
     src = source_session_dir.resolve(strict=False)
     dst = target_session_dir.resolve(strict=False)
-    if src.is_relative_to(dst) or dst.is_relative_to(src):
+    if paths_overlap(src, dst):
         raise ValueError(
             f"target_session_dir ({dst}) must not equal or overlap with source_session_dir ({src})."
         )
     return src, dst
+
+
+def read_transcript_items(session_dir: Path) -> list[dict[str, Any]]:
+    """Read and validate transcript.json without mutating disk or store sync state."""
+    transcript_path = session_dir.resolve(strict=False) / "transcript.json"
+    if not transcript_path.exists():
+        raise FileNotFoundError(f"Transcript not found: {transcript_path.as_posix()}")
+    return _parse_transcript_bytes(transcript_path.read_bytes())
 
 
 def find_safe_turn_boundaries(items: Sequence[dict[str, Any]]) -> list[int]:
@@ -378,11 +386,7 @@ def clone_session(source_session_dir: Path, target_session_dir: Path) -> Path:
 def fork_session(source_session_dir: Path, target_session_dir: Path, *, cut_index: int) -> Path:
     """Fork a session at a safe turn boundary, writing .state/meta.json and transcript.json."""
     src, dst = _validate_session_dirs(source_session_dir, target_session_dir)
-    src_transcript = src / "transcript.json"
-    if not src_transcript.exists():
-        raise FileNotFoundError(f"Source transcript not found: {src_transcript.as_posix()}")
-
-    items = _parse_transcript_bytes(src_transcript.read_bytes())
+    items = read_transcript_items(src)
     validated_cut = require_int(cut_index, "cut_index", min_value=0)
     boundaries = find_safe_turn_boundaries(items)
     if validated_cut not in boundaries:

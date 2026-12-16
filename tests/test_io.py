@@ -16,6 +16,7 @@ from lingagent.core.io import (
     PathPolicy,
     atomic_write_bytes,
     normalize_msys_path,
+    paths_overlap,
     resolve_path,
     to_display_path,
     truncate_middle,
@@ -458,3 +459,47 @@ def test_truncate_middle_full_path_hint_and_tiny_budget() -> None:
 
     three = truncate_middle(content, 3, full_path=full)
     assert three == content[:3]
+
+
+def test_paths_overlap(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    parent = tmp_path / "workspace"
+    child = parent / "nested" / "sub"
+    sibling = tmp_path / "other"
+    foo = tmp_path / "foo"
+    foo2 = tmp_path / "foo2"
+
+    # Identical and parent/child bidirectional checks (works on non-existent paths too).
+    assert paths_overlap(parent, parent)
+    assert paths_overlap(parent, child)
+    assert paths_overlap(child, parent)
+
+    # Prefix collision and siblings must not count as overlapping.
+    assert not paths_overlap(foo, foo2)
+    assert not paths_overlap(parent, sibling)
+
+    # Relative paths and ".." segments are resolved relative to CWD.
+    parent.mkdir(parents=True)
+    sibling.mkdir()
+    monkeypatch.chdir(parent)
+    assert paths_overlap(Path("."), Path("nested/leaf"))
+    assert paths_overlap(Path("nested/.."), parent)
+    assert not paths_overlap(Path("."), Path("../other"))
+    assert paths_overlap(Path("../other"), sibling)
+
+
+def test_paths_overlap_symlink(tmp_path: Path) -> None:
+    parent = tmp_path / "parent"
+    child = parent / "child"
+    sibling = tmp_path / "sibling"
+    child.mkdir(parents=True)
+    sibling.mkdir()
+
+    link_dir = tmp_path / "link_to_child"
+    try:
+        link_dir.symlink_to(child, target_is_directory=True)
+    except OSError as exc:
+        pytest.skip(f"OS symlink creation unavailable: {exc}")
+
+    assert paths_overlap(link_dir, parent)
+    assert paths_overlap(parent, link_dir)
+    assert not paths_overlap(link_dir, sibling)

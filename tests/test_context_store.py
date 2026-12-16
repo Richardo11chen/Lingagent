@@ -17,6 +17,7 @@ from lingagent.context import (
     clone_session,
     find_safe_turn_boundaries,
     fork_session,
+    read_transcript_items,
     repair_orphan_tool_calls,
 )
 from lingagent.context import store as store_mod
@@ -718,3 +719,44 @@ def test_agent_loop_repl_idle_edit_corrupt_and_crash_orphan_resume(tmp_path: Pat
         for m in resumed_provider.calls[0]
     )
     assert any(kind == "repair_orphans" for kind, _, _, _ in resumed_trace.edits)
+
+
+def test_read_transcript_items_readonly_and_strict_validation(tmp_path: Path) -> None:
+    # Missing session directory / transcript.json raises FileNotFoundError without creating files.
+    missing_dir = tmp_path / "missing_sess"
+    with pytest.raises(FileNotFoundError):
+        read_transcript_items(missing_dir)
+    assert not missing_dir.exists()
+
+    # Read-only helper must read updated disk contents without consuming FileTranscriptStore sync.
+    sess_dir = tmp_path / "sess"
+    store = FileTranscriptStore(sess_dir)
+    store.append([{"role": "user", "content": "initial"}])
+    store.commit_good()
+
+    edited_items = [{"role": "user", "content": "externally edited"}]
+    atomic_write_bytes(
+        sess_dir / "transcript.json",
+        (json.dumps({"items": edited_items}) + "\n").encode("utf-8"),
+    )
+    assert read_transcript_items(sess_dir) == edited_items
+    assert store.sync_external_edits() is True
+    assert store.load() == edited_items
+
+    # Strict validation rejects corrupt JSON, UTF-8 BOM, non-dict items, and invalid Message roles.
+    bad_dir = tmp_path / "bad_sess"
+    for bad_bytes in (
+        b"{not json",
+        b'\xef\xbb\xbf{"items": []}\n',
+        b'{"items": ["not-a-dict"]}\n',
+        b'{"items": [{"role": "unknown_role", "content": "x"}]}\n',
+    ):
+        atomic_write_bytes(bad_dir / "transcript.json", bad_bytes)
+        with pytest.raises(InvalidTranscriptError):
+            read_transcript_items(bad_dir)
+
+    # Directory named transcript.json raises OSError instead of succeeding silently.
+    dir_tx = tmp_path / "dir_tx_sess"
+    (dir_tx / "transcript.json").mkdir(parents=True)
+    with pytest.raises(OSError):
+        read_transcript_items(dir_tx)

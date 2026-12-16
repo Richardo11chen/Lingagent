@@ -7,7 +7,6 @@ from collections.abc import Callable, Mapping, Sequence
 import contextlib
 from dataclasses import dataclass
 from datetime import UTC, datetime
-import json
 import os
 from pathlib import Path
 import signal
@@ -25,15 +24,15 @@ from lingagent.context import (
     clone_session,
     find_safe_turn_boundaries,
     fork_session,
+    read_transcript_items,
 )
 from lingagent.core.agent import AgentLoop
-from lingagent.core.io import PathPolicy, resolve_path
+from lingagent.core.io import PathPolicy, paths_overlap, resolve_path
 from lingagent.core.protocols import ContextStrategy, ShellBackend, Tool
 from lingagent.core.types import (
     MIN_TOOL_OUTPUT_MAX_CHARS,
     AgentEvent,
     AgentRunResult,
-    InvalidTranscriptError,
     LingAgentError,
     Profile,
     ProviderError,
@@ -644,13 +643,6 @@ def _new_session_dir(home: Path) -> Path:
     return home / ".lingagent" / "sessions" / f"{stamp}-{uuid4().hex[:8]}"
 
 
-def _paths_overlap(a: Path, b: Path) -> bool:
-    """Return True if two paths are equal or one is nested inside the other."""
-    ra = a.resolve(strict=False)
-    rb = b.resolve(strict=False)
-    return ra.is_relative_to(rb) or rb.is_relative_to(ra)
-
-
 def _resolve_session_target(
     raw_target: str,
     *,
@@ -661,12 +653,12 @@ def _resolve_session_target(
     """Resolve /clone or /fork target relative to ~/.lingagent/sessions and block overlaps."""
     sessions_root = home / ".lingagent" / "sessions"
     target_dir = resolve_path(raw_target, sessions_root) if raw_target else _new_session_dir(home)
-    if _paths_overlap(target_dir, workdir):
+    if paths_overlap(target_dir, workdir):
         raise ValueError(
             f"Target session directory ({target_dir.as_posix()}) must not overlap "
             f"workdir ({workdir.as_posix()})."
         )
-    if trace_dir is not None and _paths_overlap(target_dir, trace_dir):
+    if trace_dir is not None and paths_overlap(target_dir, trace_dir):
         raise ValueError(
             f"Target session directory ({target_dir.as_posix()}) must not overlap "
             f"trace_dir ({trace_dir.as_posix()})."
@@ -710,24 +702,6 @@ def _build_tool_registry(
         return ToolRegistry(built)
     except ValueError as exc:
         raise ConfigError(f"Invalid enabled_tools configuration: {exc}") from exc
-
-
-def _read_transcript_items_readonly(session_dir: Path) -> list[dict[str, Any]]:
-    """Read transcript.json without touching FileTranscriptStore external-edit tracking."""
-    transcript_path = session_dir / "transcript.json"
-    if not transcript_path.is_file():
-        raise FileNotFoundError(f"Transcript not found: {transcript_path.as_posix()}")
-    try:
-        data = json.loads(transcript_path.read_bytes().decode("utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise InvalidTranscriptError(
-            f"Failed to read transcript {transcript_path.as_posix()}: {exc}"
-        ) from exc
-    if not isinstance(data, dict) or not isinstance(data.get("items"), list):
-        raise InvalidTranscriptError(
-            f"Transcript must be a JSON object with an 'items' list: {transcript_path.as_posix()}"
-        )
-    return data["items"]
 
 
 def _summarize_fork_boundary(items: Sequence[dict[str, Any]], cut_idx: int) -> str:
@@ -847,7 +821,7 @@ def _handle_slash_command(
         eff_home = Path.home() if home is None else home
         if not arg:
             try:
-                items = _read_transcript_items_readonly(session_dir)
+                items = read_transcript_items(session_dir)
             except (LingAgentError, ValueError, OSError) as exc:
                 err.write(f"[fork error] {type(exc).__name__}: {exc}\n")
                 err.flush()
@@ -1048,7 +1022,7 @@ def _assemble_runtime(
         ("session_dir", session_dir),
         ("output_dir", output_dir),
     ):
-        if _paths_overlap(trace_dir, other):
+        if paths_overlap(trace_dir, other):
             raise ConfigError(
                 f"trace_dir ({trace_dir}) must be physically isolated from {label} ({other}). "
                 "Pass --trace-dir outside workdir and session_dir."

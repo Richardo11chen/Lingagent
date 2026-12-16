@@ -11,6 +11,7 @@ from lingagent.context import (
     estimate_messages_tokens,
     find_safe_turn_boundaries,
     fork_session,
+    read_transcript_items,
     repair_orphan_tool_calls,
 )
 from lingagent.core import (
@@ -49,6 +50,7 @@ from lingagent.core import (
     Usage,
     atomic_write_bytes,
     normalize_msys_path,
+    paths_overlap,
     resolve_path,
     to_display_path,
     truncate_middle,
@@ -147,6 +149,8 @@ __all__ = [
     "find_safe_turn_boundaries",
     "fork_session",
     "normalize_msys_path",
+    "paths_overlap",
+    "read_transcript_items",
     "reconstruct_request",
     "repair_orphan_tool_calls",
     "resolve_path",

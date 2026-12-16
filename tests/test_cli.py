@@ -736,6 +736,8 @@ def test_stage3_facade_exports_and_freehand_profile_defaults(tmp_path: Path) -> 
         "estimate_messages_tokens",
         "find_safe_turn_boundaries",
         "fork_session",
+        "paths_overlap",
+        "read_transcript_items",
         "reconstruct_request",
         "repair_orphan_tool_calls",
     ):
@@ -1714,3 +1716,40 @@ def test_enabled_tools_wiring_and_invalid_store_or_trace_dirs(
     )
     assert code_corrupt_trace == 2
     assert "Error: Failed to initialize trace directory" in err_corrupt_trace.getvalue()
+
+
+def test_repl_fork_listing_rejects_invalid_message_entry(tmp_path: Path) -> None:
+    home, workdir = _make_home_and_work(tmp_path)
+    sess_dir = tmp_path / "invalid-msg-sess"
+    trace_dir = tmp_path / "invalid-msg-trace"
+    atomic_write_bytes(
+        sess_dir / "transcript.json",
+        b'{"items": [{"role": "bogus", "content": "bad"}]}\n',
+    )
+
+    commands = iter(["/fork", "/exit"])
+    out, err = io.StringIO(), io.StringIO()
+    code = main(
+        [
+            "--workdir",
+            str(workdir),
+            "--resume",
+            str(sess_dir),
+            "--trace-dir",
+            str(trace_dir),
+            "--model",
+            "gpt-test",
+        ],
+        env={"OPENAI_API_KEY": "sk-test"},
+        home=home,
+        out=out,
+        err=err,
+        input_fn=lambda _prompt: next(commands),
+        provider_registry=_mock_registry(
+            lambda req: _ok_response({"role": "assistant", "content": "ok"})
+        ),
+        shell_backend_factory=FakeShellBackend,
+    )
+    assert code == 0
+    assert "Safe fork boundaries:" not in out.getvalue()
+    assert "[fork error] InvalidTranscriptError:" in err.getvalue()
