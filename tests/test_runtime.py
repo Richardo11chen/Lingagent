@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 import threading
 from typing import Any
@@ -10,8 +11,8 @@ import httpx
 import pytest
 
 import lingagent
-from lingagent.context import BatchThresholdStrategy
-from lingagent.core.protocols import ContextStrategy, Provider
+from lingagent.context import BatchThresholdStrategy, ContextStrategyRegistry
+from lingagent.core.protocols import Provider
 from lingagent.core.types import (
     AgentEvent,
     CompactionResult,
@@ -19,7 +20,7 @@ from lingagent.core.types import (
     ShellRunResult,
     ToolResult,
 )
-from lingagent.providers import OpenAIChatProvider, ProviderRegistry
+from lingagent.providers import AnthropicProvider, OpenAIChatProvider, ProviderRegistry
 from lingagent.runtime import (
     AgentRuntime,
     ConfigError,
@@ -28,6 +29,7 @@ from lingagent.runtime import (
     load_toml_config,
     resolve_runtime_config,
 )
+from lingagent.trace import reconstruct_request
 
 
 class _FakeShellBackend:
@@ -59,9 +61,12 @@ def _make_home_work(tmp_path: Path) -> tuple[Path, Path]:
 def test_runtime_public_exports_and_toml_validation(tmp_path: Path) -> None:
     for sym in (
         "AgentRuntime",
+        "AnthropicProvider",
         "ConfigError",
+        "ContextStrategyRegistry",
         "RuntimeConfig",
         "create_runtime",
+        "default_context_strategy_registry",
         "load_toml_config",
         "resolve_runtime_config",
     ):
@@ -240,15 +245,14 @@ def test_create_runtime_context_manager_stream_hooks_and_custom_strategy(tmp_pat
         ) -> CompactionResult | None:
             return None
 
-    class _CustomStrategyRegistry:
-        def __init__(self) -> None:
-            self.calls: list[tuple[str, Path]] = []
+    strategy_calls: list[tuple[str, Path]] = []
+    strat_reg = ContextStrategyRegistry()
 
-        def create(self, name: str, /, **kwargs: Any) -> ContextStrategy:
-            self.calls.append((name, kwargs["output_dir"]))
-            if name == "custom_strat":
-                return _CustomStrategy()
-            raise ValueError(f"Unknown strategy: {name}")
+    def build_custom_strategy(*, output_dir: Path) -> _CustomStrategy:
+        strategy_calls.append(("custom_strat", output_dir))
+        return _CustomStrategy()
+
+    strat_reg.register("custom_strat", build_custom_strategy)
 
     class _RecordingHook:
         def __init__(self) -> None:
@@ -261,7 +265,6 @@ def test_create_runtime_context_manager_stream_hooks_and_custom_strategy(tmp_pat
         def after_tool(self, name: str, args: dict[str, Any], result: ToolResult, ctx: Any) -> None:
             self.seen.append(f"after:{name}")
 
-    strat_reg = _CustomStrategyRegistry()
     hook = _RecordingHook()
     events: list[AgentEvent] = []
     warnings: list[str] = []
@@ -293,7 +296,7 @@ def test_create_runtime_context_manager_stream_hooks_and_custom_strategy(tmp_pat
     ) as rt:
         assert isinstance(rt, AgentRuntime)
         assert recorded_stream_flags == [False]
-        assert strat_reg.calls == [("custom_strat", sess_dir / "log" / "outputs")]
+        assert strategy_calls == [("custom_strat", sess_dir / "log" / "outputs")]
         assert isinstance(rt.agent._strategy, _CustomStrategy)
         res = rt.agent.run("read note", cancel=None)
         assert res.status == "completed"
@@ -343,8 +346,9 @@ def test_create_runtime_cleans_up_provider_on_mid_assembly_failure(tmp_path: Pat
         ),
     )
 
-    # Unknown context_strategy fails BEFORE creating provider or session artifacts.
+    # Unknown context_strategy fails BEFORE creating provider or session/trace dirs.
     bad_strat_sess = tmp_path / "sess-bad-strat"
+    bad_strat_trace = tmp_path / "trace-bad-strat"
     cfg_bad_strat = RuntimeConfig(
         profile="assisted",
         provider="openai",
@@ -360,10 +364,13 @@ def test_create_runtime_cleans_up_provider_on_mid_assembly_failure(tmp_path: Pat
         allow_outside_workdir=False,
         workdir=workdir,
         session_dir=bad_strat_sess,
-        trace_dir=tmp_path / "trace-bad-strat",
+        trace_dir=bad_strat_trace,
         context_strategy="nonexistent",
     )
-    with pytest.raises(ConfigError, match="Unsupported context_strategy"):
+    with pytest.raises(
+        ConfigError,
+        match=r"Unsupported context_strategy: .*batch_threshold, pass_through",
+    ):
         create_runtime(
             cfg_bad_strat,
             env={"OPENAI_API_KEY": "sk-test"},
@@ -373,6 +380,7 @@ def test_create_runtime_cleans_up_provider_on_mid_assembly_failure(tmp_path: Pat
         )
     assert created == []
     assert not bad_strat_sess.exists()
+    assert not bad_strat_trace.exists()
 
     # Corrupt trace dir fails AFTER provider creation -> provider pool must still be closed.
     bad_trace = tmp_path / "corrupt-trace"
@@ -477,12 +485,9 @@ def test_create_runtime_direct_config_guards_and_path_normalization(
             shell_backend_factory=lambda: _FakeShellBackend(),
         )
 
-    # 3. TypeError from mismatched custom provider / strategy factory maps to ConfigError.
-    class _BadStratReg:
-        def create(self, name: str) -> ContextStrategy:
-            return BatchThresholdStrategy(output_dir=None)
-
-    bad_strat_reg = _BadStratReg()
+    # 3. TypeError / ValueError from strategy & provider registries map cleanly to ConfigError.
+    bad_strat_reg = ContextStrategyRegistry()
+    bad_strat_reg.register("batch_threshold", lambda: BatchThresholdStrategy(output_dir=None))
     cfg_ok = RuntimeConfig(
         profile="assisted",
         provider="openai",
@@ -506,7 +511,7 @@ def test_create_runtime_direct_config_guards_and_path_normalization(
             env={"OPENAI_API_KEY": "sk-test"},
             home=home,
             provider_registry=reg,
-            strategy_registry=bad_strat_reg,  # type: ignore[arg-type]
+            strategy_registry=bad_strat_reg,
             shell_backend_factory=lambda: _FakeShellBackend(),
         )
 
@@ -559,3 +564,248 @@ def test_create_runtime_direct_config_guards_and_path_normalization(
         assert rt_rel.trace_dir.is_absolute()
         assert rt_rel.session_dir == (base_dir / "rel-sess").resolve(strict=False)
         assert rt_rel.trace_dir == (base_dir / "rel-trace").resolve(strict=False)
+
+
+def _anthropic_sse_response(
+    *,
+    input_tokens: int,
+    cache_read_input_tokens: int,
+    cache_creation_input_tokens: int,
+    output_tokens: int,
+    text_chunks: list[str],
+    stop_reason: str = "end_turn",
+) -> httpx.Response:
+    events: list[dict[str, Any]] = [
+        {
+            "type": "message_start",
+            "message": {
+                "id": "msg_seam",
+                "model": "claude-test",
+                "role": "assistant",
+                "content": [],
+                "usage": {
+                    "input_tokens": input_tokens,
+                    "cache_read_input_tokens": cache_read_input_tokens,
+                    "cache_creation_input_tokens": cache_creation_input_tokens,
+                },
+            },
+        },
+        {
+            "type": "content_block_start",
+            "index": 0,
+            "content_block": {"type": "text", "text": ""},
+        },
+    ]
+    for piece in text_chunks:
+        events.append(
+            {
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": {"type": "text_delta", "text": piece},
+            }
+        )
+    events.extend(
+        [
+            {"type": "content_block_stop", "index": 0},
+            {
+                "type": "message_delta",
+                "delta": {"stop_reason": stop_reason},
+                "usage": {"output_tokens": output_tokens},
+            },
+            {"type": "message_stop"},
+        ]
+    )
+    payload = "".join(f"event: {ev['type']}\ndata: {json.dumps(ev)}\n\n" for ev in events)
+    return httpx.Response(
+        200,
+        headers={"content-type": "text/event-stream"},
+        content=payload.encode("utf-8"),
+    )
+
+
+def test_seam_create_runtime_anthropic_stream_batch_compaction_and_trace(tmp_path: Path) -> None:
+    """Seam Test #2: AnthropicProvider(stream=True) + BatchThreshold + CallTrace via runtime."""
+    home, workdir = _make_home_work(tmp_path)
+    sess_dir = tmp_path / "sess-ant"
+    trace_dir = tmp_path / "trace-ant"
+
+    cfg = resolve_runtime_config(
+        workdir=workdir,
+        env={},
+        home=home,
+        cwd=workdir,
+        session_dir=sess_dir,
+        trace_dir=trace_dir,
+        overrides={
+            "provider": "anthropic",
+            "model": "claude-test",
+            "profile": "assisted",
+            "context_window": 2000,
+            "stream": True,
+        },
+    )
+    assert cfg.api_key_env == "ANTHROPIC_API_KEY"
+    assert cfg.base_url is None
+    assert cfg.context_strategy == "batch_threshold"
+    assert cfg.stream is True
+
+    captured_bodies: list[dict[str, Any]] = []
+    turn1_long_text = "Detailed plan segment. " * 200  # ~4600 chars (~1150 est tokens > keep=1000)
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        assert req.url.path.endswith("/messages")
+        assert req.headers.get("x-api-key") == "sk-ant-seam"
+        assert req.headers.get("anthropic-version") == "2023-06-01"
+        body = json.loads(req.content.decode("utf-8"))
+        assert body.get("stream") is True
+        msgs = body.get("messages", [])
+        # Enforce strict Anthropic alternation and no empty text blocks (would 400 on real API).
+        for idx, msg in enumerate(msgs):
+            if idx > 0 and msgs[idx - 1].get("role") == msg.get("role"):
+                return httpx.Response(
+                    400,
+                    json={
+                        "type": "error",
+                        "error": {
+                            "type": "invalid_request_error",
+                            "message": "roles must alternate",
+                        },
+                    },
+                )
+            content = msg.get("content")
+            if isinstance(content, list):
+                for blk in content:
+                    if isinstance(blk, dict) and blk.get("type") == "text":
+                        assert blk.get("text") != ""
+            elif isinstance(content, str):
+                assert content != ""
+
+        captured_bodies.append(body)
+        req_num = len(captured_bodies)
+        if req_num == 1:
+            tools = body.get("tools", [])
+            assert len(tools) == 4
+            assert all("input_schema" in t for t in tools)
+            # prompt_tokens = 100 + 1100 + 500 = 1700 >= int(2000 * 0.80) = 1600.
+            return _anthropic_sse_response(
+                input_tokens=100,
+                cache_read_input_tokens=1100,
+                cache_creation_input_tokens=500,
+                output_tokens=200,
+                text_chunks=[turn1_long_text],
+            )
+        if req_num == 2:
+            # Step B summary compaction call (on_delta=None still streams; tools must be absent/[]).
+            assert not body.get("tools")
+            return _anthropic_sse_response(
+                input_tokens=80,
+                cache_read_input_tokens=20,
+                cache_creation_input_tokens=0,
+                output_tokens=30,
+                text_chunks=["<summary>\nTurn 1 discussed project plan.\n</summary>"],
+            )
+        if req_num == 3:
+            # Disk transcript has [user(<summary>), user("turn 2 follow-up")]; provider must merge.
+            assert len(msgs) == 1
+            assert msgs[0]["role"] == "user"
+            blocks = msgs[0]["content"]
+            assert isinstance(blocks, list)
+            assert len(blocks) == 2
+            assert "Turn 1 discussed project plan." in blocks[0]["text"]
+            assert blocks[1]["text"].startswith("turn 2 follow-up")
+            return _anthropic_sse_response(
+                input_tokens=120,
+                cache_read_input_tokens=60,
+                cache_creation_input_tokens=20,
+                output_tokens=40,
+                text_chunks=["Final ", "answer."],
+            )
+        raise AssertionError(f"Unexpected request #{req_num}")
+
+    transport = httpx.MockTransport(handler)
+    reg = ProviderRegistry()
+    reg.register("anthropic", lambda **kwargs: AnthropicProvider(transport=transport, **kwargs))
+
+    events: list[AgentEvent] = []
+    with create_runtime(
+        cfg,
+        env={"ANTHROPIC_API_KEY": "sk-ant-seam"},
+        home=home,
+        on_event=events.append,
+        provider_registry=reg,
+        shell_backend_factory=lambda: _FakeShellBackend(),
+    ) as rt:
+        assert isinstance(rt.agent._strategy, BatchThresholdStrategy)
+
+        res1 = rt.agent.run("turn 1 question")
+        assert res1.status == "completed"
+        assert res1.usage.prompt_tokens == 1700
+        assert res1.usage.cached_tokens == 1100
+        assert res1.usage.completion_tokens == 200
+        assert res1.usage.total_tokens == 1900
+        assert rt.agent.last_prompt_tokens == 1700
+
+        res2 = rt.agent.run("turn 2 follow-up")
+        assert res2.status == "completed"
+        assert res2.final_text == "Final answer."
+        assert res2.usage.prompt_tokens == 300
+        assert res2.usage.cached_tokens == 80
+        assert res2.usage.completion_tokens == 70
+        assert res2.usage.total_tokens == 370
+        assert rt.agent.last_prompt_tokens == 200
+
+    assert len(captured_bodies) == 3
+
+    # on_event received live streaming deltas, while CallTrace events.jsonl stays free of llm_delta.
+    delta_texts = [
+        e.data["text"] for e in events if e.type == "llm_delta" and e.data.get("kind") == "text"
+    ]
+    assert delta_texts == [turn1_long_text, "Final ", "answer."]
+
+    persisted_events = [
+        json.loads(line)
+        for line in (trace_dir / "events.jsonl").read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert all(ev["type"] != "llm_delta" for ev in persisted_events)
+
+    # CallTrace reconstructs main-loop wire bodies losslessly (summary skips on_wire_request).
+    assert reconstruct_request(trace_dir, 0) == captured_bodies[0]
+    assert reconstruct_request(trace_dir, 1) == captured_bodies[2]
+
+    summary = json.loads((trace_dir / "run_summary.json").read_text(encoding="utf-8"))
+    assert summary["provider"] == "anthropic"
+    assert summary["compactions"] == 1
+    assert summary["tokens"] == {
+        "prompt_tokens": 2000,
+        "completion_tokens": 270,
+        "total_tokens": 2270,
+        "cached_tokens": 1180,
+    }
+
+    # Verify provider_registry=None constructs AnthropicProvider via default_provider_registry()
+    # offline without making any network request and releases its httpx.Client on exit.
+    cfg_default_ant = resolve_runtime_config(
+        workdir=workdir,
+        env={},
+        home=home,
+        cwd=workdir,
+        session_dir=tmp_path / "sess-ant-default",
+        trace_dir=tmp_path / "trace-ant-default",
+        overrides={
+            "provider": "anthropic",
+            "model": "claude-test",
+            "stream": True,
+        },
+    )
+    with create_runtime(
+        cfg_default_ant,
+        env={"ANTHROPIC_API_KEY": "sk-ant-seam"},
+        home=home,
+        shell_backend_factory=lambda: _FakeShellBackend(),
+    ) as rt_default:
+        assert isinstance(rt_default.agent._provider, AnthropicProvider)
+        assert rt_default.agent._provider.stream is True
+        assert isinstance(rt_default.agent._strategy, BatchThresholdStrategy)
+        assert not rt_default.agent._provider._client.is_closed
+    assert rt_default.agent._provider._client.is_closed

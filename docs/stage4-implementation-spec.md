@@ -158,10 +158,10 @@ Wave 1 聚焦“薄组装工厂 + 流式输出与毫秒级取消 + `ContextStrat
 
 ### Wave 1 验收测试清单
 
-- [ ] `OpenAIChatProvider(stream=True)` 与 `AnthropicProvider(stream=True)` 均能通过 `httpx.MockTransport` 离线测完流式文本/思维链/工具参数增量、流中 `CancelToken` 立即中断、首增量前退避重试 vs 已出字禁重试、`acceptingUpdates` 闸门与非 200 `response.read()` 异常翻译。
-- [ ] `AnthropicProvider` 完整测通连续 `user`/`tool_result` 合并、空 text block 过滤、`thinking_blocks` `_vendor` 隔离、两阶段 SSE usage 合并（含 cache tokens）、流内 `event: error` 与 529 重试语义、非法流式工具 JSON 的 `parse_error` 自愈。
-- [ ] `ContextStrategyRegistry` 对称通过重名/未知策略 Fail Fast 与自定义策略接入测试；`runtime.py` 与 `cli/main.py` 完成两条接缝联动测试且无架构越界导入。
-- [ ] 全量通过 `rumdl check .`、`ruff format --check .`、`ruff check .`、`pyright`、`pytest -v`。
+- [x] `OpenAIChatProvider(stream=True)` 与 `AnthropicProvider(stream=True)` 均能通过 `httpx.MockTransport` 离线测完流式文本/思维链/工具参数增量、流中 `CancelToken` 立即中断、首增量前退避重试 vs 已出字禁重试、`acceptingUpdates` 闸门与非 200 `response.read()` 异常翻译。
+- [x] `AnthropicProvider` 完整测通连续 `user`/`tool_result` 合并、空 text block 过滤、`thinking_blocks` `_vendor` 隔离、两阶段 SSE usage 合并（含 cache tokens）、流内 `event: error` 与 529 重试语义、非法流式工具 JSON 的 `parse_error` 自愈。
+- [x] `ContextStrategyRegistry` 对称通过重名/未知策略 Fail Fast 与自定义策略接入测试；`runtime.py` 与 `cli/main.py` 完成两条接缝联动测试且无架构越界导入。
+- [x] 全量通过 `rumdl check .`、`ruff format --check .`、`ruff check .`、`pyright`、`pytest -v`。
 
 ---
 

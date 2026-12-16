@@ -9,13 +9,17 @@ from datetime import UTC, datetime
 import os
 from pathlib import Path
 import tomllib
-from typing import Any, Protocol
+from typing import Any
 from uuid import uuid4
 
-from lingagent.context import BatchThresholdStrategy, FileTranscriptStore, PassThroughStrategy
+from lingagent.context import (
+    ContextStrategyRegistry,
+    FileTranscriptStore,
+    default_context_strategy_registry,
+)
 from lingagent.core.agent import AgentLoop
 from lingagent.core.io import PathPolicy, paths_overlap, resolve_path
-from lingagent.core.protocols import ContextStrategy, ShellBackend, Tool, ToolHook
+from lingagent.core.protocols import ShellBackend, Tool, ToolHook
 from lingagent.core.types import (
     MIN_TOOL_OUTPUT_MAX_CHARS,
     AgentEvent,
@@ -106,12 +110,6 @@ _DEFAULT_BASH_TIMEOUT_S = 120
 
 class ConfigError(LingAgentError):
     """Raised when CLI/runtime arguments, TOML configuration, or assembly fail."""
-
-
-class _StrategyRegistryLike(Protocol):
-    """Structural contract for context strategy registries injected into create_runtime()."""
-
-    def create(self, name: str, /, **kwargs: Any) -> ContextStrategy: ...
 
 
 @dataclass(frozen=True)
@@ -476,14 +474,6 @@ def _build_tool_registry(
         raise ConfigError(f"Invalid enabled_tools configuration: {exc}") from exc
 
 
-def _build_default_strategy(name: str, *, output_dir: Path) -> ContextStrategy:
-    if name == "batch_threshold":
-        return BatchThresholdStrategy(output_dir=output_dir)
-    if name == "pass_through":
-        return PassThroughStrategy(output_dir=output_dir)
-    raise ConfigError(f"Unsupported context_strategy: {name!r}")
-
-
 def create_runtime(
     config: RuntimeConfig,
     *,
@@ -492,7 +482,7 @@ def create_runtime(
     on_event: Callable[[AgentEvent], None] | None = None,
     on_trace_warning: Callable[[str], None] | None = None,
     provider_registry: ProviderRegistry | None = None,
-    strategy_registry: _StrategyRegistryLike | None = None,
+    strategy_registry: ContextStrategyRegistry | None = None,
     tool_hooks: Sequence[ToolHook] | None = None,
     shell_backend_factory: Callable[[], ShellBackend] | None = None,
 ) -> AgentRuntime:
@@ -500,6 +490,9 @@ def create_runtime(
     eff_env: Mapping[str, str] = os.environ if env is None else env
     eff_home = (Path.home() if home is None else home).resolve(strict=False)
     eff_registry = default_provider_registry() if provider_registry is None else provider_registry
+    eff_strategy_registry = (
+        default_context_strategy_registry() if strategy_registry is None else strategy_registry
+    )
     eff_shell_factory = (
         create_shell_backend if shell_backend_factory is None else shell_backend_factory
     )
@@ -615,13 +608,10 @@ def create_runtime(
     if trace_dir.exists() and not trace_dir.is_dir():
         raise ConfigError(f"trace_dir must be a directory, not a file: {trace_dir}")
 
-    if strategy_registry is not None:
-        try:
-            strategy = strategy_registry.create(profile.context_strategy, output_dir=output_dir)
-        except (ValueError, TypeError) as exc:
-            raise ConfigError(f"Unsupported context_strategy: {exc}") from exc
-    else:
-        strategy = _build_default_strategy(profile.context_strategy, output_dir=output_dir)
+    try:
+        strategy = eff_strategy_registry.create(profile.context_strategy, output_dir=output_dir)
+    except (ValueError, TypeError) as exc:
+        raise ConfigError(f"Unsupported context_strategy: {exc}") from exc
 
     tools = _build_tool_registry(profile, eff_shell_factory, hooks=tool_hooks or ())
     tool_ctx = ToolContext(
