@@ -4,9 +4,11 @@ from __future__ import annotations
 
 from lingagent.context import (
     BatchThresholdStrategy,
+    ContextStrategyRegistry,
     FileTranscriptStore,
     PassThroughStrategy,
     clone_session,
+    default_context_strategy_registry,
     estimate_message_tokens,
     estimate_messages_tokens,
     find_safe_turn_boundaries,
@@ -61,6 +63,7 @@ from lingagent.core import (
 # ToolContext exported here is the concrete dataclass from tools; the core
 # Protocol of the same name stays available via lingagent.core.protocols.
 from lingagent.providers import (
+    AnthropicProvider,
     OpenAIChatProvider,
     ProviderRegistry,
     default_provider_registry,
@@ -102,6 +105,7 @@ __all__ = [
     "AgentLoop",
     "AgentRunResult",
     "AgentRuntime",
+    "AnthropicProvider",
     "AuthError",
     "BashTool",
     "BatchThresholdStrategy",
@@ -112,6 +116,7 @@ __all__ = [
     "ConfigError",
     "ContextOverflowError",
     "ContextStrategy",
+    "ContextStrategyRegistry",
     "EditFileTool",
     "FileTranscriptStore",
     "GitBashShellBackend",
@@ -157,6 +162,7 @@ __all__ = [
     "clone_session",
     "create_runtime",
     "create_shell_backend",
+    "default_context_strategy_registry",
     "default_provider_registry",
     "estimate_message_tokens",
     "estimate_messages_tokens",

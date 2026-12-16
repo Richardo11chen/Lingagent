@@ -64,8 +64,10 @@ lingagent/
 │   │   └── shell.py                # [S1] ShellBackend（Win 强制 Git Bash / POSIX）
 │   ├── providers/                  # 【扩展轴 2：模型协议】
 │   │   ├── __init__.py             # [S2] ProviderRegistry
-│   │   └── openai_chat.py          # [S2] OpenAIChatProvider（S4 再增 anthropic/gemini）
+│   │   ├── openai_chat.py          # [S2] OpenAIChatProvider（S4 增加流式）
+│   │   └── anthropic.py            # [S4] AnthropicProvider（Messages API + SSE + thinking_blocks）
 │   ├── context/                    # 【扩展轴 3：记忆存储与压缩】
+│   │   ├── __init__.py             # [S4] ContextStrategyRegistry
 │   │   ├── store.py                # [S3] TranscriptStore（热编辑/tail/回滚/孤儿修补）
 │   │   └── compaction.py           # [S3] PassThrough + BatchThreshold（3入口+StepA/B）
 │   ├── trace/                      # 【扩展轴 4：可观测性】
