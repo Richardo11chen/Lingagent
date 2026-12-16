@@ -7,7 +7,9 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
 import signal
+import subprocess
 import threading
 from typing import Any
 
@@ -2344,3 +2346,152 @@ def test_repl_btw_running_sigint_stays_in_btw_subrepl(tmp_path: Path) -> None:
     assert "[cancelling current run...]" in err.getvalue()
     assert "[cancelled]" in err.getvalue()
     assert "[btw closed] questions=2 |" in err.getvalue()
+
+
+# --- Stage 4 Wave 2: REPL /rewind ---
+
+
+def test_repl_rewind_auto_checkpoint_modes_undo_and_corrupt_skip(tmp_path: Path) -> None:
+    if shutil.which("git") is None:
+        pytest.skip("git not installed")
+
+    home = tmp_path / "home"
+    home.mkdir()
+    workdir = tmp_path / "repo"
+    workdir.mkdir()
+    subprocess.run(["git", "init"], cwd=workdir, check=True, capture_output=True)
+    subprocess.run(
+        ["git", "config", "user.name", "Test User"], cwd=workdir, check=True, capture_output=True
+    )
+    subprocess.run(
+        ["git", "config", "user.email", "test@example.com"],
+        cwd=workdir,
+        check=True,
+        capture_output=True,
+    )
+    app_file = workdir / "app.py"
+    app_file.write_text("STATE = 'v0'\n", encoding="utf-8")
+    subprocess.run(["git", "add", "app.py"], cwd=workdir, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "v0"], cwd=workdir, check=True, capture_output=True)
+
+    sess_dir = tmp_path / "rewind-sess"
+    trace_dir = tmp_path / "rewind-trace"
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content)
+        msgs = body["messages"]
+        last_role = msgs[-1]["role"]
+        last_content = str(msgs[-1].get("content", ""))
+        if last_role == "user" and last_content.startswith("step1"):
+            return _ok_response({"role": "assistant", "content": "step1 done"})
+        if last_role == "user" and last_content.startswith("step2 edit"):
+            return _ok_response(
+                {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [
+                        {
+                            "id": "call_r",
+                            "type": "function",
+                            "function": {"name": "read_file", "arguments": '{"path": "app.py"}'},
+                        },
+                        {
+                            "id": "call_w",
+                            "type": "function",
+                            "function": {
+                                "name": "write_file",
+                                "arguments": json.dumps(
+                                    {"path": "app.py", "content": "STATE = 'v2'\n"}
+                                ),
+                            },
+                        },
+                    ],
+                }
+            )
+        if last_role == "tool":
+            return _ok_response({"role": "assistant", "content": "step2 wrote v2"})
+        return _ok_response({"role": "assistant", "content": "ok"})
+
+    # 1. Auto-checkpoints before step1 and step2, /rewind listing, /rewind 2 (both),
+    #    undo via /rewind 3, --chat, --code, /help, and bad flag handling.
+    cmds = [
+        "/help",
+        "/rewind",
+        "step1",
+        "step2 edit",
+        "/rewind",
+        "/rewind cp-0002",
+        "/rewind cp-0003",
+        "/rewind 2 --chat",
+        "/rewind 3 --code",
+        "/rewind 1 --chat --code",
+        "/exit",
+    ]
+
+    def input1(_prompt: str) -> str:
+        return cmds.pop(0)
+
+    out, err = io.StringIO(), io.StringIO()
+    code = main(
+        [
+            "--workdir",
+            str(workdir),
+            "--session-dir",
+            str(sess_dir),
+            "--trace-dir",
+            str(trace_dir),
+            "--model",
+            "gpt-test",
+        ],
+        env={"OPENAI_API_KEY": "sk-test"},
+        home=home,
+        out=out,
+        err=err,
+        input_fn=input1,
+        provider_registry=_mock_registry(handler),
+        shell_backend_factory=FakeShellBackend,
+    )
+    assert code == 0
+    out_text = out.getvalue()
+    assert "/rewind [id] [--chat|--code]" in out_text
+    assert "No checkpoints recorded yet." in out_text
+    assert "cp-0001" in out_text and "cp-0002" in out_text and "[code+chat]" in out_text
+    assert "Rewound to cp-0002 (chat=yes, code=yes;" in out_text
+    assert "Undo with: /rewind cp-0003" in out_text
+    assert "Rewound to cp-0003 (chat=yes, code=yes;" in out_text
+    assert "Rewound to cp-0002 (chat=yes, code=no;" in out_text
+    assert "Undo with: /rewind cp-0005 --chat" in out_text
+    assert "Rewound to cp-0003 (chat=no, code=yes;" in out_text
+    assert "Undo with: /rewind cp-0006 --code" in out_text
+    assert "Specify at most one of --chat or --code" in err.getvalue()
+    assert app_file.read_text(encoding="utf-8") == "STATE = 'v2'\n"
+
+    # 2. Corrupt disk transcript before next user prompt logs [checkpoint warning]
+    #    without blocking agent.run() self-healing rollback.
+    atomic_write_bytes(sess_dir / "transcript.json", b"{corrupt json")
+    cmds2 = ["recover turn", "/exit"]
+
+    def input2(_prompt: str) -> str:
+        return cmds2.pop(0)
+
+    out2, err2 = io.StringIO(), io.StringIO()
+    code2 = main(
+        [
+            "--workdir",
+            str(workdir),
+            "--resume",
+            str(sess_dir),
+            "--model",
+            "gpt-test",
+        ],
+        env={"OPENAI_API_KEY": "sk-test"},
+        home=home,
+        out=out2,
+        err=err2,
+        input_fn=input2,
+        provider_registry=_mock_registry(handler),
+        shell_backend_factory=FakeShellBackend,
+    )
+    assert code2 == 0
+    assert "[checkpoint warning] Skipped auto-checkpoint:" in err2.getvalue()
+    assert "ok" in out2.getvalue()
