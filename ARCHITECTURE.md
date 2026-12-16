@@ -397,6 +397,6 @@ class ContextStrategy(Protocol):
 > **阶段目标与架构验收铁律**：横向扩展协议、流式交互、工具与 UI 界面，**全过程 `core/` 保持零破坏性改动**。
 
 1. **横向扩展协议（`providers/`）**：按需新增 `anthropic.py`、`gemini.py`，或借助可选依赖组新增 `vertex.py`（`google-auth`）、`litellm.py`（`litellm`）；可选插件采用懒导入，缺包时提示 `pip install "lingagent[<extra>]"`。
-2. **流式输出与毫秒级 HTTP 中断**：将 `Provider.chat()` 底层从 `httpx.Client.post()` 切换为 `httpx.Client.stream()`，每读一个 SSE chunk 检查 `CancelToken` 并关闭底层连接，同时通过 `on_event` 推送增量文本（打字机体验），对外签名向后兼容。
+2. **流式输出与毫秒级 HTTP 中断**：在 `core/types.py` 与 `core/protocols.py` 扩展向后兼容的 `StreamDelta` 与 `Provider.chat(..., on_delta=...)` 可选回调；将底层从 `httpx.Client.post()` 切换为 `httpx.Client.stream()`，每读一个 SSE event 检查 `CancelToken` 并关闭底层连接。`AgentLoop` 通过 `acceptingUpdates` 局部闸门将有效增量经 `on_event("llm_delta", ...)` 推送给接入层（不写入 `CallTrace`），对外签名保持向后兼容。
 3. **工具与钩子插件（`tools/`）**：横向插拔 `grep` / CLI 化 MCP 工具，或挂接 `ToolHook` 实现高危命令人工审批、影子 Git 撤销点。
-4. **新接入层（与 `cli/` 平级）**：在 `src/lingagent/__init__.py` 抽取薄组装工厂函数，让 `cli/` 与新增的 `tui/`（可选 `tui` 依赖组）或 `web/`（SSE）共享组装逻辑，内核 `core/` 零重写。
+4. **薄组装工厂与新接入层（与 `cli/` 平级）**：抽取零终端 I/O 的共享薄组装模块 `runtime.py`（经 `src/lingagent/__init__.py` 导出），并在 `context/` 提供与 `ProviderRegistry` 对称的 `ContextStrategyRegistry`（保持 `Profile.context_strategy: str` 支持策略插拔）；让 `cli/` 与新增的 `tui/`（可选 `tui` 依赖组）或 `web/`（SSE）共享装配逻辑，内核 `core/` 零重写。

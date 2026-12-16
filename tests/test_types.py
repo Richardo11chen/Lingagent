@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from dataclasses import FrozenInstanceError
 import json
 from pathlib import Path
 import threading
@@ -39,6 +40,7 @@ from lingagent.core.types import (
     ProviderRequestError,
     RateLimitError,
     ShellRunResult,
+    StreamDelta,
     ToolCall,
     ToolResult,
     Usage,
@@ -499,6 +501,7 @@ def test_stage2_and_stage3_protocols_runtime_checkable() -> None:
             *,
             cancel: threading.Event | None = None,
             on_wire_request: Callable[[dict[str, Any], str], None] | None = None,
+            on_delta: Callable[[StreamDelta], None] | None = None,
         ) -> LLMResponse:
             return LLMResponse(message=Message(role="assistant", content="ok"))
 
@@ -567,3 +570,33 @@ def test_stage2_and_stage3_protocols_runtime_checkable() -> None:
     assert isinstance(trace, TraceSink)
     assert isinstance(store, TranscriptStore)
     assert isinstance(strategy, ContextStrategy)
+
+
+def test_stream_delta_payload_and_serialization() -> None:
+    empty_text = StreamDelta(kind="text")
+    assert empty_text.text == ""
+    assert empty_text.tool_call_id is None
+    assert empty_text.tool_name is None
+    assert empty_text.has_payload() is False
+    assert StreamDelta(kind="thinking", text="").has_payload() is False
+    assert StreamDelta(kind="tool_call_args", text="").has_payload() is False
+
+    with pytest.raises(FrozenInstanceError):
+        empty_text.text = "mutated"  # type: ignore[misc]
+
+    text_delta = StreamDelta(kind="text", text="hello")
+    assert text_delta.has_payload() is True
+    assert StreamDelta(kind="thinking", text="step 1").has_payload() is True
+    assert StreamDelta(kind="tool_call_args", text='{"a":').has_payload() is True
+
+    tc_start = StreamDelta(kind="tool_call_start", tool_call_id="call_1", tool_name="read_file")
+    assert tc_start.has_payload() is True
+
+    payload = tc_start.to_dict()
+    assert payload == {
+        "kind": "tool_call_start",
+        "text": "",
+        "tool_call_id": "call_1",
+        "tool_name": "read_file",
+    }
+    assert json.loads(json.dumps(payload)) == payload

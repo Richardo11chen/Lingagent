@@ -1,4 +1,4 @@
-"""Core Protocol interfaces (Stage 1-3 kernel contracts)."""
+"""Core Protocol interfaces (Stage 1-4 kernel contracts)."""
 
 from __future__ import annotations
 
@@ -14,6 +14,7 @@ from lingagent.core.types import (
     LLMResponse,
     Message,
     ShellRunResult,
+    StreamDelta,
     ToolResult,
 )
 
@@ -106,6 +107,7 @@ class Provider(Protocol):
         *,
         cancel: threading.Event | None = None,
         on_wire_request: Callable[[dict[str, Any], str], None] | None = None,
+        on_delta: Callable[[StreamDelta], None] | None = None,
     ) -> LLMResponse: ...
 
 

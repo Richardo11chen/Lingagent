@@ -11,6 +11,7 @@ from typing import Any, Literal, cast
 
 Role = Literal["system", "user", "assistant", "tool"]
 RunStatus = Literal["completed", "max_turns", "cancelled", "error"]
+StreamDeltaKind = Literal["text", "thinking", "tool_call_start", "tool_call_args"]
 MIN_TOOL_OUTPUT_MAX_CHARS: int = 1_000
 
 _VALID_ROLES: frozenset[str] = frozenset({"system", "user", "assistant", "tool"})
@@ -308,6 +309,29 @@ class LLMResponse:
     finish_reason: str | None = None
     model: str | None = None
     raw_response: dict[str, Any] | None = None
+
+
+@dataclass(frozen=True)
+class StreamDelta:
+    """Single incremental streaming chunk emitted during Provider.chat()."""
+
+    kind: StreamDeltaKind
+    text: str = ""
+    tool_call_id: str | None = None
+    tool_name: str | None = None
+
+    def has_payload(self) -> bool:
+        """Return True when this delta carries user-visible or tool-call progress."""
+        return self.text != "" or self.kind == "tool_call_start"
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize to a plain JSON-serializable dict for AgentEvent.data."""
+        return {
+            "kind": self.kind,
+            "text": self.text,
+            "tool_call_id": self.tool_call_id,
+            "tool_name": self.tool_name,
+        }
 
 
 @dataclass
