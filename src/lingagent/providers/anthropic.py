@@ -1,0 +1,330 @@
+"""Anthropic Messages provider: vendor isolation and 5-way error normalization."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+import json
+import re
+import threading
+from typing import Any, cast
+
+import httpx
+
+from lingagent.core.types import (
+    AuthError,
+    CancelledError,
+    ContextOverflowError,
+    InvalidTranscriptError,
+    LLMResponse,
+    Message,
+    ProviderError,
+    ProviderRequestError,
+    RateLimitError,
+    Role,
+    StreamDelta,
+    ToolCall,
+    Usage,
+    require_finite_float,
+    require_int,
+)
+from lingagent.providers.openai_chat import _parse_retry_after, _safe_token_count
+
+_ANTHROPIC_VERSION = "2023-06-01"
+
+# Anthropic 400 bodies carry either prompt-overflow or transcript-structure errors;
+# classify by keyword and let anything unrecognized fall through to non-retryable.
+_OVERFLOW_RE = re.compile(
+    r"prompt is too long|input too long|context[_ ]length|context window"
+    r"|too many tokens|token limit|exceeds? the maximum",
+    re.IGNORECASE,
+)
+_TRANSCRIPT_RE = re.compile(
+    r"tool_use|tool_result|must be followed by|invalid message|message structure"
+    r"|invalid role|unexpected role|orphan|messages\[\d+\]",
+    re.IGNORECASE,
+)
+
+
+class AnthropicProvider:
+    """Anthropic Messages API adapter (sync POST; SSE streaming lands in phase 3).
+
+    All HTTP failures are normalized to the five ProviderError subclasses so the
+    agent loop never sees raw status codes. No module-level mutable state: each
+    instance owns its httpx client and can run concurrently with other instances.
+    """
+
+    def __init__(
+        self,
+        *,
+        api_key: str,
+        model: str,
+        base_url: str = "https://api.anthropic.com/v1",
+        name: str = "anthropic",
+        vendor: str | None = None,
+        timeout_s: float = 120.0,
+        max_tokens: int = 8192,
+        stream: bool = False,
+        transport: httpx.BaseTransport | None = None,
+    ) -> None:
+        if not api_key:
+            raise ValueError("api_key must be a non-empty string")
+        if not model:
+            raise ValueError("model must be a non-empty string")
+        if not base_url.startswith(("http://", "https://")):
+            raise ValueError(f"base_url must start with http:// or https://, got {base_url!r}")
+        timeout = require_finite_float(timeout_s, "timeout_s")
+        if timeout <= 0:
+            raise ValueError(f"timeout_s must be > 0, got {timeout_s!r}")
+        self._max_tokens = require_int(max_tokens, "max_tokens", min_value=1)
+        if not isinstance(stream, bool):
+            raise ValueError(f"stream must be a bool, got {stream!r}")
+        self.name = name
+        self._vendor = vendor if vendor is not None else name
+        self._model = model
+        self._stream = stream
+        self._client = httpx.Client(base_url=base_url, timeout=timeout, transport=transport)
+        self._api_key = api_key
+
+    @property
+    def stream(self) -> bool:
+        """Whether this provider executes requests via SSE streaming."""
+        return self._stream
+
+    def close(self) -> None:
+        """Release the underlying HTTP connection pool."""
+        self._client.close()
+
+    def __enter__(self) -> AnthropicProvider:
+        return self
+
+    def __exit__(self, *exc_info: object) -> None:
+        self.close()
+
+    def chat(
+        self,
+        system: str,
+        messages: list[Message],
+        tools: list[dict[str, Any]],
+        *,
+        cancel: threading.Event | None = None,
+        on_wire_request: Callable[[dict[str, Any], str], None] | None = None,
+        on_delta: Callable[[StreamDelta], None] | None = None,
+    ) -> LLMResponse:
+        if cancel is not None and cancel.is_set():
+            raise CancelledError("Provider request cancelled before sending")
+        body: dict[str, Any] = {
+            "model": self._model,
+            "max_tokens": self._max_tokens,
+            "system": system,
+            "messages": _convert_messages(messages),
+        }
+        if tools:
+            body["tools"] = _convert_tools(tools)
+        if self._stream:
+            body["stream"] = True
+        if on_wire_request is not None:
+            try:
+                on_wire_request(body, "messages")
+            except Exception:
+                # Tracing failures must never break the real request.
+                pass
+        if self._stream:
+            raise NotImplementedError("Anthropic SSE streaming is implemented in phase 3")
+        try:
+            response = self._client.post(
+                "/messages",
+                json=body,
+                headers={
+                    "x-api-key": self._api_key,
+                    "anthropic-version": _ANTHROPIC_VERSION,
+                },
+            )
+        except httpx.TimeoutException as exc:
+            raise ProviderRequestError(None, True, f"Request timed out: {exc}") from exc
+        except (httpx.NetworkError, httpx.RemoteProtocolError, httpx.ProxyError) as exc:
+            raise ProviderRequestError(None, True, f"Network error: {exc}") from exc
+        except httpx.HTTPError as exc:
+            # Seal the boundary by base class so no raw httpx error escapes the contract.
+            raise ProviderRequestError(None, False, f"HTTP client error: {exc}") from exc
+        if response.status_code != 200:
+            raise self._translate_error(response)
+        try:
+            data = response.json()
+        except ValueError as exc:
+            raise ProviderRequestError(None, False, f"Response is not valid JSON: {exc}") from exc
+        return self._parse_response(data)
+
+    def _translate_error(self, response: httpx.Response) -> ProviderError:
+        status = response.status_code
+        try:
+            payload = response.json()
+        except ValueError:
+            payload = {}
+        error = payload.get("error") if isinstance(payload, dict) else None
+        if not isinstance(error, dict):
+            error = {}
+        err_type = str(error.get("type") or "")
+        message = str(error.get("message") or response.text[:200])
+        haystack = f"{err_type} {message}"
+        if status in (401, 403) or err_type in ("authentication_error", "permission_error"):
+            return AuthError(message)
+        if status == 429 or err_type == "rate_limit_error":
+            return RateLimitError(_parse_retry_after(response.headers.get("Retry-After")), message)
+        if status == 413 or err_type == "request_too_large":
+            return ContextOverflowError(message)
+        if status == 529 or err_type == "overloaded_error":
+            return ProviderRequestError(status, True, message)
+        if status in (408, 409) or status >= 500:
+            return ProviderRequestError(status, True, message)
+        if status == 400:
+            if _OVERFLOW_RE.search(haystack):
+                return ContextOverflowError(message)
+            if _TRANSCRIPT_RE.search(haystack):
+                return InvalidTranscriptError(message)
+        return ProviderRequestError(status, False, message)
+
+    def _parse_response(self, data: Any) -> LLMResponse:
+        if not isinstance(data, dict) or not isinstance(data.get("content"), list):
+            raise ProviderRequestError(None, False, "Malformed response: missing content list")
+        content_parts: list[str] = []
+        tool_calls: list[ToolCall] = []
+        thinking_blocks: list[dict[str, Any]] = []
+        for block in data["content"]:
+            if not isinstance(block, dict):
+                raise ProviderRequestError(
+                    None, False, "Malformed response: content block must be an object"
+                )
+            kind = block.get("type")
+            if kind == "text":
+                text = block.get("text")
+                if isinstance(text, str):
+                    content_parts.append(text)
+            elif kind == "tool_use":
+                tool_calls.append(_tool_call_from_block(block))
+            elif kind in ("thinking", "redacted_thinking"):
+                thinking_blocks.append(block)
+            # Unknown block types are kept out of content but preserved in raw_response.
+        raw_extra: dict[str, Any] = {}
+        if thinking_blocks:
+            raw_extra["thinking_blocks"] = thinking_blocks
+            raw_extra["_vendor"] = self._vendor
+        content: str | None = "".join(content_parts) if content_parts else None
+        if content == "" and tool_calls:
+            content = None
+        message = Message(
+            role=cast(Role, "assistant"),
+            content=content,
+            tool_calls=tool_calls or None,
+            raw_extra=raw_extra,
+        )
+        return LLMResponse(
+            message=message,
+            usage=_parse_usage(data.get("usage")),
+            finish_reason=data.get("stop_reason"),
+            model=data.get("model"),
+            raw_response=data,
+        )
+
+
+def _tool_call_from_block(block: dict[str, Any]) -> ToolCall:
+    """Build a ToolCall from a tool_use block, reusing from_dict parse_error self-healing."""
+    raw_input = block.get("input")
+    arguments = json.dumps(raw_input, ensure_ascii=False) if raw_input is not None else ""
+    return ToolCall.from_dict(
+        {
+            "id": block.get("id") or "",
+            "type": "function",
+            "function": {"name": block.get("name") or "", "arguments": arguments},
+        }
+    )
+
+
+def _convert_messages(messages: list[Message]) -> list[dict[str, Any]]:
+    """Convert OpenAI-shaped Messages to Anthropic blocks, merging consecutive user turns."""
+    converted: list[dict[str, Any]] = []
+    pending_user: list[dict[str, Any]] | None = None
+
+    def flush_user() -> None:
+        nonlocal pending_user
+        if pending_user is not None:
+            # Anthropic rejects empty content; a turn with no visible blocks gets a
+            # semantic placeholder instead of an API 400.
+            blocks = pending_user or [{"type": "text", "text": "(empty)"}]
+            converted.append({"role": "user", "content": blocks})
+            pending_user = None
+
+    for msg in messages:
+        if msg.role == "system":
+            raise InvalidTranscriptError(
+                "System messages must not appear in the messages array; "
+                "use the top-level system parameter."
+            )
+        if msg.role == "user":
+            if pending_user is None:
+                pending_user = []
+            if msg.content:
+                pending_user.append({"type": "text", "text": msg.content})
+        elif msg.role == "tool":
+            if pending_user is None:
+                pending_user = []
+            if not msg.tool_call_id:
+                raise InvalidTranscriptError("Tool message is missing tool_call_id.")
+            pending_user.append(
+                {
+                    "type": "tool_result",
+                    "tool_use_id": msg.tool_call_id,
+                    "content": msg.content if msg.content else "(no output)",
+                }
+            )
+        elif msg.role == "assistant":
+            flush_user()
+            blocks: list[dict[str, Any]] = []
+            if msg.content:
+                blocks.append({"type": "text", "text": msg.content})
+            for tc in msg.tool_calls or []:
+                blocks.append(
+                    {"type": "tool_use", "id": tc.id, "name": tc.name, "input": tc.arguments}
+                )
+            converted.append(
+                {"role": "assistant", "content": blocks or [{"type": "text", "text": "(empty)"}]}
+            )
+    flush_user()
+    return converted
+
+
+def _convert_tools(tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Convert OpenAI function schemas to Anthropic {name, description, input_schema}."""
+    converted: list[dict[str, Any]] = []
+    for tool in tools:
+        fn = tool.get("function") if isinstance(tool.get("function"), dict) else tool
+        if not isinstance(fn, dict):
+            continue
+        converted.append(
+            {
+                "name": fn.get("name") or "",
+                "description": fn.get("description") or "",
+                "input_schema": fn.get("parameters") or {"type": "object", "properties": {}},
+            }
+        )
+    return converted
+
+
+def _parse_usage(raw: Any) -> Usage:
+    """Map Anthropic two-phase usage fields to the cross-vendor token accounting.
+
+    input_tokens excludes cache counts, so prompt_tokens must add both cache
+    fields to keep compaction watermarks accurate.
+    """
+    if not isinstance(raw, dict):
+        raw = {}
+    input_tokens = _safe_token_count(raw.get("input_tokens"))
+    cache_read = _safe_token_count(raw.get("cache_read_input_tokens"))
+    cache_creation = _safe_token_count(raw.get("cache_creation_input_tokens"))
+    completion = _safe_token_count(raw.get("output_tokens"))
+    prompt = input_tokens + cache_read + cache_creation
+    return Usage(
+        prompt_tokens=prompt,
+        completion_tokens=completion,
+        total_tokens=prompt + completion,
+        cached_tokens=min(cache_read, prompt),
+    )
