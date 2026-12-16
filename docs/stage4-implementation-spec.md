@@ -231,3 +231,128 @@ Wave 1 聚焦“薄组装工厂 + 流式输出与毫秒级取消 + `ContextStrat
 
 - [x] **PR 1（`/btw`）**：多轮 `BtwSession` 上下文连续、不污染主 `transcript.json` / `CallTrace` / `run_summary.json`、`read_transcript_items` 不消费 `sync_external_edits()`、损坏 `transcript.json` 直接拒入、`PathPolicy` 严格只读且放行 `main_output_dir` 与 `temp_output_dir`、`close()` 不关闭共享 `Provider`、`btw>` 子 REPL 的 `/back` / `Ctrl+D` / 空闲 `Ctrl+C` / 运行中取消及真实 `OpenAIChatProvider(stream=True)` 接缝测试全通过。
 - [x] **PR 2（`/rewind`）**：空仓 unborn HEAD、仓内子目录作用域隔离、权限/符号链接/文件目录类型切换还原、`.gitignore` 产物保留、非 Git 目录优雅降级、`mode="both|chat|code"` 顺序原子性与 `pre-rewind` 撤销回滚、坏盘下 `/rewind` 自救与自动打点放行、不污染 `RunSummary.transcript_edits` 等测试全通过。
+
+---
+
+## 9. Wave 2 契约：Textual TUI 界面（`tui/`）
+
+### 9.1 定位、技术栈与分期交付
+
+- **技术栈**：选用 **Textual（`textual>=3.0`）**，归属可选依赖组 `[project.optional-dependencies] tui`，核心运行依赖严格维持仅 `httpx>=0.28`，全仓懒导入。
+- **产品定位**：面向 SSH / 纯终端的高效开发界面，保持克制精干（聚焦流式对话、上下文水位、并发 `/btw`、交互式 `/rewind` 与 `/fork`，不堆砌复杂设置页）。
+- **两期原子 PR 划分**（与 `tools/fs.py`、`tools/shell.py` 零交集）：
+  - **PR 1（`feat/s4-tui-core`）**：依赖与 CI 配置、入口路由与守卫、`runtime.py` 辅助下沉、`CLIConfig` 透传修复、`tui/` 核心对话界面与基础斜杠命令、边界与无头离线测试。
+  - **PR 2（`feat/s4-tui-panels`）**：主任务运行中可并发打开的 `/btw` 抽屉面板、交互式 `/rewind` 与 `/fork` 模态选择器、`/` 命令补全浮层、窄屏与快捷键打磨、文档同步。
+
+### 9.2 目录边界、依赖与 CI 护栏
+
+1. **目录与单向依赖**：
+
+   ```text
+   src/lingagent/
+   ├── runtime.py                 # 下沉 resolve_session_target() 与 summarize_fork_boundary()
+   ├── cli/
+   │   └── main.py                # 唯一 CLI 参数解析与入口分发；仅在 TUI 分支懒导入 lingagent.tui
+   └── tui/                       # 与 cli/ 平级；严禁反向导入 lingagent.cli
+       ├── __init__.py            # 仅暴露懒加载入口 run_tui()，顶层严禁 import textual
+       ├── app.py                 # LingAgentTUIApp、_EventBridge、后台工作线程与生命周期清理
+       ├── messages.py            # 线程安全 Textual Message 定义
+       ├── widgets.py             # HeaderBar / TranscriptView / ThinkingBlock / AssistantMarkdown / ToolCard / FooterStatus / Composer
+       ├── panels.py              # [PR 2] BtwDrawer / RewindModal / ForkModal / SlashCompleter
+       └── app.tcss               # Textual 样式表（由 hatchling 随包打包）
+   ```
+
+2. **`runtime.py` 共享辅助导出边界**：
+   - 将 `resolve_session_target()` 与 `summarize_fork_boundary()` 从 `cli/main.py` 下沉至 `src/lingagent/runtime.py`，导出在 `lingagent.runtime.__all__`，**不进入**顶层 `lingagent.__all__`（保持顶层门面仅面向 SDK）。
+
+3. **依赖与 CI 配置**：
+   - `pyproject.toml` 保持 `dependencies = ["httpx>=0.28"]` 不变，新增：
+
+     ```toml
+     [project.optional-dependencies]
+     tui = ["textual>=3.0"]
+     ```
+
+   - `.github/workflows/ci.yml` 更新为 `uv sync --frozen --extra tui --python ${{ matrix.python-version }}`，保障 `pyright` 与 `tests/test_tui.py` 在 Windows / Linux CI 全量通过；无头异步测试直接用标准库 `asyncio.run(...)` 驱动 `app.run_test()`，**不新增 `pytest-asyncio` 依赖**。
+
+4. **“零 `textual` 冷启动”双护栏**：
+   - `tests/test_architecture_boundaries.py` 新增两项 AST 规则：① 除 `src/lingagent/tui/` 内部实现模块（**明确排除 `src/lingagent/tui/__init__.py` 顶层**）外，全仓禁止出现 `textual` 导入；② `src/lingagent/tui/` 严禁导入 `lingagent.cli`。
+   - 新增 1 条干净子进程单测：通过 `subprocess.run([sys.executable, "-c", ...])` 先向 `sys.meta_path` 注入拦截器阻断 `textual` 导入，再执行 `import lingagent` 并验证 `main(["--cli", ...])` 与 `main(["-p", ...])` 正常工作、默认 `main([])` 返回退出码 `2` 且提示安装命令。
+
+### 9.3 启动路由、前置守卫与 `CLIConfig` 修复
+
+1. **启动路由矩阵（`cli/main.py`）**：`CLIConfig` 新增 CLI 专属标志 `cli_mode: bool = False`（对应 `--cli`，不进 `RuntimeConfig`）。
+   - `lingagent -p "..."`（无论是否传 `--cli`）：始终走单次纯文本模式。
+   - `lingagent --cli [...]`：走纯文本 CLI REPL。
+   - `lingagent [...]`（无 `-p` 且无 `--cli`）：默认启动 Textual TUI。
+2. **守卫必须严格早于 `create_runtime()`**：
+   - 进入 TUI 分支后，必须按顺序执行 **① 缺 `textual` 依赖守卫 → ② 非 TTY 守卫**，全部通过后再调用 `run_tui()` 内部的 `create_runtime()`，防止管道/CI 或未安装 `[tui]` 时在 `~/.lingagent/sessions/` 与 `traces/` 下残留空目录和空 `transcript.json`。
+   - 缺依赖报错（`stderr` + 退出码 `2`）：`Error: TUI requires optional dependencies. Install with: pip install "lingagent[tui]" (or pass --cli for plain terminal mode).`
+   - 非 TTY 报错（`stderr` + 退出码 `2`）：`Error: TUI requires an interactive terminal (TTY). Pass --cli for plain REPL or -p/--prompt for single-shot mode.`
+   - `cli/main.py` 的 `main()` 新增可选注入参数 `is_tty: Callable[[], bool] | None = None` 与 `tui_runner: Callable[..., int] | None = None`，离线测试 TTY 与路由守卫时不污染全局 `sys.stdin` / `sys.stdout`。
+3. **顺手修复 PR #48 `redact_env_keys` 漏透传 Bug**：
+   - `cli/main.py` 的 `load_config()` 改用 `{f.name: getattr(rt_cfg, f.name) for f in dataclasses.fields(RuntimeConfig)}` 透传所有 `RuntimeConfig` 基类字段构造 `CLIConfig`，立即修复 `redact_env_keys` 被静默重置为 `()` 的问题并防止后续新增配置字段漏拷贝；在 `tests/test_cli.py` 补 1 条回归断言。
+4. **`run_tui()` 解耦签名与 `_EventBridge` 延迟绑定**：
+   - 为保证 `tui/` 零导入 `cli/`，`run_tui()` 接收 `RuntimeConfig` 及显式标量/注入参数（严禁接收 `CLIConfig`）：
+
+     ```python
+     def run_tui(
+         config: RuntimeConfig,
+         *,
+         show_thinking: bool = False,
+         env: Mapping[str, str],
+         home: Path,
+         provider_registry: ProviderRegistry | None = None,
+         shell_backend_factory: Callable[[], ShellBackend] | None = None,
+     ) -> int: ...
+     ```
+
+   - 使用轻量 `_EventBridge` 解耦 `create_runtime()` 与 `App` 构造环依赖：`bridge = _EventBridge()` → 将 `bridge.on_event` 与 `bridge.on_trace_warning` 传给 `create_runtime(...)` → 构造 `app` 后调用 `bridge.attach(app)` → 退出前先触发所有 `cancel.set()` 并等待全部后台 worker 结束 → `bridge.detach()` → 最后退出 `with create_runtime(...)` 释放 `Provider` 连接池。
+
+### 9.4 PR 1 细则：核心界面、事件映射与线程不变量
+
+1. **三区布局与交互**：
+   - **HeaderBar**：展示 `profile` · `provider:model` · `workdir`（超长左截断）· 状态徽章（`IDLE` / `THINKING` / `TOOL: <name>` / `COMPACTING` / `CANCELLING`）。
+   - **TranscriptView（`VerticalScroll`）**：
+     - `--resume` 启动回放：调用 `read_transcript_items(runtime.session_dir)` 只读加载，按 `tool_call_id` 将 `assistant(tool_calls)` 与后续 `role="tool"` 配对渲染为折叠态 `ToolCard`（未配对孤儿标 `interrupted`）；对超长历史设展示上限（如默认仅渲染最近 100 条并在顶部展示省略条数提示），防止大历史启动卡顿；若磁盘损坏则显示醒目 banner 并放行，由首轮 `agent.run()` 自动回滚自愈。
+     - 智能自动滚底：仅在用户处于底部附近时随流式输出跟滚；向上翻阅时暂停，回到底部或发送新消息时恢复。
+   - **FooterStatus + Composer**：
+     - 底部状态条展示 `last_prompt_tokens / context_window (XX%)`（超 75% 高亮警告）、累计 tokens（`in / out / cached`）与快捷键提示；
+     - 多行输入框（自定义 `TextArea`）：`Enter` 提交，**同时支持 `Ctrl+J` 与 `Shift+Enter` 换行**（兼容 Windows ConPTY），支持上下键输入历史回溯。
+     - **键位防冲突**：主中断键为 `Esc`；`Ctrl+C` 在输入框**存在选中文本时保留复制行为**，无选区时执行运行中取消或空闲态 2 秒内双按退出；`Ctrl+T` 切换 Thinking 块默认展开/收起；`Ctrl+Q` 退出。
+2. **完整事件契约映射（不改 `core/agent.py`）**：
+   - 消费全部 11 类事件：`run_start`、`turn_start`、`llm_delta`、`llm_response`、`tool_start`、`tool_end`、`retry`、`context_compacted`、`compaction_superseded`、`error`、`run_end`。
+   - **状态条快照刷新**：在 `llm_response`、`context_compacted`、`compaction_superseded`、`run_end` 及 `/rewind` 完成后，直接读取 `runtime.agent.last_prompt_tokens` 与 `runtime.agent.total_usage` 快照刷新 UI，严禁在 UI 侧手工累加。
+   - **按 Turn 隔离正文与 ToolCard 索引**：每个 `turn_start` 重置当前 Turn 的 `AssistantMarkdown` 引用与 `ToolCard` 映射表（或按 `(turn, tool_call_id)` 索引，防止兼容模型跨轮复用 `"call_1"` 覆写历史卡片）；若某 Turn 未流式输出正文但 `llm_response.data["content"]` / `result.final_text` 非空，补挂对应 `AssistantMarkdown`，杜绝吞字或重复渲染。
+   - `ToolCard` 仅展示 `tool_start` 的 `name` / 关键 `args` 摘要与 `tool_end` 的状态（`ok` / `error` / `cancelled`）、耗时、`content_len`、`output_file`（如有），展开查看格式化参数 JSON 与落盘路径。
+3. **主会话互斥与流式节流不变量**：
+   - **禁用 `exclusive=True` 抢占主会话**：Textual 的 `exclusive=True` 无法自动触发阻塞线程的 `threading.Event`，强行启动新 worker 会导致双线程并发破坏 `FileTranscriptStore`。必须使用显式状态锁位 `self._main_busy: bool`：主会话运行中拒绝新消息、`/compact`、`/rewind` 等写会话操作并弹出轻量提示，仅放行只读命令（`/status`、`/help`）及 PR 2 的并发 `/btw`。
+   - **跨线程零直接操作 DOM**：工作线程内 `on_event` / `on_trace_warning` 仅通过 `_EventBridge` 调用 `app.post_message(...)`。
+   - **高频 `llm_delta` 节流与异步防重入**：缓冲 `text` / `thinking` 增量，按 ~40ms 定时批量调用 `Markdown.update()`，并对异步 `update()` 加防重入标记（上一帧未完成时合并到下一 tick）；在 `turn_start` / `tool_start` / `run_end` 时立即强制 flush。
+   - **自动检查点**：每轮提交给 `agent.run()` 前照旧调用 `runtime.create_checkpoint(label=line)`，异常转非阻塞 warning 放行坏盘自愈。
+4. **PR 1 斜杠命令集合**：
+   - 支持 `/status`、`/compact [focus]`、`/clone [target_dir]`、`/fork [idx] [target_dir]`、`/rewind [id] [--chat|--code]`、`/help`、`/exit` / `/quit`。
+   - **PR 1 不注册 `/btw`**（留待 PR 2 完整接入，不留临时占位分支）。
+
+### 9.5 PR 2 细则：并发 `/btw` 抽屉、交互面板与补全
+
+1. **并发 `/btw` 侧边抽屉（`BtwDrawer`，快捷键 `Ctrl+B` 或 `/btw [question]`）**：
+   - 独立后台线程组（不与主会话 `_main_busy` 互斥），**允许在主任务运行期间并发打开与多轮只读问答**；
+   - 打开时在后台线程调用 `runtime.open_btw(on_event=...)`，坏盘直接报错并关闭抽屉；
+   - 抽屉内独立流式渲染、独立 `Esc` 仅取消当前旁路回答（不触发主任务取消）、展示 `questions` / `snapshot_length` / `usage`；
+   - 关闭抽屉（`/back`、空闲态 `Esc` 或关闭按钮）或退出主 TUI 时，均先取消并等待旁路 worker 结束再调用 `btw.close()`，绝不关闭共享 `Provider`，主会话零污染。
+2. **交互式 `/rewind` 模态框（`RewindModal`，快捷键 `Ctrl+R` 或无参 `/rewind`）**：
+   - 展示检查点列表（ID、时间、`code+chat` / `chat-only`、消息数、label、`pre-rewind` 标记）及 `Both` / `Chat only` / `Code only` 单选（无代码快照时禁用 `Code only`）；
+   - 主会话运行中禁止回滚并提示；回滚成功后刷新对话流与状态条，并展示 `pre-rewind` 撤销 ID。
+3. **交互式 `/fork` 模态框（`ForkModal`，无参 `/fork`）**：
+   - 复用 `find_safe_turn_boundaries()` 与 `summarize_fork_boundary()` 展示安全切点列表 + 可选目标目录输入，确认后调用 `fork_session()` 并输出 `--resume` 命令。
+4. **`/` 命令补全与收尾**：
+   - 输入框首字符输入 `/` 弹出轻量补全列表（支持上下键 + `Tab` / `Enter`）；
+   - `80x24` 窄终端下状态栏不折行错位；同步更新 `ARCHITECTURE.md` 目录树与 `README.md` 安装/启动说明。
+
+### TUI 验收测试清单
+
+- [ ] **PR 1 — 依赖、路由与防回归**：`pyproject.toml` 核心依赖仍仅 `httpx>=0.28`；AST 边界覆盖 `tui/` 零导入 `cli/` 与仓内零越界导入 `textual`；干净子进程阻断 `textual` 后 `import lingagent`、`--cli`、`-p` 正常且默认启动返回 `2`；非 TTY 守卫在 `create_runtime()` 之前拦截（零空会话/轨迹目录残留）；`importlib.resources.files("lingagent.tui").joinpath("app.tcss").is_file()` 通过；`CLIConfig` 透传 `redact_env_keys` 回归测试与全部存量 `tests/test_cli.py`（补 `--cli`）全绿。
+- [ ] **PR 1 — 无头核心流式与状态机**：`asyncio.run(app.run_test(size=(120, 40)))` + `OpenAIChatProvider(stream=True, transport=MockTransport)` 测通流式 Markdown（含节流防重入）、Thinking 折叠块、`ToolCard`（含跨轮同 `tool_call_id` 不覆写历史卡）、多轮不吞字不重复、`compaction_superseded` 与状态条快照同步、`_main_busy` 互斥拒绝并发提交、`Esc` 中断、`Ctrl+C` 选区复制 vs 无选区中断/双按退出、`--resume` 配对回放与超长裁剪及坏盘放行、基础命令与退出时安全等待 worker 后关闭 `Provider`。
+- [ ] **PR 2 — 并发 `/btw` 与交互面板**：无头测试测通主任务运行中并发打开 `/btw` 抽屉完成多轮问答、独立 `Esc` 取消不干扰主任务、关闭后主会话零污染与坏盘拒入；交互式 `/rewind`（`both`/`chat`/`code` + `pre-rewind` 撤销 + 运行中拦截）与 `/fork` 模态框；`/` 命令补全；`80x24` 窄屏渲染不崩溃；`ARCHITECTURE.md` / `README.md` / `docs/stage4-implementation-spec.md` 同步完成。
+- [ ] **全量门禁**：`uv run rumdl check .`、`uv run ruff format --check .`、`uv run ruff check .`、`uv run pyright`、`uv run pytest -v`，全部新增/修改文件保持 UTF-8（无 BOM）+ 纯 LF + 末尾换行。
