@@ -57,8 +57,8 @@
 
 ### [跨阶段通用 · 数值校验 · core/types.py & providers/] 散落的手写 bool/NaN 校验易漏检
 
-- **场景**：配置类 `__post_init__`、构造器或外部响应费用（`usage.cost`）接入时，传入 `True`/`False`、`float("nan")`、`float("inf")`、非 `int` 浮点或负值；随着模块增多，各处散落手写 `isinstance(..., bool)` 补丁，维护成本高。
-- **原因**：Python 中 `bool` 是 `int` 子类（`isinstance(True, int)` 为 `True`，且 PEP 484 下 `pyright` 默认不拦截 `bool -> int`），`NaN` 参与 `< 0` 比较恒为 `False`，若漏检会污染 `total_cost_usd` 并使 `max_cost_usd` 预算熔断失效。
+- **场景**：配置类 `__post_init__`、构造器或外部数值解析（如 `timeout_s`、`trigger_ratio` 等浮点配置）接入时，传入 `True`/`False`、`float("nan")`、`float("inf")`、非 `int` 浮点或负值；随着模块增多，各处散落手写 `isinstance(..., bool)` 补丁，维护成本高。
+- **原因**：Python 中 `bool` 是 `int` 子类（`isinstance(True, int)` 为 `True`，且 PEP 484 下 `pyright` 默认不拦截 `bool -> int`），`NaN` 参与 `< 0` 比较恒为 `False`，若漏检会绕过范围约束，导致后续浮点比较（如压缩阈值、超时上限）静默失效。
 - **准则**：所有数值配置与外部数值解析统一复用 `core/types.py` 中的 `require_int` / `require_finite_float`（拒 `bool` → 严格类型检查 → `math.isfinite(val)` → 范围边界），不再在各模块手写补丁；遵循"入口严防，内部信任"（Parse, don't validate），在 LLM 工具参数、Provider 响应解析、配置文件及公开对象构造边界做一次严格校验，异常类可选元数据（如 `RateLimitError.retry_after`）在构造期做无异常清洗降级为 `None`，避免错误路径二次抛错击穿调用方。
 - **参考**：`src/lingagent/core/types.py`、`src/lingagent/core/agent.py`、`src/lingagent/tools/registry.py`、`src/lingagent/providers/openai_chat.py` / PR #14、PR #18、PR #23
 
@@ -181,17 +181,17 @@
 - **准则**：`cli/main.py` 组装 `BashTool` 时，若 `profile.bash_max_timeout_s is not None`，传入 `default_timeout_s=min(120, profile.bash_max_timeout_s)` 与 `max_timeout_s=profile.bash_max_timeout_s`。
 - **参考**：`src/lingagent/tools/bash.py`、`docs/stage2-implementation-spec.md` / PR #14
 
-### [Stage 2 · 并行线 B · core/agent.py] 预算熔断晚于写入 user 消息会留下悬空消息
+### [Stage 2 · 并行线 B · core/agent.py] 入口前置中止晚于写入 user 消息会留下悬空消息
 
-- **场景**：会话累计花费已达 `max_cost_usd` 后再次调用 `agent.run(user_input)`。
-- **原因**：在 `append(user_msg)` 后才检查预算，会在 transcript 中留下悬空未答复的 `user` 消息。
-- **准则**：`run()` 入口在 `repair_orphans()` 和 `append(user_msg)` 之前先执行 `_is_cost_exceeded()` 拦截。
-- **参考**：`src/lingagent/core/agent.py`、`tests/test_agent.py` / PR #15
+- **场景**：`run()` 入口已满足前置中止条件（如 `cancel.is_set()` 或后续新增的会话级停止条件；原 `max_cost_usd` 已于 Issue #31 移除）时调用 `agent.run(user_input)`。
+- **原因**：在 `append(user_msg)` 后才检查前置停止条件，会在 transcript 中留下悬空未答复的 `user` 消息。
+- **准则**：所有 `run()` 入口前置中止检查必须在 `repair_orphans()` 和 `append(user_msg)` 之前拦截。
+- **参考**：`src/lingagent/core/agent.py`、`tests/test_agent.py` / PR #15、Issue #31
 
-### [Stage 2 · 并行线 B · core/agent.py] 自动压缩让步热编辑时摘要费用已经真实发生
+### [Stage 2 · 并行线 B · core/agent.py] 自动压缩让步热编辑时摘要 token 已经真实消耗
 
 - **场景**：触发自动压缩调用模型摘要后，检测到外部并发热编辑而让步放弃替换历史。
-- **原因**：先检查 `sync_external_edits()` 让步后直接 `return`，会丢掉已经真实支出的摘要 LLM token 与费用。
+- **原因**：先检查 `sync_external_edits()` 让步后直接 `return`，会丢掉已经真实支出的摘要 LLM token 消耗。
 - **准则**：自动压缩拿到摘要结果后先累加 `result.usage`，再检测并发编辑决定是否让步 `apply_replacement`。
 - **参考**：`src/lingagent/core/agent.py`、`tests/test_agent.py` / PR #15
 

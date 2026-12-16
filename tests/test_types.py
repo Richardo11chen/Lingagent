@@ -246,7 +246,6 @@ def test_other_models_and_profile_defaults() -> None:
         completion_tokens=5,
         total_tokens=15,
         cached_tokens=4,
-        cost_usd=0.01,
     )
     assert usage.cached_tokens == 4
 
@@ -288,7 +287,6 @@ def test_other_models_and_profile_defaults() -> None:
     assert profile.expose_transcript_path is False
     assert profile.enable_status_line is True
     assert profile.max_turns == 100
-    assert profile.max_cost_usd is None
     assert profile.tool_output_max_chars == 40_000
     assert profile.allow_outside_workdir is False
     assert profile.bash_max_timeout_s == 600
@@ -312,7 +310,6 @@ def test_other_models_and_profile_defaults() -> None:
     assert run_res.final_text == "ok"
     assert run_res.turns == 2
     assert run_res.usage == Usage()
-    assert run_res.cost_usd is None
     assert run_res.error is None
 
 
@@ -327,16 +324,13 @@ def test_profile_validation_fail_fast() -> None:
         with pytest.raises(ValueError, match="max_turns"):
             Profile(**base, max_turns=bad_turns)  # type: ignore[arg-type]
 
-    for bad_cost in (-0.01, float("nan"), float("inf"), float("-inf"), True):
-        with pytest.raises(ValueError, match="max_cost_usd"):
-            Profile(**base, max_cost_usd=bad_cost)  # type: ignore[arg-type]
-
     for bad_timeout in (0, -10, True, 1.5):
         with pytest.raises(ValueError, match="bash_max_timeout_s"):
             Profile(**base, bash_max_timeout_s=bad_timeout)  # type: ignore[arg-type]
 
-    zero_cost = Profile(**base, max_cost_usd=0.0, tool_output_max_chars=1_000, bash_max_timeout_s=1)
-    assert zero_cost.max_cost_usd == 0.0
+    min_profile = Profile(**base, tool_output_max_chars=1_000, bash_max_timeout_s=1)
+    assert min_profile.tool_output_max_chars == 1_000
+    assert min_profile.bash_max_timeout_s == 1
 
 
 def test_require_int_and_require_finite_float() -> None:

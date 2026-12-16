@@ -28,7 +28,7 @@
 2. **坏盘不绕过自动回滚**：
    - 主循环自动压缩入口捕获 `InvalidTranscriptError` 时直接跳过本次自动压缩，把损坏状态交由紧随其后的请求/回滚循环执行 `rollback_to_last_good()`。
 3. **压缩开销追踪零遗漏**：
-   - 压缩成功时，在传给 `trace.on_edit("compaction", ...)` 与 `context_compacted` 事件的 `meta` 字典中附带 `"usage": dict | None`（包含 `prompt_tokens`、`completion_tokens`、`total_tokens`、`cached_tokens`、`cost_usd`）。
+   - 压缩成功时，在传给 `trace.on_edit("compaction", ...)` 与 `context_compacted` 事件的 `meta` 字典中附带 `"usage": dict | None`（包含 `prompt_tokens`、`completion_tokens`、`total_tokens`、`cached_tokens`）。
    - 自动压缩因并发热编辑让步且产生真实 LLM 开销（`result.usage is not None`）时，发射 `compaction_superseded` 事件（`{"kind": result.kind, "usage": usage_meta}`），确保 `RunSummaryCollector` 不漏算、不双计。
 
 ---
@@ -134,7 +134,7 @@
 ### 5.3 `RunSummaryCollector` / `RunSummary`（`trace/summary.py`）
 
 - 同样实现 `TraceSink`，运行期间累积并在每次 `run_end`（以及手动 `/compact` 发射 `context_compacted`）时原子写入 `trace_dir / "run_summary.json"`（走 `core/io.py:atomic_write_bytes()`）。
-- **14 个字段与精确统计口径**：
+- **13 个字段与精确统计口径**：
   - 元数据：`profile`、`provider`、`model`（优先最新 `on_response.model`，兜底配置值）、`os`（`platform.system()`）、`status`（最新 `run_end.data["status"]`）。
   - 会话级累计计数（REPL 多次 `agent.run()` 累计刷新，不覆写清空历史）：
     - `turns`：累计各次 `run_end.data["turns"]`；
@@ -142,11 +142,10 @@
     - `tool_errors`：累计 `on_event("tool_end")` 中 `data.get("is_error") is True` 次数；
     - `transcript_edits`：**仅统计 `on_edit(kind == "external_edit")` 次数**（不计 `compaction` / `repair_orphans` / `rollback`）；
     - `compactions`：**仅从单一口径 `on_event("context_compacted")` 计数**（不同时从 `on_edit("compaction")` 计数，防止翻倍）。
-  - Token 与费用汇总（避免漏算或双计）：
+  - Token 与缓存汇总（避免漏算或双计）：
     - 聚合来源 = `on_response(resp)` 的 `resp.usage` + `on_event("context_compacted")` 的 `data.get("usage")` + `on_event("compaction_superseded")` 的 `data.get("usage")`；
     - `tokens`：`{"prompt_tokens": ..., "completion_tokens": ..., "total_tokens": ..., "cached_tokens": ...}`；
     - `cache_hit_ratio`：`cached_tokens / prompt_tokens`（当 `prompt_tokens == 0` 时固定为 `0.0`）；
-    - `cost_usd`：若所有已统计 usage 的 `cost_usd` 均为 `None` 则为 `None`，否则累加 `float`；
     - `elapsed_s`：使用 `time.monotonic()` 统计各次 `run_start` 至 `run_end` 的累计秒数（四舍五入或保留浮点精度）。
 
 ---

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass
 from datetime import UTC
 from email.utils import parsedate_to_datetime
 import math
@@ -43,23 +42,6 @@ _TRANSCRIPT_RE = re.compile(
 )
 
 
-@dataclass(frozen=True)
-class Pricing:
-    """Per-million-token prices for local cost estimation (USD)."""
-
-    input_per_mtok: float
-    output_per_mtok: float
-    cached_input_per_mtok: float | None = None
-
-    def __post_init__(self) -> None:
-        require_finite_float(self.input_per_mtok, "Pricing.input_per_mtok", min_value=0.0)
-        require_finite_float(self.output_per_mtok, "Pricing.output_per_mtok", min_value=0.0)
-        if self.cached_input_per_mtok is not None:
-            require_finite_float(
-                self.cached_input_per_mtok, "Pricing.cached_input_per_mtok", min_value=0.0
-            )
-
-
 class OpenAIChatProvider:
     """Synchronous OpenAI-compatible Chat Completions adapter.
 
@@ -77,7 +59,6 @@ class OpenAIChatProvider:
         name: str = "openai",
         vendor: str | None = None,
         timeout_s: float = 120.0,
-        pricing: Pricing | None = None,
         transport: httpx.BaseTransport | None = None,
     ) -> None:
         if not api_key:
@@ -92,7 +73,6 @@ class OpenAIChatProvider:
         self.name = name
         self._vendor = vendor if vendor is not None else name
         self._model = model
-        self._pricing = pricing
         self._client = httpx.Client(base_url=base_url, timeout=timeout, transport=transport)
         self._api_key = api_key
 
@@ -196,7 +176,7 @@ class OpenAIChatProvider:
             # Tag inbound vendor extras so disk keeps them but other vendors' wire
             # payloads never unpack them.
             message.raw_extra["_vendor"] = self._vendor
-        usage = _parse_usage(data.get("usage"), self._pricing)
+        usage = _parse_usage(data.get("usage"))
         return LLMResponse(
             message=message,
             usage=usage,
@@ -229,8 +209,8 @@ def _parse_retry_after(value: str | None) -> float | None:
 def _safe_token_count(value: Any) -> int:
     """Lenient token parse: upstream fields may be strings/NaN/negative; fall back to 0.
 
-    Usage is accounting side-channel; one malformed field must not discard an
-    otherwise valid response. Cost is stricter (see _parse_usage).
+    Usage is an accounting side-channel; one malformed field must not discard an
+    otherwise valid response.
     """
     try:
         return int(require_finite_float(value, "token_count", min_value=0.0))
@@ -238,7 +218,7 @@ def _safe_token_count(value: Any) -> int:
         return 0
 
 
-def _parse_usage(raw: Any, pricing: Pricing | None) -> Usage:
+def _parse_usage(raw: Any) -> Usage:
     if not isinstance(raw, dict):
         raw = {}
     usage = Usage(
@@ -254,24 +234,4 @@ def _parse_usage(raw: Any, pricing: Pricing | None) -> Usage:
     if cached is None:
         cached = raw.get("prompt_cache_hit_tokens")  # DeepSeek flavor
     usage.cached_tokens = min(_safe_token_count(cached), usage.prompt_tokens)
-    reported_cost = raw.get("cost")  # e.g. OpenRouter includes it in the response
-    # NaN/negative cost would poison the loop's budget ledger (NaN comparisons
-    # are always False, silently disabling max_cost_usd), so reject strictly.
-    if reported_cost is not None:
-        try:
-            usage.cost_usd = require_finite_float(reported_cost, "usage.cost", min_value=0.0)
-        except ValueError:
-            usage.cost_usd = None
-    if usage.cost_usd is None and pricing is not None:
-        cached_price = (
-            pricing.cached_input_per_mtok
-            if pricing.cached_input_per_mtok is not None
-            else pricing.input_per_mtok
-        )
-        fresh_tokens = max(usage.prompt_tokens - usage.cached_tokens, 0)
-        usage.cost_usd = (
-            fresh_tokens * pricing.input_per_mtok
-            + usage.cached_tokens * cached_price
-            + usage.completion_tokens * pricing.output_per_mtok
-        ) / 1_000_000
     return usage

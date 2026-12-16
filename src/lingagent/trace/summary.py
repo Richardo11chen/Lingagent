@@ -18,7 +18,7 @@ _TOKEN_FIELDS = ("prompt_tokens", "completion_tokens", "total_tokens", "cached_t
 
 @dataclass(frozen=True)
 class RunSummary:
-    """Fourteen-field scorecard persisted at run_end and manual compaction."""
+    """Thirteen-field scorecard persisted at run_end and manual compaction."""
 
     profile: str
     provider: str
@@ -32,7 +32,6 @@ class RunSummary:
     compactions: int
     tokens: dict[str, int]
     cache_hit_ratio: float
-    cost_usd: float | None
     elapsed_s: float
 
 
@@ -59,7 +58,6 @@ class RunSummaryCollector:
         self._transcript_edits = 0
         self._compactions = 0
         self._tokens = {key: 0 for key in _TOKEN_FIELDS}
-        self._cost_usd: float | None = None
         self._elapsed_s = 0.0
         self._run_started_at: float | None = None
 
@@ -111,9 +109,6 @@ class RunSummaryCollector:
         values = asdict(usage) if isinstance(usage, Usage) else usage
         for key in _TOKEN_FIELDS:
             self._tokens[key] += int(values.get(key) or 0)
-        cost = values.get("cost_usd")
-        if cost is not None:
-            self._cost_usd = (self._cost_usd or 0.0) + float(cost)
 
     def snapshot(self) -> RunSummary:
         """Return the current scorecard without writing it to disk."""
@@ -131,7 +126,6 @@ class RunSummaryCollector:
             compactions=self._compactions,
             tokens=dict(self._tokens),
             cache_hit_ratio=self._tokens["cached_tokens"] / prompt if prompt > 0 else 0.0,
-            cost_usd=self._cost_usd,
             elapsed_s=round(self._elapsed_s, 6),
         )
 
