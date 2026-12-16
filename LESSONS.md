@@ -281,3 +281,45 @@
 ## Stage 4：生态扩展与交互升级
 
 <!-- 模块参考：providers/ 扩展、tools/ 插件、tui/、web/ -->
+
+### [Stage 4 · Wave 1 · providers/openai_chat.py & core/agent.py] `httpx.stream()` 非 200 未先读体与空 `choices` 错包会击穿流式错误处理
+
+- **场景**：流式请求返回非 200 状态码、OpenAI 兼容网关返回 `{"choices": [], "error": {...}}` 错包，或首包仅含 `role`/空 `content=""`。
+- **原因**：`httpx.Client.stream()` 下直接读取 `response.json()`/`response.text` 会抛 `httpx.ResponseNotRead`；以 `"choices" not in chunk` 判错会漏掉带空 `choices: []` 的代理错包，把半截残片当正常完成；空增量若提前锁死“已出字禁重试”闸门会错失首包前重试。
+- **准则**：流式非 200 必先 `response.read()` 再翻译异常；流内错误直接判 `isinstance(chunk.get("error"), dict)` 并沿用状态码优先分类；仅有效负载增量（`delta.has_payload()`）才发射 `llm_delta` 并锁死重试闸门，且 `llm_delta` 仅发给 `on_event` 绝不进入 `TraceSink`。
+- **参考**：`src/lingagent/providers/openai_chat.py`、`src/lingagent/core/agent.py` / PR #40
+
+### [Stage 4 · Wave 1 · runtime.py] 共享装配入口跳过配置解析器时仍须自洽校验，且测试须覆盖默认注册表
+
+- **场景**：抽取 `create_runtime()` 供 CLI / TUI / Web / SDK 复用后，外部直接构造 `RuntimeConfig` 传入时绕过了 `resolve_runtime_config()`；早期单测全量注入自定义 `provider_registry`，漏测了默认预设工厂的参数透传。
+- **原因**：跨字段校验（如 `resume=True`、`openai-compatible` 必填 `base_url`）仅留在解析器会给直接调用方留漏洞；全 mock 注册表无法暴露默认工厂与 `create_runtime()` 的形参不匹配（如 `stream=`）。
+- **准则**：`create_runtime()` 入口自身补齐关键自洽校验，并将注册表工厂的 `(ValueError, TypeError)` 统一转 `ConfigError`；至少保有一条 `provider_registry=None` 的离线默认装配测试锁死参数透传契约。
+- **参考**：`src/lingagent/runtime.py`、`tests/test_runtime.py` / PR #40、PR #43
+
+### [Stage 4 · Wave 1 · cli/main.py] 多轮流式渲染未按 Turn 重置正文标志会误吞最终回答
+
+- **场景**：Turn 1 先流式吐出工具前导文本再调用工具，Turn 2 非流式或短收尾产生最终 `final_text`；或思维链与正文交替输出。
+- **原因**：正文去重标志若跨越整个 `run()` 不随 Turn 重置，Turn 2 结束时会因 Turn 1 流式输出过而跳过打印最终答案；思维链与正文切换未对称补换行会导致终端内容黏连。
+- **准则**：渲染器在每次 `run_start` 与 `turn_start` 重置当轮正文与思维链标志，在 `tool_start` / `turn_start` / `run_end` 及正文与思维链切换处对称补齐换行，仅当最终返回那一轮已流式输出过正文时才跳过打印 `final_text`。
+- **参考**：`src/lingagent/cli/main.py`、`tests/test_cli.py` / PR #40
+
+### [Stage 4 · Wave 2 · runtime.py] 只读旁路直接复用主 `PathPolicy` 会被 `allow_outside_workdir` 连带放行写入
+
+- **场景**：主会话开启 `--allow-outside-workdir` 后打开 `/btw` 旁路，或旁路 `read_file` 需要查看主会话及自身截断落盘的输出日志。
+- **原因**：`PathPolicy.check_write()` 在 `allow_outside_workdir=True` 时会同时放行读/写双白名单；而若只放行 `workdir` 读权限，旁路又会因无法读取 `output_dir` 截断日志而受阻。
+- **准则**：只读旁路必须构造独立 `PathPolicy(allowed_read_roots=(workdir, btw_output_dir, main_output_dir), allowed_write_roots=(), allowed_write_files=frozenset(), allow_outside_workdir=False)`，叠加仅含只读工具的 `Profile` 双保险；并经 `read_transcript_items()` 原子读盘截取安全边界，不消费主 store 的热编辑状态，坏盘直接拒入。
+- **参考**：`src/lingagent/runtime.py`、`tests/test_btw.py` / PR #44
+
+### [Stage 4 · Wave 2 · tools/checkpoint.py] 影子 Git 预建 0 字节索引或缺子目录 pathspec 会引发崩溃与越界回滚
+
+- **场景**：在空仓（unborn `HEAD`）、仓库子目录（如 `apps/api`）或 Windows 环境下通过临时 `GIT_INDEX_FILE` 拍快照与恢复工作区。
+- **原因**：`NamedTemporaryFile` 预建 0 字节文件作 `GIT_INDEX_FILE` 会导致 Git 报 `index file smaller than expected`；空仓 `git read-tree HEAD` 退出 128；`git diff-tree` 不加 `-- <rel_prefix>` 会越界覆写同级仓内目录；手写文件字节易丢权限/符号链接且在文件↔目录切换时报错。
+- **准则**：`GIT_INDEX_FILE` 指向 `TemporaryDirectory` 内尚未存在的路径；无 `HEAD` 时用 `git read-tree --empty` 且首条 `commit-tree` 省略 `-p`；`git add -A` 与 `git diff-tree -r --raw --no-renames -z` 强制限定 `-- <rel_prefix>` 并叠加 `is_relative_to(workdir)` 校验；先删 `D`/`T` 并清理空父目录（保留 `.gitignore` 产物、删除期 `OSError` 包装为 `GitCheckpointError`），再用临时索引 `read-tree` + `checkout-index -f --stdin -z` 检出并跳过 `160000` gitlink。
+- **参考**：`src/lingagent/tools/checkpoint.py`、`tests/test_checkpoint.py` / PR #46
+
+### [Stage 4 · Wave 2 · runtime.py & core/agent.py] 联合回滚先改对话后改磁盘会造成状态撕裂，且须同步重置高水位与 `last_good`
+
+- **场景**：`/rewind` 同时回退代码与对话时遇 Windows 文件锁或 Git 失败，或回退到早期节点后继续下一轮对话。
+- **原因**：先改对话再还原磁盘，一旦磁盘恢复失败会留下“对话已退、代码未退”的撕裂态；直接调 `store.apply_replacement()` 不刷新 `.state/transcript.last_good.json` 也不归零 `AgentLoop._last_prompt_tokens`，会导致下一轮误触发压缩或异常时回滚回旧 `last_good`。
+- **准则**：联合回滚严格执行「预检目标快照 → 先恢复磁盘工作区 → 保存 `pre-rewind` 撤销点 → 再清空 `ToolContext` 文件缓存并调用 `AgentLoop.replace_history()`」；`replace_history()` 逐条校验消息、经 `_safe_load_for_trace()` 采样兼容坏盘自救、执行 `apply_replacement()` + `commit_good()` 并归零 `_last_prompt_tokens`。
+- **参考**：`src/lingagent/runtime.py`、`src/lingagent/core/agent.py`、`tests/test_checkpoint.py` / PR #46
