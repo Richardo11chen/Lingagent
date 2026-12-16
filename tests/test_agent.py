@@ -1705,3 +1705,69 @@ def test_streaming_gate_trace_isolation_and_no_retry_after_delta(tmp_path: Path)
     # Gate also closed after exception.
     captured_late_cb[-1](StreamDelta(kind="text", text="after exception"))
     assert len([e for e in mid_events if e.type == "llm_delta"]) == 1
+
+
+def test_replace_history_validates_commits_last_good_and_resets_prompt_tokens(
+    tmp_path: Path,
+) -> None:
+    class _CorruptableStore(RecordingStore):
+        def __init__(self) -> None:
+            super().__init__()
+            self.corrupt_load = False
+
+        def load(self) -> list[dict[str, Any]]:
+            if self.corrupt_load:
+                raise InvalidTranscriptError("corrupt on disk")
+            return super().load()
+
+        def apply_replacement(self, new_items: list[dict[str, Any]]) -> None:
+            self.corrupt_load = False
+            super().apply_replacement(new_items)
+
+    store = _CorruptableStore()
+    trace = RecordingTrace()
+    agent = AgentLoop(
+        provider=FakeProvider(
+            [
+                LLMResponse(
+                    message=Message(role="assistant", content="first"),
+                    usage=Usage(prompt_tokens=1500, completion_tokens=10, total_tokens=1510),
+                )
+            ]
+        ),
+        tools=FakeTools(),
+        tool_ctx=_make_ctx(tmp_path, "rh"),
+        profile=_make_profile(),
+        system_prompt="SYS",
+        store=store,
+        trace=trace,
+    )
+    res = agent.run("turn 1")
+    assert res.status == "completed"
+    assert agent.last_prompt_tokens == 1500
+
+    # Invalid replacement fails cleanly before touching store or last_prompt_tokens.
+    with pytest.raises(InvalidTranscriptError):
+        agent.replace_history(["not-a-dict"])  # type: ignore[list-item]
+    with pytest.raises(ValueError, match="reason"):
+        agent.replace_history([], reason="   ")
+    assert agent.last_prompt_tokens == 1500
+    assert len(agent.store.load()) == 2
+
+    # Replace succeeds even when store.load() currently raises InvalidTranscriptError.
+    store.corrupt_load = True
+    agent.replace_history(
+        [{"role": "user", "content": "clean"}],
+        reason="rewind",
+        meta={"checkpoint_id": "cp-0001"},
+    )
+    assert agent.last_prompt_tokens == 0
+    assert agent.store.load() == [{"role": "user", "content": "clean"}]
+    assert store.ops[-2:] == ["apply_replacement", "commit_good"]
+    store.append([{"role": "assistant", "content": "transient"}])
+    assert store.rollback_to_last_good() is True
+    assert agent.store.load() == [{"role": "user", "content": "clean"}]
+    assert trace.edits[-1][0] == "rewind"
+    assert trace.edits[-1][1] == []
+    assert trace.edits[-1][2] == [{"role": "user", "content": "clean"}]
+    assert trace.edits[-1][3] == {"checkpoint_id": "cp-0001"}

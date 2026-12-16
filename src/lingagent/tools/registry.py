@@ -80,6 +80,10 @@ class ToolContext:
             return "stale"
         return "fresh" if (st.st_mtime_ns, st.st_size) == recorded else "stale"
 
+    def clear_file_states(self) -> None:
+        """Forget all recorded file mtime/size snapshots (e.g. after workspace rewind)."""
+        self._file_states.clear()
+
 
 def _validate_args(name: str, args: dict[str, Any], parameters: dict[str, Any]) -> str | None:
     """Minimal stdlib-only schema validation; return an error message or None."""

@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import Any
 
+from lingagent.context.checkpoint import CheckpointRecord, CheckpointStore
 from lingagent.context.compaction import (
     BatchThresholdStrategy,
     PassThroughStrategy,
@@ -23,6 +24,8 @@ from lingagent.core.protocols import ContextStrategy
 
 __all__ = [
     "BatchThresholdStrategy",
+    "CheckpointRecord",
+    "CheckpointStore",
     "ContextStrategyRegistry",
     "FileTranscriptStore",
     "PassThroughStrategy",

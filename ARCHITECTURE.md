@@ -61,7 +61,8 @@ lingagent/
 │   │   ├── registry.py             # [S1] ToolRegistry 统一中间件 + ToolContext
 │   │   ├── fs.py                   # [S1] read_file / write_file / edit_file
 │   │   ├── bash.py                 # [S1] bash 工具（按 OS 动态描述）
-│   │   └── shell.py                # [S1] ShellBackend（Win 强制 Git Bash / POSIX）
+│   │   ├── shell.py                # [S1] ShellBackend（Win 强制 Git Bash / POSIX）
+│   │   └── checkpoint.py           # [S4] GitShadowStore（影子 Git 检查点与安全还原）
 │   ├── providers/                  # 【扩展轴 2：模型协议】
 │   │   ├── __init__.py             # [S2] ProviderRegistry
 │   │   ├── openai_chat.py          # [S2] OpenAIChatProvider（S4 增加流式）
@@ -69,7 +70,8 @@ lingagent/
 │   ├── context/                    # 【扩展轴 3：记忆存储与压缩】
 │   │   ├── __init__.py             # [S4] ContextStrategyRegistry
 │   │   ├── store.py                # [S3] TranscriptStore（热编辑/tail/回滚/孤儿修补）
-│   │   └── compaction.py           # [S3] PassThrough + BatchThreshold（3入口+StepA/B）
+│   │   ├── compaction.py           # [S3] PassThrough + BatchThreshold（3入口+StepA/B）
+│   │   └── checkpoint.py           # [S4] CheckpointStore（对话检查点索引与快照）
 │   ├── trace/                      # 【扩展轴 4：可观测性】
 │   │   ├── calltrace.py            # [S3] 物理隔离字节级追踪（blobs + requests）
 │   │   └── summary.py              # [S3] run_summary.json 实验成绩单

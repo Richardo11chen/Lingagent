@@ -12,7 +12,7 @@ import signal
 import sys
 import threading
 import time
-from typing import Any, TextIO
+from typing import Any, Literal, TextIO
 from uuid import uuid4
 
 from lingagent.context import (
@@ -600,6 +600,7 @@ def _handle_slash_command(
         out.write(
             "Commands:\n"
             "  /btw [question]            Open read-only multi-turn side session\n"
+            "  /rewind [id] [--chat|--code]  List checkpoints or rewind chat and/or workspace\n"
             "  /compact [focus]           Compact conversation context\n"
             "  /clone [target_dir]        Clone current session into a new session dir\n"
             "  /fork [idx] [target_dir]   List safe fork points or fork at cut_index\n"
@@ -732,6 +733,90 @@ def _handle_slash_command(
             input_fn=input_fn,
         )
         return False
+    if cmd == "/rewind":
+        if runtime is None:
+            err.write("[rewind error] runtime is not available.\n")
+            err.flush()
+            return False
+        if not arg:
+            try:
+                records = runtime.list_checkpoints()
+            except (LingAgentError, ValueError, OSError) as exc:
+                err.write(f"[rewind error] {type(exc).__name__}: {exc}\n")
+                err.flush()
+                return False
+            if not records:
+                out.write("No checkpoints recorded yet.\n")
+                out.flush()
+                return False
+            out.write("Checkpoints:\n")
+            for rec in records:
+                scope = "code+chat" if rec.workspace_tree is not None else "chat-only"
+                stamp = rec.created_at[11:19] if len(rec.created_at) >= 19 else rec.created_at
+                out.write(
+                    f"  {rec.id}  {stamp}  [{scope}]  msgs={rec.message_count}  {rec.label}\n"
+                )
+            out.write("Usage: /rewind <id> [--chat|--code]\n")
+            out.flush()
+            return False
+
+        cp_id: str | None = None
+        selected_mode: Literal["chat", "code"] | None = None
+        for token in arg.split():
+            if token == "--chat":
+                if selected_mode is not None:
+                    err.write("[rewind error] Specify at most one of --chat or --code.\n")
+                    err.flush()
+                    return False
+                selected_mode = "chat"
+            elif token == "--code":
+                if selected_mode is not None:
+                    err.write("[rewind error] Specify at most one of --chat or --code.\n")
+                    err.flush()
+                    return False
+                selected_mode = "code"
+            elif token.startswith("-"):
+                err.write(f"[rewind error] Unknown flag: {token!r}. Use --chat or --code.\n")
+                err.flush()
+                return False
+            elif cp_id is not None:
+                err.write(
+                    f"[rewind error] Unexpected extra argument {token!r}. "
+                    "Usage: /rewind <id> [--chat|--code]\n"
+                )
+                err.flush()
+                return False
+            else:
+                cp_id = token
+
+        if cp_id is None:
+            err.write("[rewind error] Missing checkpoint id. Usage: /rewind <id> [--chat|--code]\n")
+            err.flush()
+            return False
+
+        eff_mode: Literal["both", "chat", "code"] = selected_mode or "both"
+        try:
+            rewind_res = runtime.rewind(cp_id, mode=eff_mode)
+        except (LingAgentError, ValueError, OSError) as exc:
+            err.write(f"[rewind error] {type(exc).__name__}: {exc}\n")
+            err.flush()
+            return False
+
+        chat_word = "yes" if rewind_res.chat_reverted else "no"
+        code_word = "yes" if rewind_res.code_reverted else "no"
+        out.write(
+            f"Rewound to {rewind_res.checkpoint.id} "
+            f"(chat={chat_word}, code={code_word}; "
+            f"restored={len(rewind_res.restored_paths)}, "
+            f"deleted={len(rewind_res.deleted_paths)}).\n"
+        )
+        if rewind_res.note:
+            out.write(f"Note: {rewind_res.note}\n")
+        if rewind_res.pre_rewind_checkpoint is not None:
+            mode_suffix = f" --{rewind_res.mode}" if rewind_res.mode in ("chat", "code") else ""
+            out.write(f"Undo with: /rewind {rewind_res.pre_rewind_checkpoint.id}{mode_suffix}\n")
+        out.flush()
+        return False
 
     err.write(f"Unknown command: {cmd}. Type /help for available commands.\n")
     err.flush()
@@ -801,6 +886,13 @@ def _run_repl(
             return 0
         if cmd_action is False:
             continue
+
+        if runtime is not None:
+            try:
+                runtime.create_checkpoint(label=line)
+            except (LingAgentError, ValueError, OSError) as exc:
+                err.write(f"[checkpoint warning] Skipped auto-checkpoint: {exc}\n")
+                err.flush()
 
         result = _run_with_sigint_cancel(agent, line, err)
         _print_run_result(result, out, err, renderer=renderer)

@@ -3,6 +3,12 @@
 from __future__ import annotations
 
 from lingagent.tools.bash import BashTool
+from lingagent.tools.checkpoint import (
+    GitCheckpointError,
+    GitShadowStore,
+    WorkspaceRestoreResult,
+    WorkspaceSnapshot,
+)
 from lingagent.tools.fs import EditFileTool, ReadFileTool, WriteFileTool
 from lingagent.tools.registry import ToolContext, ToolRegistry
 from lingagent.tools.shell import (
@@ -16,11 +22,15 @@ __all__ = [
     "BashTool",
     "EditFileTool",
     "GitBashShellBackend",
+    "GitCheckpointError",
+    "GitShadowStore",
     "PosixShellBackend",
     "ReadFileTool",
     "ShellBackendError",
     "ToolContext",
     "ToolRegistry",
+    "WorkspaceRestoreResult",
+    "WorkspaceSnapshot",
     "WriteFileTool",
     "create_shell_backend",
 ]

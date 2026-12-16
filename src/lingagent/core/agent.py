@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 import copy
 import inspect
 import threading
@@ -427,6 +427,40 @@ class AgentLoop:
             return None
         self._sync_external_edits()
         return self._run_compaction(force=True, focus=focus, run_usage=None, turn=None)
+
+    def replace_history(
+        self,
+        new_items: Sequence[dict[str, Any]],
+        *,
+        reason: str = "rewind",
+        meta: dict[str, Any] | None = None,
+    ) -> None:
+        """Atomically validate and replace conversation history, committing last-good state."""
+        if not isinstance(reason, str) or not reason.strip():
+            raise ValueError("reason must be a non-empty string.")
+        eff_reason = reason.strip()
+
+        validated: list[dict[str, Any]] = []
+        for idx, item in enumerate(new_items):
+            if not isinstance(item, dict):
+                raise InvalidTranscriptError(
+                    f"Invalid transcript item at index {idx}: "
+                    f"expected dict, got {type(item).__name__}."
+                )
+            try:
+                Message.from_dict(item)
+            except ValueError as exc:
+                raise InvalidTranscriptError(
+                    f"Invalid transcript item at index {idx}: {exc}"
+                ) from exc
+            validated.append(copy.deepcopy(item))
+
+        before = self._safe_load_for_trace() if self._trace is not None else None
+        self._store.apply_replacement(validated)
+        self._store.commit_good()
+        self._last_prompt_tokens = 0
+        if self._trace is not None and before is not None:
+            self._trace.on_edit(eff_reason, before, self._store.load(), meta)
 
     def _safe_load_for_trace(self) -> list[dict[str, Any]]:
         try:

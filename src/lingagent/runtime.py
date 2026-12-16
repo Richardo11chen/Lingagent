@@ -11,10 +11,12 @@ from pathlib import Path
 import tempfile
 import threading
 import tomllib
-from typing import Any
+from typing import Any, Literal
 from uuid import uuid4
 
 from lingagent.context import (
+    CheckpointRecord,
+    CheckpointStore,
     ContextStrategyRegistry,
     FileTranscriptStore,
     default_context_strategy_registry,
@@ -29,6 +31,7 @@ from lingagent.core.types import (
     MIN_TOOL_OUTPUT_MAX_CHARS,
     AgentEvent,
     AgentRunResult,
+    InvalidTranscriptError,
     LingAgentError,
     Profile,
     Usage,
@@ -40,10 +43,13 @@ from lingagent.providers import ProviderRegistry, default_provider_registry
 from lingagent.tools import (
     BashTool,
     EditFileTool,
+    GitCheckpointError,
+    GitShadowStore,
     ReadFileTool,
     ShellBackendError,
     ToolContext,
     ToolRegistry,
+    WorkspaceRestoreResult,
     WriteFileTool,
     create_shell_backend,
 )
@@ -53,6 +59,7 @@ __all__ = [
     "AgentRuntime",
     "BtwSession",
     "ConfigError",
+    "RewindResult",
     "RuntimeConfig",
     "create_runtime",
     "load_toml_config",
@@ -233,6 +240,21 @@ class BtwSession:
         self.close()
 
 
+@dataclass(frozen=True)
+class RewindResult:
+    """Outcome summary returned by AgentRuntime.rewind()."""
+
+    checkpoint: CheckpointRecord
+    mode: Literal["both", "chat", "code"]
+    chat_reverted: bool
+    code_reverted: bool
+    pre_rewind_checkpoint: CheckpointRecord | None
+    restored_paths: tuple[str, ...]
+    deleted_paths: tuple[str, ...]
+    skipped_gitlinks: tuple[str, ...]
+    note: str | None = None
+
+
 @dataclass
 class AgentRuntime:
     """Context-managed bundle of assembled session dependencies."""
@@ -248,6 +270,127 @@ class AgentRuntime:
     _workdir: Path | None = field(default=None, repr=False)
     _api_key_env: str | None = field(default=None, repr=False)
     _context_window: int | None = field(default=None, repr=False)
+    _tool_ctx: ToolContext | None = field(default=None, repr=False)
+    _checkpoint_store: CheckpointStore | None = field(default=None, repr=False)
+    _git_shadow: GitShadowStore | None = field(default=None, repr=False)
+
+    def _effective_checkpoint_store(self) -> CheckpointStore:
+        if self._checkpoint_store is None:
+            self._checkpoint_store = CheckpointStore(self.session_dir)
+        return self._checkpoint_store
+
+    def create_checkpoint(self, *, label: str) -> CheckpointRecord:
+        """Capture current disk transcript and optional shadow Git tree as a checkpoint."""
+        items = read_transcript_items(self.session_dir)
+        ws = (
+            self._git_shadow.snapshot(message=f"lingagent: {label[:80]}")
+            if self._git_shadow is not None and self._git_shadow.is_git_repo
+            else None
+        )
+        return self._effective_checkpoint_store().save(
+            items,
+            label=label,
+            workspace_tree=ws.tree_sha if ws is not None else None,
+            workspace_commit=ws.commit_sha if ws is not None else None,
+        )
+
+    def list_checkpoints(self) -> list[CheckpointRecord]:
+        """List saved checkpoints in chronological order."""
+        return self._effective_checkpoint_store().list_records()
+
+    def rewind(
+        self,
+        checkpoint_id: str,
+        *,
+        mode: Literal["both", "chat", "code"] = "both",
+    ) -> RewindResult:
+        """Revert workspace files and/or conversation history to a saved checkpoint."""
+        if mode not in ("both", "chat", "code"):
+            raise ValueError(
+                f"Unsupported rewind mode {mode!r}; expected 'both', 'chat', or 'code'."
+            )
+
+        cp_store = self._effective_checkpoint_store()
+        target = cp_store.get_record(checkpoint_id)
+
+        target_items: list[dict[str, Any]] | None = None
+        if mode in ("both", "chat"):
+            target_items = cp_store.load_items(target.id)
+
+        note: str | None = None
+        do_code = mode in ("both", "code")
+        if do_code:
+            has_git = self._git_shadow is not None and self._git_shadow.is_git_repo
+            if not has_git or target.workspace_tree is None:
+                if mode == "code":
+                    reason = (
+                        "workspace is not a Git repository"
+                        if not has_git
+                        else f"checkpoint {target.id} has no workspace snapshot"
+                    )
+                    raise GitCheckpointError(f"Cannot rewind workspace code: {reason}.")
+                do_code = False
+                note = (
+                    f"Checkpoint {target.id} has no workspace snapshot; "
+                    "reverted conversation history only."
+                    if has_git
+                    else "Workspace is not a Git repository; reverted conversation history only."
+                )
+
+        current_items_for_backup: list[dict[str, Any]] | None
+        try:
+            current_items_for_backup = read_transcript_items(self.session_dir)
+        except (InvalidTranscriptError, FileNotFoundError):
+            current_items_for_backup = None
+
+        ws_res: WorkspaceRestoreResult | None = None
+        if do_code:
+            assert self._git_shadow is not None
+            assert target.workspace_tree is not None
+            ws_res = self._git_shadow.restore(
+                target.workspace_tree,
+                pre_rewind_message=f"lingagent pre-rewind before {target.id}",
+            )
+
+        pre_rewind_cp: CheckpointRecord | None = None
+        if current_items_for_backup is not None:
+            pre_rewind_cp = cp_store.save(
+                current_items_for_backup,
+                label=f"pre-rewind (before {target.id})",
+                workspace_tree=ws_res.pre_rewind_snapshot.tree_sha if ws_res is not None else None,
+                workspace_commit=(
+                    ws_res.pre_rewind_snapshot.commit_sha if ws_res is not None else None
+                ),
+                is_pre_rewind=True,
+            )
+
+        if do_code and self._tool_ctx is not None:
+            self._tool_ctx.clear_file_states()
+
+        chat_reverted = mode in ("both", "chat")
+        if chat_reverted:
+            assert target_items is not None
+            self.agent.replace_history(
+                target_items,
+                reason="rewind",
+                meta={
+                    "checkpoint_id": target.id,
+                    "mode": mode,
+                    "code_reverted": do_code,
+                },
+            )
+
+        return RewindResult(
+            checkpoint=target,
+            mode=mode,
+            chat_reverted=chat_reverted,
+            code_reverted=do_code,
+            pre_rewind_checkpoint=pre_rewind_cp,
+            restored_paths=ws_res.restored_paths if ws_res is not None else (),
+            deleted_paths=ws_res.deleted_paths if ws_res is not None else (),
+            skipped_gitlinks=ws_res.skipped_gitlinks if ws_res is not None else (),
+            note=note,
+        )
 
     def open_btw(
         self,
@@ -881,6 +1024,9 @@ def create_runtime(
         stack.close()
         raise
 
+    checkpoint_store = CheckpointStore(session_dir)
+    git_shadow = GitShadowStore(workdir, session_dir=session_dir)
+
     return AgentRuntime(
         agent=agent,
         session_dir=session_dir,
@@ -893,4 +1039,7 @@ def create_runtime(
         _workdir=workdir,
         _api_key_env=config.api_key_env,
         _context_window=config.context_window,
+        _tool_ctx=tool_ctx,
+        _checkpoint_store=checkpoint_store,
+        _git_shadow=git_shadow,
     )
