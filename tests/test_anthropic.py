@@ -345,6 +345,85 @@ def test_custom_vendor_tag() -> None:
     assert result.message.raw_extra["_vendor"] == "anthropic-proxy"
 
 
+# --- thinking round-trip (phase 2) ---
+
+
+def test_thinking_round_trip_orders_blocks_before_text_and_tool_use() -> None:
+    thinking = {"type": "thinking", "thinking": "hmm", "signature": "sig"}
+    redacted = {"type": "redacted_thinking", "data": "enc"}
+    first = _provider(
+        lambda req: _ok_response([thinking, redacted, {"type": "text", "text": "answer"}])
+    )
+    parsed = _chat(first)
+
+    seen: list[httpx.Request] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        seen.append(req)
+        return _text_response("ok")
+
+    second = _provider(handler)
+    tc = ToolCall(id="t1", name="bash", arguments={})
+    follow_up = Message(
+        role="assistant",
+        content=parsed.message.content,
+        tool_calls=[tc],
+        raw_extra=parsed.message.raw_extra,
+    )
+    messages = [Message(role="user", content="go"), follow_up, Message(role="user", content="next")]
+    _chat(second, messages)
+    converted = json.loads(seen[0].content)["messages"]
+    assistant_blocks = converted[1]["content"]
+    # Thinking blocks verbatim and ahead of text/tool_use; signature/data untouched.
+    assert assistant_blocks == [
+        thinking,
+        redacted,
+        {"type": "text", "text": "answer"},
+        {"type": "tool_use", "id": "t1", "name": "bash", "input": {}},
+    ]
+
+
+def test_cross_vendor_extras_never_unpacked() -> None:
+    seen: list[httpx.Request] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        seen.append(req)
+        return _text_response("ok")
+
+    provider = _provider(handler)
+    foreign = Message(
+        role="assistant",
+        content="text",
+        raw_extra={
+            "_vendor": "openai",
+            "reasoning_content": "other vendor thought",
+            "thinking_blocks": [{"type": "thinking", "thinking": "x", "signature": "s"}],
+        },
+    )
+    _chat(provider, [Message(role="user", content="go"), foreign])
+    converted = json.loads(seen[0].content)["messages"]
+    assert converted[1]["content"] == [{"type": "text", "text": "text"}]
+
+
+def test_thinking_only_assistant_turn_keeps_blocks_without_placeholder() -> None:
+    seen: list[httpx.Request] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        seen.append(req)
+        return _text_response("ok")
+
+    provider = _provider(handler)
+    thinking = {"type": "thinking", "thinking": "only thought", "signature": "s"}
+    msg = Message(
+        role="assistant",
+        content=None,
+        raw_extra={"_vendor": "anthropic", "thinking_blocks": [thinking]},
+    )
+    _chat(provider, [Message(role="user", content="go"), msg])
+    converted = json.loads(seen[0].content)["messages"]
+    assert converted[1]["content"] == [thinking]
+
+
 # --- error normalization ---
 
 
@@ -467,3 +546,488 @@ def test_registry_anthropic_preset() -> None:
     assert isinstance(provider, AnthropicProvider)
     assert provider.name == "anthropic"
     provider.close()
+
+
+# --- SSE streaming (phase 3) ---
+
+
+def _sse(*events: dict[str, Any]) -> bytes:
+    parts = []
+    for event in events:
+        parts.append(f"event: {event.get('type', 'ping')}\ndata: {json.dumps(event)}\n\n")
+    return "".join(parts).encode("utf-8")
+
+
+def _stream_response(*events: dict[str, Any]) -> httpx.Response:
+    return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=_sse(*events))
+
+
+def _message_start(input_tokens: int = 100, cache_read: int = 0) -> dict[str, Any]:
+    return {
+        "type": "message_start",
+        "message": {
+            "id": "msg_1",
+            "model": "claude-test",
+            "role": "assistant",
+            "content": [],
+            "usage": {
+                "input_tokens": input_tokens,
+                "cache_read_input_tokens": cache_read,
+                "cache_creation_input_tokens": 0,
+            },
+        },
+    }
+
+
+def _text_block_events(text_pieces: list[str], index: int = 0) -> list[dict[str, Any]]:
+    events: list[dict[str, Any]] = [
+        {
+            "type": "content_block_start",
+            "index": index,
+            "content_block": {"type": "text", "text": ""},
+        }
+    ]
+    for piece in text_pieces:
+        events.append(
+            {
+                "type": "content_block_delta",
+                "index": index,
+                "delta": {"type": "text_delta", "text": piece},
+            }
+        )
+    events.append({"type": "content_block_stop", "index": index})
+    return events
+
+
+def _message_end(stop_reason: str = "end_turn", output_tokens: int = 5) -> list[dict[str, Any]]:
+    return [
+        {
+            "type": "message_delta",
+            "delta": {"stop_reason": stop_reason},
+            "usage": {"output_tokens": output_tokens},
+        },
+        {"type": "message_stop"},
+    ]
+
+
+def test_stream_text_deltas_final_assembly_and_compact_raw() -> None:
+    events = [_message_start(), *_text_block_events(["Hel", "lo"]), *_message_end()]
+    provider = _provider(lambda req: _stream_response(*events), stream=True)
+    deltas: list[Any] = []
+    result = provider.chat("SYS", [Message(role="user", content="hi")], [], on_delta=deltas.append)
+    assert result.message.content == "Hello"
+    assert result.finish_reason == "end_turn"
+    assert result.model == "claude-test"
+    assert [d.kind for d in deltas] == ["text", "text"]
+    assert [d.text for d in deltas] == ["Hel", "lo"]
+    # raw_response keeps a slim summary, never the full SSE chunk list.
+    assert result.raw_response == {
+        "stream": True,
+        "id": "msg_1",
+        "model": "claude-test",
+        "stop_reason": "end_turn",
+        "usage": {
+            "input_tokens": 100,
+            "cache_read_input_tokens": 0,
+            "cache_creation_input_tokens": 0,
+            "output_tokens": 5,
+        },
+    }
+
+
+def test_stream_two_phase_usage_not_zeroed_by_message_delta() -> None:
+    events = [
+        _message_start(input_tokens=100, cache_read=40),
+        *_text_block_events(["x"]),
+        *_message_end(output_tokens=5),
+    ]
+    provider = _provider(lambda req: _stream_response(*events), stream=True)
+    result = _chat(provider)
+    # message_delta only carries output_tokens; input/cache counts must survive.
+    assert result.usage.prompt_tokens == 140
+    assert result.usage.cached_tokens == 40
+    assert result.usage.completion_tokens == 5
+    assert result.usage.total_tokens == 145
+
+
+def test_stream_tool_args_aggregation_and_start_delta() -> None:
+    events = [
+        _message_start(),
+        {
+            "type": "content_block_start",
+            "index": 0,
+            "content_block": {"type": "tool_use", "id": "tu1", "name": "bash", "input": {}},
+        },
+        {
+            "type": "content_block_delta",
+            "index": 0,
+            "delta": {"type": "input_json_delta", "partial_json": '{"comm'},
+        },
+        {
+            "type": "content_block_delta",
+            "index": 0,
+            "delta": {"type": "input_json_delta", "partial_json": 'and":"ls"}'},
+        },
+        {"type": "content_block_stop", "index": 0},
+        *_message_end(stop_reason="tool_use"),
+    ]
+    provider = _provider(lambda req: _stream_response(*events), stream=True)
+    deltas: list[Any] = []
+    result = provider.chat("SYS", [Message(role="user", content="hi")], [], on_delta=deltas.append)
+    assert result.message.tool_calls is not None
+    tc = result.message.tool_calls[0]
+    assert tc.id == "tu1"
+    assert tc.arguments == {"command": "ls"}
+    assert tc.parse_error is None
+    assert result.message.content is None
+    assert [d.kind for d in deltas] == ["tool_call_start", "tool_call_args", "tool_call_args"]
+    assert deltas[0].tool_name == "bash"
+
+
+def test_stream_malformed_tool_json_self_heals() -> None:
+    events = [
+        _message_start(),
+        {
+            "type": "content_block_start",
+            "index": 0,
+            "content_block": {"type": "tool_use", "id": "tu1", "name": "bash", "input": {}},
+        },
+        {
+            "type": "content_block_delta",
+            "index": 0,
+            "delta": {"type": "input_json_delta", "partial_json": '{"bad":'},
+        },
+        {"type": "content_block_stop", "index": 0},
+        *_message_end(stop_reason="tool_use"),
+    ]
+    provider = _provider(lambda req: _stream_response(*events), stream=True)
+    result = _chat(provider)
+    assert result.message.tool_calls is not None
+    assert result.message.tool_calls[0].parse_error is not None
+    assert result.message.tool_calls[0].arguments == {}
+
+
+def test_stream_empty_tool_args_is_empty_object() -> None:
+    events = [
+        _message_start(),
+        {
+            "type": "content_block_start",
+            "index": 0,
+            "content_block": {"type": "tool_use", "id": "tu1", "name": "noop", "input": {}},
+        },
+        {"type": "content_block_stop", "index": 0},
+        *_message_end(stop_reason="tool_use"),
+    ]
+    provider = _provider(lambda req: _stream_response(*events), stream=True)
+    result = _chat(provider)
+    assert result.message.tool_calls is not None
+    tc = result.message.tool_calls[0]
+    assert tc.arguments == {}
+    assert tc.parse_error is None
+
+
+def test_stream_thinking_deltas_signature_and_redacted() -> None:
+    events = [
+        _message_start(),
+        {
+            "type": "content_block_start",
+            "index": 0,
+            "content_block": {"type": "thinking", "thinking": "", "signature": ""},
+        },
+        {
+            "type": "content_block_delta",
+            "index": 0,
+            "delta": {"type": "thinking_delta", "thinking": "hm"},
+        },
+        {
+            "type": "content_block_delta",
+            "index": 0,
+            "delta": {"type": "thinking_delta", "thinking": "m"},
+        },
+        {
+            "type": "content_block_delta",
+            "index": 0,
+            "delta": {"type": "signature_delta", "signature": "sig"},
+        },
+        {"type": "content_block_stop", "index": 0},
+        {
+            "type": "content_block_start",
+            "index": 1,
+            "content_block": {"type": "redacted_thinking", "data": "enc"},
+        },
+        {"type": "content_block_stop", "index": 1},
+        *_text_block_events(["answer"], index=2),
+        *_message_end(),
+    ]
+    provider = _provider(lambda req: _stream_response(*events), stream=True)
+    deltas: list[Any] = []
+    result = provider.chat("SYS", [Message(role="user", content="hi")], [], on_delta=deltas.append)
+    assert result.message.content == "answer"
+    assert result.message.raw_extra["thinking_blocks"] == [
+        {"type": "thinking", "thinking": "hmm", "signature": "sig"},
+        {"type": "redacted_thinking", "data": "enc"},
+    ]
+    assert result.message.raw_extra["_vendor"] == "anthropic"
+    assert [d.kind for d in deltas] == ["thinking", "thinking", "text"]
+
+
+def test_stream_error_event_translation() -> None:
+    overload = [
+        _message_start(),
+        {"type": "error", "error": {"type": "overloaded_error", "message": "busy"}},
+    ]
+    provider = _provider(lambda req: _stream_response(*overload), stream=True)
+    with pytest.raises(ProviderRequestError) as exc_info:
+        _chat(provider)
+    assert exc_info.value.retryable is True
+
+    rate = [
+        _message_start(),
+        {"type": "error", "error": {"type": "rate_limit_error", "message": "slow"}},
+    ]
+    provider = _provider(lambda req: _stream_response(*rate), stream=True)
+    with pytest.raises(RateLimitError):
+        _chat(provider)
+
+    overflow = [
+        _message_start(),
+        {
+            "type": "error",
+            "error": {"type": "invalid_request_error", "message": "prompt is too long"},
+        },
+    ]
+    provider = _provider(lambda req: _stream_response(*overflow), stream=True)
+    with pytest.raises(ContextOverflowError):
+        _chat(provider)
+
+
+def test_stream_cancel_midway_raises_cancelled() -> None:
+    events = [_message_start(), *_text_block_events(["a", "b", "c"]), *_message_end()]
+    provider = _provider(lambda req: _stream_response(*events), stream=True)
+    cancel = threading.Event()
+
+    def on_delta(delta: Any) -> None:
+        cancel.set()
+
+    with pytest.raises(CancelledError):
+        provider.chat(
+            "SYS", [Message(role="user", content="hi")], [], cancel=cancel, on_delta=on_delta
+        )
+
+
+def test_stream_non_200_reads_body_before_translating() -> None:
+    def handler(req: httpx.Request) -> httpx.Response:
+        body = json.dumps(
+            {"type": "error", "error": {"type": "overloaded_error", "message": "overloaded"}}
+        ).encode("utf-8")
+        # A stream-based response stays unread until read(): only this shape makes
+        # the read-before-translate invariant observable under MockTransport.
+        return httpx.Response(529, stream=httpx.ByteStream(body))
+
+    provider = _provider(handler, stream=True)
+    with pytest.raises(ProviderRequestError) as exc_info:
+        _chat(provider)
+    assert exc_info.value.retryable is True
+    assert exc_info.value.status == 529
+
+
+def test_stream_on_delta_none_still_streams() -> None:
+    events = [_message_start(), *_text_block_events(["ok"]), *_message_end()]
+    provider = _provider(lambda req: _stream_response(*events), stream=True)
+    result = provider.chat("SYS", [Message(role="user", content="hi")], [], on_delta=None)
+    assert result.message.content == "ok"
+    assert result.raw_response is not None
+    assert result.raw_response["stream"] is True
+
+
+def test_stream_no_message_is_malformed() -> None:
+    provider = _provider(lambda req: _stream_response({"type": "ping"}), stream=True)
+    with pytest.raises(ProviderRequestError, match="no message received"):
+        _chat(provider)
+
+
+def test_stream_request_body_carries_stream_flag() -> None:
+    seen: list[httpx.Request] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        seen.append(req)
+        return _stream_response(_message_start(), *_text_block_events(["x"]), *_message_end())
+
+    provider = _provider(handler, stream=True)
+    _chat(provider)
+    body = json.loads(seen[0].content)
+    assert body["stream"] is True
+    assert seen[0].headers["accept"] == "text/event-stream"
+
+
+# --- defensive paths & error normalization coverage ---
+
+
+def test_stream_property_reflects_constructor() -> None:
+    with _provider(lambda req: _text_response("ok")) as sync_provider:
+        assert sync_provider.stream is False
+    with _provider(lambda req: _text_response("ok"), stream=True) as stream_provider:
+        assert stream_provider.stream is True
+
+
+def test_sync_network_error_retryable_and_http_error_sealed() -> None:
+    def connect_error(req: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("refused", request=req)
+
+    with pytest.raises(ProviderRequestError) as exc_info:
+        _chat(_provider(connect_error))
+    assert exc_info.value.retryable is True
+
+    def redirects(req: httpx.Request) -> httpx.Response:
+        raise httpx.TooManyRedirects("loop", request=req)
+
+    with pytest.raises(ProviderRequestError) as exc_info:
+        _chat(_provider(redirects))
+    assert exc_info.value.retryable is False
+
+
+def test_stream_network_and_timeout_normalization() -> None:
+    def timeout(req: httpx.Request) -> httpx.Response:
+        raise httpx.ReadTimeout("t", request=req)
+
+    with pytest.raises(ProviderRequestError) as exc_info:
+        _chat(_provider(timeout, stream=True))
+    assert exc_info.value.retryable is True
+
+    def connect_error(req: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("c", request=req)
+
+    with pytest.raises(ProviderRequestError) as exc_info:
+        _chat(_provider(connect_error, stream=True))
+    assert exc_info.value.retryable is True
+
+    def redirects(req: httpx.Request) -> httpx.Response:
+        raise httpx.TooManyRedirects("loop", request=req)
+
+    with pytest.raises(ProviderRequestError) as exc_info:
+        _chat(_provider(redirects, stream=True))
+    assert exc_info.value.retryable is False
+
+
+def test_stream_malformed_chunk_json_and_non_object() -> None:
+    bad_json = b"event: x\ndata: {not json\n\n"
+    provider = _provider(lambda req: httpx.Response(200, content=bad_json), stream=True)
+    with pytest.raises(ProviderRequestError, match="not valid JSON"):
+        _chat(provider)
+
+    array = b"event: x\ndata: [1, 2]\n\n"
+    provider = _provider(lambda req: httpx.Response(200, content=array), stream=True)
+    with pytest.raises(ProviderRequestError, match="expected JSON object"):
+        _chat(provider)
+
+
+def test_stream_malformed_event_shapes_are_skipped() -> None:
+    events = [
+        {"type": "message_start", "message": "not-a-dict"},
+        {"type": "content_block_start", "index": "bad", "content_block": {"type": "text"}},
+        {"type": "content_block_start", "index": 0, "content_block": "bad"},
+        {"type": "content_block_delta", "index": "bad", "delta": {}},
+        {"type": "content_block_delta", "index": 0, "delta": "bad"},
+        {
+            "type": "content_block_delta",
+            "index": 99,
+            "delta": {"type": "text_delta", "text": "orphan"},
+        },
+        *_text_block_events(["ok"]),
+        *_message_end(),
+    ]
+    provider = _provider(lambda req: _stream_response(*events), stream=True)
+    assert _chat(provider).message.content == "ok"
+
+
+def test_stream_tool_start_deferred_to_first_fragment_when_name_missing() -> None:
+    events = [
+        _message_start(),
+        {
+            "type": "content_block_start",
+            "index": 0,
+            "content_block": {"type": "tool_use", "id": "tu1", "name": "", "input": {}},
+        },
+        {
+            "type": "content_block_delta",
+            "index": 0,
+            "delta": {"type": "input_json_delta", "partial_json": "{}"},
+        },
+        {"type": "content_block_stop", "index": 0},
+        *_message_end(stop_reason="tool_use"),
+    ]
+    provider = _provider(lambda req: _stream_response(*events), stream=True)
+    deltas: list[Any] = []
+    result = provider.chat("SYS", [Message(role="user", content="hi")], [], on_delta=deltas.append)
+    assert [d.kind for d in deltas] == ["tool_call_start", "tool_call_args"]
+    assert result.message.tool_calls is not None
+    assert result.message.tool_calls[0].arguments == {}
+
+
+def test_stream_cancel_set_during_connect() -> None:
+    cancel = threading.Event()
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        cancel.set()
+        return _stream_response(_message_start(), *_text_block_events(["x"]), *_message_end())
+
+    provider = _provider(handler, stream=True)
+    with pytest.raises(CancelledError):
+        provider.chat("SYS", [Message(role="user", content="hi")], [], cancel=cancel)
+
+
+def test_stream_comment_lines_and_trailing_payload_without_blank_line() -> None:
+    sse = b": keepalive\n\n" + _sse(_message_start(), *_text_block_events(["ok"]))
+    # Strip the final blank line so the last event must be flushed at EOF.
+    provider = _provider(lambda req: httpx.Response(200, content=sse.rstrip(b"\n")), stream=True)
+    assert _chat(provider).message.content == "ok"
+
+
+def test_sync_empty_text_block_with_tool_calls_content_none() -> None:
+    content = [
+        {"type": "text", "text": ""},
+        {"type": "tool_use", "id": "t1", "name": "noop", "input": {}},
+    ]
+    provider = _provider(lambda req: _ok_response(content, stop_reason="tool_use"))
+    result = _chat(provider)
+    assert result.message.content is None
+    assert result.message.tool_calls is not None
+
+
+def test_sync_malformed_content_block_non_object() -> None:
+    provider = _provider(lambda req: _ok_response(["not-a-dict"]))  # type: ignore[arg-type]
+    with pytest.raises(ProviderRequestError, match="content block must be an object"):
+        _chat(provider)
+
+
+def test_error_translation_non_json_body_and_non_dict_error() -> None:
+    provider = _provider(lambda req: httpx.Response(500, content=b"plain text failure"))
+    with pytest.raises(ProviderRequestError) as exc_info:
+        _chat(provider)
+    assert exc_info.value.retryable is True
+    assert "plain text failure" in str(exc_info.value)
+
+    provider = _provider(lambda req: httpx.Response(400, json={"error": "not-a-dict"}))
+    with pytest.raises(ProviderRequestError) as exc_info:
+        _chat(provider)
+    assert exc_info.value.retryable is False
+
+
+def test_stream_error_event_remaining_branches() -> None:
+    cases: list[tuple[str, str, type[Exception], bool | None]] = [
+        ("authentication_error", "bad key", AuthError, None),
+        ("request_too_large", "huge", ContextOverflowError, None),
+        ("invalid_request_error", "unexpected tool_use id", InvalidTranscriptError, None),
+        ("weird_error", "unknown", ProviderRequestError, False),
+    ]
+    for err_type, message, exc_type, retryable in cases:
+        events = [
+            _message_start(),
+            {"type": "error", "error": {"type": err_type, "message": message}},
+        ]
+        provider = _provider(lambda req, e=events: _stream_response(*e), stream=True)
+        with pytest.raises(exc_type) as exc_info:
+            _chat(provider)
+        if retryable is not None:
+            assert isinstance(exc_info.value, ProviderRequestError)
+            assert exc_info.value.retryable is retryable
