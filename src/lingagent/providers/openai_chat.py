@@ -23,6 +23,7 @@ from lingagent.core.types import (
     ProviderError,
     ProviderRequestError,
     RateLimitError,
+    StreamDelta,
     Usage,
     require_finite_float,
 )
@@ -94,6 +95,7 @@ class OpenAIChatProvider:
         *,
         cancel: threading.Event | None = None,
         on_wire_request: Callable[[dict[str, Any], str], None] | None = None,
+        on_delta: Callable[[StreamDelta], None] | None = None,
     ) -> LLMResponse:
         # Honest cancel boundary: checked before sending; an in-flight synchronous
         # post is not interruptible (streaming in Stage 4 resolves that).

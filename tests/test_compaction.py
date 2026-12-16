@@ -31,6 +31,7 @@ from lingagent.core.types import (
     Message,
     Profile,
     ProviderRequestError,
+    StreamDelta,
     ToolResult,
     Usage,
 )
@@ -56,6 +57,7 @@ class ScriptedProvider:
         *,
         cancel: threading.Event | None = None,
         on_wire_request: Callable[[dict[str, Any], str], None] | None = None,
+        on_delta: Callable[[StreamDelta], None] | None = None,
     ) -> LLMResponse:
         call_index = len(self.calls)
         self.calls.append(

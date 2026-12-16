@@ -28,6 +28,7 @@ from lingagent.core.types import (
     Profile,
     ProviderRequestError,
     RateLimitError,
+    StreamDelta,
     ToolCall,
     ToolResult,
     Usage,
@@ -49,6 +50,7 @@ class FakeProvider:
         *,
         cancel: threading.Event | None = None,
         on_wire_request: Callable[[dict[str, Any], str], None] | None = None,
+        on_delta: Callable[[StreamDelta], None] | None = None,
     ) -> LLMResponse:
         # Snapshot messages before any later mutation just in case.
         wire_snapshot = [m.to_dict(vendor=self.name) for m in messages]

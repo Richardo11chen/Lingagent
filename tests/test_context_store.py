@@ -31,6 +31,7 @@ from lingagent.core.types import (
     LLMResponse,
     Message,
     Profile,
+    StreamDelta,
     ToolCall,
     ToolResult,
     Usage,
@@ -75,6 +76,7 @@ class _FakeProvider:
         *,
         cancel: threading.Event | None = None,
         on_wire_request: Callable[[dict[str, Any], str], None] | None = None,
+        on_delta: Callable[[StreamDelta], None] | None = None,
     ) -> LLMResponse:
         wire = [m.to_dict(vendor=self.name) for m in messages]
         self.calls.append(wire)
