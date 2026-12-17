@@ -352,8 +352,8 @@ Wave 1 聚焦“薄组装工厂 + 流式输出与毫秒级取消 + `ContextStrat
 
 ### TUI 验收测试清单
 
-- [ ] **PR 1 — 依赖、路由与防回归**：`pyproject.toml` 核心依赖仍仅 `httpx>=0.28`；AST 边界覆盖 `tui/` 零导入 `cli/` 与仓内零越界导入 `textual`；干净子进程阻断 `textual` 后 `import lingagent`、`--cli`、`-p` 正常且默认启动返回 `2`；非 TTY 守卫在 `create_runtime()` 之前拦截（零空会话/轨迹目录残留）；`importlib.resources.files("lingagent.tui").joinpath("app.tcss").is_file()` 通过；`CLIConfig` 透传 `redact_env_keys` 回归测试（PR #50 已合入）与全部存量 `tests/test_cli.py`（补 `--cli`）全绿。
-- [ ] **PR 1 — 无头核心流式与状态机**：`asyncio.run(app.run_test(size=(120, 40)))` + `OpenAIChatProvider(stream=True, transport=MockTransport)` 测通流式 Markdown（含节流防重入）、Thinking 折叠块、`ToolCard`（含跨轮同 `tool_call_id` 不覆写历史卡）、多轮不吞字不重复、`compaction_superseded` 与状态条快照同步、`_main_busy` 互斥拒绝并发提交、`Esc` 中断、`Ctrl+C` 选区复制 vs 无选区中断/双按退出、`--resume` 配对回放与超长裁剪及坏盘放行、基础命令与退出时安全等待 worker 后关闭 `Provider`。
+- [x] **PR 1 — 依赖、路由与防回归**：`pyproject.toml` 核心依赖仍仅 `httpx>=0.28`；AST 边界覆盖 `tui/` 零导入 `cli/` 与仓内零越界导入 `textual`；干净子进程阻断 `textual` 后 `import lingagent`、`--cli`、`-p` 正常且默认启动返回 `2`；非 TTY 守卫在 `create_runtime()` 之前拦截（零空会话/轨迹目录残留）；`importlib.resources.files("lingagent.tui").joinpath("app.tcss").is_file()` 通过；`CLIConfig` 透传 `redact_env_keys` 回归测试（PR #50 已合入）与全部存量 `tests/test_cli.py`（补 `--cli`）全绿。
+- [x] **PR 1 — 无头核心流式与状态机**：`asyncio.run(app.run_test(size=(120, 40)))` + `OpenAIChatProvider(stream=True, transport=MockTransport)` 测通流式 Markdown（含节流防重入）、Thinking 折叠块、`ToolCard`（含跨轮同 `tool_call_id` 不覆写历史卡）、多轮不吞字不重复、`compaction_superseded` 与状态条快照同步、`_main_busy` 互斥拒绝并发提交、`Esc` 中断、`Ctrl+C` 选区复制 vs 无选区中断/双按退出、`--resume` 配对回放与超长裁剪及坏盘放行、基础命令与退出时安全等待 worker 后关闭 `Provider`。
 - [ ] **PR 2 — 并发 `/btw` 与交互面板**：无头测试测通主任务运行中并发打开 `/btw` 抽屉完成多轮问答、独立 `Esc` 取消不干扰主任务、关闭后主会话零污染与坏盘拒入；交互式 `/rewind`（`both`/`chat`/`code` + 一次性不可回退 + 运行中拦截）与 `/fork` 模态框；`/` 命令补全；`80x24` 窄屏渲染不崩溃；`ARCHITECTURE.md` / `README.md` / `docs/stage4-implementation-spec.md` 同步完成。
 - [ ] **全量门禁**：`uv run rumdl check .`、`uv run ruff format --check .`、`uv run ruff check .`、`uv run pyright`、`uv run pytest -v`，全部新增/修改文件保持 UTF-8（无 BOM）+ 纯 LF + 末尾换行。
 
