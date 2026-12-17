@@ -344,3 +344,10 @@
 - **原因**：`run_test` 上下文收尾与应用关闭会剪枝 DOM，但不一定置位 `_exit`；周期回调或消息处理器此时 `query_one` 抛 `NoMatches` 使应用崩溃，且崩溃归到当时正在收尾的测试上，表现为失败点在不同测试间漂移、单跑全绿合跑炸。
 - **准则**：DOM 访问前检查 `_exit`/`_closing`/`_pruning` 三标志（统一为 `_shutting_down` 属性）提前返回；周期回调用防御性 `query`（空即跳过）而非 `query_one`；跟滚等延迟滚动合并为每刷新一次并以位置 mark 中止守卫，规避异步 reactive watch 的 stale 标志竞态。
 - **参考**：`src/lingagent/tui/app.py`、`src/lingagent/tui/widgets.py`、`tests/test_tui.py` / Stage 4 Wave 2 TUI PR 1
+
+### [Stage 4 · Wave 2 · tui/widgets.py & tui/app.py] Textual 展示不可控文本须关闭 Rich markup，否则吞字或致命崩溃
+
+- **场景**：TUI 用 `Static` 子类与 `notify()` 展示用户输入、模型 thinking、工具参数 JSON、文件路径、异常信息、检查点 label、workdir 等不可控文本。
+- **原因**：`Static.__init__` 与 `App.notify` 默认 `markup=True`。文本中出现的 `[red]`/`[bold]` 等会被当作 Rich 标记静默吞掉并错色；一旦出现不匹配的闭合方括号（如 `[/]`、`a[/b]`，在代码、正则、报错串中极常见）会触发 `MarkupError`，使整个 TUI 崩溃退出。
+- **准则**：凡展示原始文本的 `Static` 子类、`add_user`/`add_system` 工厂与 `notify()` 一律显式 `markup=False`；只有刻意渲染 Markdown 的 `Markdown` widget 保留解析。配含 `[/]` 与 `[red]raw[/]` 的 prompt/thinking/tool-args 回归测试，断言文本逐字保留且应用不退出。
+- **参考**：`src/lingagent/tui/widgets.py`、`src/lingagent/tui/app.py`、`tests/test_tui.py` / Stage 4 Wave 2 TUI PR 1
