@@ -1,12 +1,19 @@
-"""Side panels: the concurrent /btw drawer with its own transcript and input."""
+"""Side panels: the concurrent /btw drawer and the rewind/fork modal pickers."""
 
 from __future__ import annotations
 
-from textual.app import ComposeResult
-from textual.containers import Horizontal, Vertical
-from textual.widgets import Button, Static
+from typing import Any
 
+from textual.app import ComposeResult
+from textual.binding import Binding
+from textual.containers import Horizontal, Vertical
+from textual.screen import ModalScreen
+from textual.widgets import Button, Input, OptionList, RadioButton, RadioSet, Static
+from textual.widgets.option_list import Option
+
+from lingagent.context.checkpoint import CheckpointRecord
 from lingagent.core.types import Usage
+from lingagent.runtime import summarize_fork_boundary
 from lingagent.tui.messages import BtwSubmitted
 from lingagent.tui.widgets import Composer, TranscriptView
 
@@ -53,3 +60,132 @@ class BtwDrawer(Vertical):
         composers = self.query(BtwComposer)
         if composers:
             composers.first().focus()
+
+
+class RewindModal(ModalScreen[tuple[str, str] | None]):
+    """Checkpoint picker: list plus Both/Chat only/Code only; dismisses (id, mode)."""
+
+    BINDINGS = [
+        Binding("escape", "cancel", show=False),
+        # priority: the focused OptionList consumes enter as select otherwise.
+        Binding("enter", "confirm", show=False, priority=True),
+    ]
+
+    def __init__(self, records: list[CheckpointRecord]) -> None:
+        super().__init__()
+        self._records = records
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="rewind-dialog"):
+            yield Static("Rewind to checkpoint", id="rewind-title", markup=False)
+            yield OptionList(
+                *[Option(self._record_line(rec), id=rec.id) for rec in self._records],
+                id="rewind-list",
+            )
+            with RadioSet(id="rewind-mode"):
+                yield RadioButton("Both", value=True, id="rewind-both")
+                yield RadioButton("Chat only", id="rewind-chat")
+                yield RadioButton("Code only", id="rewind-code")
+            with Horizontal(id="rewind-buttons"):
+                yield Button("Rewind", variant="primary", id="rewind-confirm")
+                yield Button("Cancel", id="rewind-cancel")
+
+    @staticmethod
+    def _record_line(rec: CheckpointRecord) -> str:
+        scope = "code+chat" if rec.workspace_tree else "chat-only"
+        marker = " [pre-rewind]" if rec.is_pre_rewind else ""
+        return (
+            f"{rec.id} · {rec.created_at} · {scope} · {rec.message_count} msgs · "
+            f"{rec.label}{marker}"
+        )
+
+    def on_mount(self) -> None:
+        self.query_one(OptionList).focus()
+        self._sync_code_radio()
+
+    def _selected_record(self) -> CheckpointRecord | None:
+        highlighted = self.query_one(OptionList).highlighted
+        if highlighted is None or not (0 <= highlighted < len(self._records)):
+            return None
+        return self._records[highlighted]
+
+    def _sync_code_radio(self) -> None:
+        rec = self._selected_record()
+        has_code = rec is not None and rec.workspace_tree is not None
+        code = self.query_one("#rewind-code", RadioButton)
+        code.disabled = not has_code
+        if not has_code and code.value:
+            # Never leave a disabled mode selected: fall back to Both.
+            self.query_one("#rewind-both", RadioButton).value = True
+
+    def on_option_list_option_highlighted(self, event: OptionList.OptionHighlighted) -> None:
+        self._sync_code_radio()
+
+    def action_cancel(self) -> None:
+        self.dismiss(None)
+
+    def action_confirm(self) -> None:
+        rec = self._selected_record()
+        if rec is None:
+            return
+        mode = "both"
+        if self.query_one("#rewind-chat", RadioButton).value:
+            mode = "chat"
+        elif self.query_one("#rewind-code", RadioButton).value:
+            mode = "code"
+        self.dismiss((rec.id, mode))
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        if event.button.id == "rewind-confirm":
+            self.action_confirm()
+        elif event.button.id == "rewind-cancel":
+            self.action_cancel()
+
+
+class ForkModal(ModalScreen[tuple[int, str] | None]):
+    """Safe-cut picker with optional target dir; dismisses (cut_index, target)."""
+
+    BINDINGS = [
+        Binding("escape", "cancel", show=False),
+        Binding("enter", "confirm", show=False, priority=True),
+    ]
+
+    def __init__(self, items: list[dict[str, Any]], boundaries: list[int]) -> None:
+        super().__init__()
+        self._items = items
+        self._boundaries = boundaries
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="fork-dialog"):
+            yield Static("Fork session at safe cut point", id="fork-title", markup=False)
+            yield OptionList(
+                *[
+                    Option(f"{idx}: {summarize_fork_boundary(self._items, idx)}", id=str(idx))
+                    for idx in self._boundaries
+                ],
+                id="fork-list",
+            )
+            yield Input(placeholder="target directory (optional)", id="fork-target")
+            with Horizontal(id="fork-buttons"):
+                yield Button("Fork", variant="primary", id="fork-confirm")
+                yield Button("Cancel", id="fork-cancel")
+
+    def on_mount(self) -> None:
+        self.query_one(OptionList).focus()
+
+    def action_cancel(self) -> None:
+        self.dismiss(None)
+
+    def action_confirm(self) -> None:
+        highlighted = self.query_one(OptionList).highlighted
+        if highlighted is None or not (0 <= highlighted < len(self._boundaries)):
+            return
+        cut = self._boundaries[highlighted]
+        target = self.query_one("#fork-target", Input).value
+        self.dismiss((cut, target))
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        if event.button.id == "fork-confirm":
+            self.action_confirm()
+        elif event.button.id == "fork-cancel":
+            self.action_cancel()

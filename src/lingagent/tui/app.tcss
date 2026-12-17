@@ -97,3 +97,52 @@ Screen {
     max-height: 6;
     border-top: solid $panel;
 }
+
+RewindModal,
+ForkModal {
+    align: center middle;
+}
+
+#rewind-dialog,
+#fork-dialog {
+    width: 70%;
+    max-width: 90;
+    height: auto;
+    max-height: 80%;
+    background: $surface;
+    border: thick $panel;
+    padding: 1 2;
+}
+
+#rewind-title,
+#fork-title {
+    text-style: bold;
+    margin-bottom: 1;
+}
+
+#rewind-list,
+#fork-list {
+    height: auto;
+    max-height: 12;
+}
+
+#rewind-mode {
+    height: auto;
+    margin-top: 1;
+}
+
+#fork-target {
+    margin-top: 1;
+}
+
+#rewind-buttons,
+#fork-buttons {
+    height: auto;
+    margin-top: 1;
+    align: right middle;
+}
+
+#rewind-buttons Button,
+#fork-buttons Button {
+    margin-left: 1;
+}

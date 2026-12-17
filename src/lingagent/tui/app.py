@@ -8,11 +8,12 @@ from pathlib import Path
 import sys
 import threading
 import time
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 from textual import work
 from textual.app import App, ComposeResult
 from textual.binding import Binding
+from textual.screen import ModalScreen
 from textual.widgets import Button, TextArea
 
 from lingagent.context import (
@@ -30,7 +31,6 @@ from lingagent.runtime import (
     RuntimeConfig,
     create_runtime,
     resolve_session_target,
-    summarize_fork_boundary,
 )
 from lingagent.tui.messages import (
     BtwAskFinished,
@@ -45,7 +45,7 @@ from lingagent.tui.messages import (
     Submitted,
     TraceWarningMessage,
 )
-from lingagent.tui.panels import BtwDrawer
+from lingagent.tui.panels import BtwDrawer, ForkModal, RewindModal
 from lingagent.tui.widgets import (
     AssistantMarkdown,
     Composer,
@@ -108,6 +108,7 @@ class LingAgentTUIApp(App):
         Binding("ctrl+c", "tri_state", priority=True, show=False),
         Binding("escape", "interrupt", priority=True, show=False),
         Binding("ctrl+b", "btw", show=False),
+        Binding("ctrl+r", "rewind_modal", show=False),
         Binding("ctrl+t", "toggle_thinking", show=False),
         Binding("ctrl+q", "quit", priority=True, show=False),
     ]
@@ -489,6 +490,11 @@ class LingAgentTUIApp(App):
     # --- key bindings ---
 
     def action_interrupt(self) -> None:
+        if isinstance(self.screen, ModalScreen):
+            # App priority bindings fire even over a pushed modal (probe-verified
+            # on 8.2.8): delegate so Esc dismisses the modal, not the main task.
+            self.screen.dismiss(None)
+            return
         # Esc is context-routed: an open drawer owns it (cancel the side answer
         # when busy, close when idle) and never touches the main task's cancel.
         if self._btw_drawer() is not None:
@@ -503,6 +509,9 @@ class LingAgentTUIApp(App):
             self._refresh_header()
 
     def action_tri_state(self) -> None:
+        if isinstance(self.screen, ModalScreen):
+            self.screen.dismiss(None)  # Ctrl+C over a modal cancels the modal
+            return
         # Copy from whichever TextArea is focused (main composer or drawer input).
         focused = self.focused
         if isinstance(focused, TextArea) and focused.selected_text:
@@ -589,7 +598,7 @@ class LingAgentTUIApp(App):
         elif cmd == "/clone":
             self._cmd_clone(arg)
         elif cmd == "/fork":
-            self._cmd_fork(arg)
+            await self._cmd_fork(arg)
         elif cmd == "/rewind":
             await self._cmd_rewind(arg)
         else:
@@ -662,19 +671,10 @@ class LingAgentTUIApp(App):
             f"Resume with: lingagent --resume {cloned.as_posix()}"
         )
 
-    def _cmd_fork(self, arg: str) -> None:
+    async def _cmd_fork(self, arg: str) -> None:
         view = self._main_transcript()
-        try:
-            items = read_transcript_items(self.runtime.session_dir)
-        except (LingAgentError, OSError, ValueError) as exc:
-            view.add_system(f"[fork error] transcript unreadable: {exc}", error=True)
-            return
-        boundaries = find_safe_turn_boundaries(items)
         if not arg:
-            lines = [f"  {idx}: {summarize_fork_boundary(items, idx)}" for idx in boundaries]
-            view.add_system(
-                "Safe fork points:\n" + "\n".join(lines) + "\nUsage: /fork <cut_index> [target_dir]"
-            )
+            self._open_fork_modal()
             return
         # split(None, 1) keeps spaces inside the target path (Windows paths often
         # contain spaces); only the first whitespace run separates idx from target.
@@ -684,12 +684,21 @@ class LingAgentTUIApp(App):
         except ValueError:
             view.add_system("Usage: /fork <cut_index> [target_dir]")
             return
-        if cut_idx not in boundaries:
+        await self._execute_fork(cut_idx, pieces[1] if len(pieces) > 1 else "")
+
+    async def _execute_fork(self, cut_idx: int, target_arg: str) -> None:
+        view = self._main_transcript()
+        try:
+            items = read_transcript_items(self.runtime.session_dir)
+        except (LingAgentError, OSError, ValueError) as exc:
+            view.add_system(f"[fork error] transcript unreadable: {exc}", error=True)
+            return
+        if cut_idx not in find_safe_turn_boundaries(items):
             view.add_system(f"[fork error] {cut_idx} is not a safe fork boundary.")
             return
         try:
             target = resolve_session_target(
-                pieces[1] if len(pieces) > 1 else "",
+                target_arg,
                 home=self._home,
                 workdir=self.config.workdir,
                 trace_dir=self.runtime.trace_dir,
@@ -706,25 +715,7 @@ class LingAgentTUIApp(App):
     async def _cmd_rewind(self, arg: str) -> None:
         view = self._main_transcript()
         if not arg:
-            try:
-                records = self.runtime.list_checkpoints()
-            except (LingAgentError, ValueError, OSError) as exc:
-                view.add_system(f"[rewind error] {type(exc).__name__}: {exc}", error=True)
-                return
-            if not records:
-                view.add_system("No checkpoints yet.")
-                return
-            lines = []
-            for rec in records:
-                scope = "code+chat" if rec.workspace_tree else "chat-only"
-                marker = " [pre-rewind]" if rec.is_pre_rewind else ""
-                lines.append(
-                    f"  {rec.id} · {rec.created_at} · {scope} · {rec.message_count} msgs · "
-                    f"{rec.label}{marker}"
-                )
-            view.add_system(
-                "Checkpoints:\n" + "\n".join(lines) + "\nUsage: /rewind <id> [--chat|--code]"
-            )
+            self._open_rewind_modal()
             return
         # Strict parsing mirroring cli/main.py: arbitrary order, mutually exclusive
         # --chat/--code, reject unknown flags and extra args, require an id. A typo
@@ -761,6 +752,10 @@ class LingAgentTUIApp(App):
             )
             return
         mode: Literal["both", "chat", "code"] = selected_mode or "both"
+        await self._execute_rewind(cp_id, mode)
+
+    async def _execute_rewind(self, cp_id: str, mode: Literal["both", "chat", "code"]) -> None:
+        view = self._main_transcript()
         try:
             result = self.runtime.rewind(cp_id, mode=mode)
         except (LingAgentError, ValueError, OSError) as exc:
@@ -787,11 +782,62 @@ class LingAgentTUIApp(App):
     # --- /btw side session (independent worker group, spec §9.5) ---
 
     def action_btw(self) -> None:
+        if isinstance(self.screen, ModalScreen):
+            return  # a modal owns the interaction; no drawer behind it
         drawer = self._btw_drawer()
         if drawer is not None:
             drawer.focus_input()
             return
         self.call_later(self._open_btw, None)
+
+    def action_rewind_modal(self) -> None:
+        if isinstance(self.screen, ModalScreen):
+            return
+        if self._main_busy or self._compact_busy:
+            self.notify(
+                "Main task running — rewind is blocked (Esc to interrupt).",
+                severity="warning",
+                markup=False,
+            )
+            return
+        self._open_rewind_modal()
+
+    def _open_rewind_modal(self) -> None:
+        view = self._main_transcript()
+        try:
+            records = self.runtime.list_checkpoints()
+        except (LingAgentError, ValueError, OSError) as exc:
+            view.add_system(f"[rewind error] {type(exc).__name__}: {exc}", error=True)
+            return
+        if not records:
+            view.add_system("No checkpoints yet.")
+            return
+        self.push_screen(RewindModal(records), callback=self._on_rewind_modal_result)
+
+    async def _on_rewind_modal_result(self, result: tuple[str, str] | None) -> None:
+        if result is None:
+            return
+        cp_id, mode = result
+        await self._execute_rewind(cp_id, cast(Literal["both", "chat", "code"], mode))
+
+    def _open_fork_modal(self) -> None:
+        view = self._main_transcript()
+        try:
+            items = read_transcript_items(self.runtime.session_dir)
+        except (LingAgentError, OSError, ValueError) as exc:
+            view.add_system(f"[fork error] transcript unreadable: {exc}", error=True)
+            return
+        boundaries = find_safe_turn_boundaries(items)
+        if not boundaries:
+            view.add_system("No safe fork points yet.")
+            return
+        self.push_screen(ForkModal(items, boundaries), callback=self._on_fork_modal_result)
+
+    async def _on_fork_modal_result(self, result: tuple[int, str] | None) -> None:
+        if result is None:
+            return
+        cut_idx, target = result
+        await self._execute_fork(cut_idx, target)
 
     def _btw_drawer(self) -> BtwDrawer | None:
         drawers = self.query(BtwDrawer)
