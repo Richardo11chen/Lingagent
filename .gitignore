@@ -2,6 +2,7 @@
 GEMINI.md
 .github/modernize/
 *.local.md
+.local/
 
 # Python
 __pycache__/
@@ -35,6 +36,7 @@ env/
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
+.rumdl_cache/
 .coverage
 .coverage.*
 htmlcov/
