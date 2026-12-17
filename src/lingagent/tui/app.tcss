@@ -54,3 +54,46 @@ Screen {
     color: $secondary;
     margin-left: 2;
 }
+
+#btw-drawer {
+    dock: right;
+    width: 40%;
+    min-width: 32;
+    height: 100%;
+    layer: above;
+    background: $surface;
+    border-left: solid $panel;
+}
+
+#btw-head {
+    height: 1;
+}
+
+#btw-title {
+    width: 1fr;
+    text-style: bold;
+}
+
+#btw-close {
+    width: 3;
+    min-width: 3;
+    height: 1;
+    border: none;
+    padding: 0;
+}
+
+#btw-status {
+    height: 1;
+    color: $text-muted;
+}
+
+#btw-transcript {
+    height: 1fr;
+    padding: 0 1;
+}
+
+#btw-composer {
+    height: auto;
+    max-height: 6;
+    border-top: solid $panel;
+}

@@ -11,11 +11,13 @@ from typing import Any
 
 import httpx
 import pytest
+from textual.widgets import Static
 
 from lingagent.core.types import ShellRunResult
 from lingagent.providers import OpenAIChatProvider, ProviderRegistry
 from lingagent.runtime import RuntimeConfig, create_runtime, resolve_runtime_config
 from lingagent.tui.app import LingAgentTUIApp, _EventBridge
+from lingagent.tui.panels import BtwComposer, BtwDrawer
 from lingagent.tui.widgets import (
     AssistantMarkdown,
     Composer,
@@ -1618,7 +1620,7 @@ def test_force_flush_and_event_triggered_flush(tmp_path: Path) -> None:
     asyncio.run(scenario())
 
 
-def test_idle_esc_noop_and_quit_alias_and_btw_unregistered(tmp_path: Path) -> None:
+def test_idle_esc_noop_and_quit_alias_and_unknown_command(tmp_path: Path) -> None:
     cfg, home, _work = _make_config(tmp_path)
 
     async def scenario() -> None:
@@ -1629,11 +1631,11 @@ def test_idle_esc_noop_and_quit_alias_and_btw_unregistered(tmp_path: Path) -> No
                 await pilot.pause()
                 assert "[IDLE]" in str(h.app.query_one(HeaderBar).content)
                 composer = h.app.query_one(Composer)
-                composer.load_text("/btw")
+                composer.load_text("/nope")
                 await pilot.press("enter")
                 await pilot.pause()
                 assert any(
-                    "Unknown command: /btw" in t
+                    "Unknown command: /nope" in t
                     for t in _system_texts(h.app.query_one(TranscriptView))
                 )
                 composer.load_text("/quit")
@@ -2029,5 +2031,470 @@ def test_render_history_duplicate_orphan_interrupted(tmp_path: Path) -> None:
                 # The first (orphaned by the repeat) is retired, not left running.
                 assert "interrupted" in str(cards[0].content)
                 assert "ok" in str(cards[1].content)
+
+    asyncio.run(scenario())
+
+
+def _btw_routing_handler(
+    main_release: threading.Event | None = None,
+    btw_release: threading.Event | None = None,
+    *,
+    btw_tool_call: bool = False,
+) -> Any:
+    """Route by the last user message: BTW-prefixed prompts are side-session turns."""
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        payload = json.loads(req.content)
+        last_user = ""
+        for m in reversed(payload.get("messages", [])):
+            if m.get("role") == "user":
+                last_user = m.get("content") or ""
+                break
+        if isinstance(last_user, str) and last_user.startswith("BTW"):
+            if btw_release is not None:
+                btw_release.wait(timeout=30)
+            if btw_tool_call:
+                # A tool-call response routes through the pre-dispatch cancel
+                # check, so a pending cancellation deterministically yields
+                # status=cancelled (same trick as the main Esc test).
+                return _ok(
+                    {
+                        "role": "assistant",
+                        "content": None,
+                        "tool_calls": [
+                            {
+                                "id": "call_1",
+                                "type": "function",
+                                "function": {
+                                    "name": "read_file",
+                                    "arguments": json.dumps({"path": "note.txt"}),
+                                },
+                            }
+                        ],
+                    }
+                )
+            return _ok({"role": "assistant", "content": "btw-answer"})
+        if main_release is not None:
+            main_release.wait(timeout=30)
+        return _ok({"role": "assistant", "content": "main-answer"})
+
+    return handler
+
+
+async def _wait_btw_idle(pilot: Any, app: LingAgentTUIApp, *, timeout_s: float = 10.0) -> None:
+    """Poll until the side session is open and no ask is running (main may still run)."""
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        await pilot.pause()
+        if app._btw_session is not None and not app._btw_busy:
+            return
+        await asyncio.sleep(0.02)
+    raise AssertionError("btw session did not become idle in time")
+
+
+def test_btw_command_opens_drawer_and_streams(tmp_path: Path) -> None:
+    cfg, home, _work = _make_config(tmp_path)
+
+    async def scenario() -> None:
+        with _Harness(cfg, home, _btw_routing_handler()) as h:
+            async with h.app.run_test(size=(120, 40)) as pilot:
+                await pilot.pause()
+                h.app.query_one(Composer).load_text("/btw BTW what is this?")
+                await pilot.press("enter")
+                await h.app.workers.wait_for_complete()
+                await pilot.pause()
+                drawer = h.app.query_one(BtwDrawer)
+                view = drawer.query_one(TranscriptView)
+                mds = list(view.query(AssistantMarkdown))
+                assert mds and mds[-1].current_text == "btw-answer"
+                # The side answer never lands in the main transcript.
+                assert not list(h.app.query_one(TranscriptView).children)
+                status = str(drawer.query_one("#btw-status", Static).content)
+                assert "questions 1" in status
+                assert "snapshot" in status
+                assert "in " in status and "out " in status
+                assert h.app._btw_session is not None
+
+    asyncio.run(scenario())
+
+
+def test_ctrl_b_opens_drawer_and_input_submits(tmp_path: Path) -> None:
+    cfg, home, _work = _make_config(tmp_path)
+
+    async def scenario() -> None:
+        with _Harness(cfg, home, _btw_routing_handler()) as h:
+            async with h.app.run_test(size=(120, 40)) as pilot:
+                await pilot.pause()
+                await pilot.press("ctrl+b")
+                await pilot.pause()
+                drawer = h.app.query_one(BtwDrawer)
+                assert isinstance(h.app.focused, BtwComposer)
+                drawer.query_one(BtwComposer).load_text("BTW hi")
+                await pilot.press("enter")
+                await h.app.workers.wait_for_complete()
+                await pilot.pause()
+                mds = list(drawer.query(AssistantMarkdown))
+                assert mds and mds[-1].current_text == "btw-answer"
+                assert not list(h.app.query_one(TranscriptView).children)
+
+    asyncio.run(scenario())
+
+
+def test_btw_concurrent_with_main_run(tmp_path: Path) -> None:
+    cfg, home, _work = _make_config(tmp_path)
+    main_release = threading.Event()
+
+    async def scenario() -> None:
+        with _Harness(cfg, home, _btw_routing_handler(main_release=main_release)) as h:
+            async with h.app.run_test(size=(120, 40)) as pilot:
+                await pilot.pause()
+                h.app.query_one(Composer).load_text("MAIN go")
+                await pilot.press("enter")
+                await pilot.pause()
+                assert h.app._main_busy is True
+                # Open the drawer and complete two side turns while main is blocked.
+                h.app.query_one("#composer", Composer).load_text("/btw BTW q1")
+                await pilot.press("enter")
+                await _wait_btw_idle(pilot, h.app)
+                drawer = h.app.query_one(BtwDrawer)
+                drawer.query_one(BtwComposer).load_text("BTW q2")
+                await pilot.press("enter")
+                await _wait_btw_idle(pilot, h.app)
+                assert h.app._btw_session is not None
+                assert h.app._btw_session.question_count == 2
+                # The main task was never cancelled or unblocked by the side session.
+                assert h.app._main_busy is True
+                assert h.app._main_cancel is not None and not h.app._main_cancel.is_set()
+                main_release.set()
+                await h.app.workers.wait_for_complete()
+                await pilot.pause()
+                main_mds = list(h.app.query_one(TranscriptView).query(AssistantMarkdown))
+                assert main_mds and main_mds[-1].current_text == "main-answer"
+                assert len(list(drawer.query(AssistantMarkdown))) == 2
+
+    asyncio.run(scenario())
+
+
+def test_open_btw_runs_off_ui_thread(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    cfg, home, _work = _make_config(tmp_path)
+    seen: dict[str, str] = {}
+
+    async def scenario() -> None:
+        with _Harness(cfg, home, _btw_routing_handler()) as h:
+            orig = h.runtime.open_btw
+
+            def spy(**kwargs: Any) -> Any:
+                seen["thread"] = threading.current_thread().name
+                return orig(**kwargs)
+
+            monkeypatch.setattr(h.runtime, "open_btw", spy)
+            async with h.app.run_test(size=(120, 40)) as pilot:
+                await pilot.pause()
+                h.app.query_one(Composer).load_text("/btw")
+                await pilot.press("enter")
+                await h.app.workers.wait_for_complete()
+                await pilot.pause()
+                assert seen["thread"] != threading.main_thread().name
+
+    asyncio.run(scenario())
+
+
+def test_btw_corrupt_transcript_closes_drawer(tmp_path: Path) -> None:
+    cfg, home, _work = _make_config(tmp_path)
+
+    async def scenario() -> None:
+        with _Harness(cfg, home, _btw_routing_handler()) as h:
+            (h.runtime.session_dir / "transcript.json").write_bytes(b"{corrupt")
+            async with h.app.run_test(size=(120, 40)) as pilot:
+                await pilot.pause()
+                h.app.query_one(Composer).load_text("/btw")
+                await pilot.press("enter")
+                await h.app.workers.wait_for_complete()
+                await pilot.pause()
+                assert any(
+                    "[btw error]" in t for t in _system_texts(h.app.query_one(TranscriptView))
+                )
+                assert not h.app.query(BtwDrawer)
+                assert h.app._btw_session is None
+
+    asyncio.run(scenario())
+
+
+def test_btw_esc_cancels_only_btw_while_main_runs(tmp_path: Path) -> None:
+    cfg, home, work = _make_config(tmp_path)
+    (work / "note.txt").write_text("body", encoding="utf-8")
+    main_release = threading.Event()
+    btw_release = threading.Event()
+
+    async def scenario() -> None:
+        with _Harness(
+            cfg,
+            home,
+            _btw_routing_handler(
+                main_release=main_release, btw_release=btw_release, btw_tool_call=True
+            ),
+        ) as h:
+            async with h.app.run_test(size=(120, 40)) as pilot:
+                await pilot.pause()
+                h.app.query_one(Composer).load_text("MAIN go")
+                await pilot.press("enter")
+                await pilot.pause()
+                h.app.query_one("#composer", Composer).load_text("/btw BTW slow")
+                await pilot.press("enter")
+                deadline = time.monotonic() + 10
+                while not h.app._btw_busy and time.monotonic() < deadline:
+                    await pilot.pause()
+                    await asyncio.sleep(0.02)
+                assert h.app._btw_busy is True
+                await pilot.press("escape")
+                await pilot.pause()
+                # Esc cancelled the side answer only; the main cancel is untouched.
+                assert h.app._btw_cancel is not None and h.app._btw_cancel.is_set()
+                assert h.app._main_cancel is not None and not h.app._main_cancel.is_set()
+                btw_release.set()
+                deadline = time.monotonic() + 10
+                drawer = h.app.query_one(BtwDrawer)
+                while time.monotonic() < deadline:
+                    await pilot.pause()
+                    if any(
+                        "[cancelled]" in t for t in _system_texts(drawer.query_one(TranscriptView))
+                    ):
+                        break
+                    await asyncio.sleep(0.02)
+                assert any(
+                    "[cancelled]" in t for t in _system_texts(drawer.query_one(TranscriptView))
+                )
+                assert h.app._main_busy is True
+                main_release.set()
+                await h.app.workers.wait_for_complete()
+                await pilot.pause()
+
+    asyncio.run(scenario())
+
+
+def test_btw_close_paths_back_esc_button(tmp_path: Path) -> None:
+    cfg, home, _work = _make_config(tmp_path)
+
+    async def scenario() -> None:
+        with _Harness(cfg, home, _btw_routing_handler()) as h:
+            async with h.app.run_test(size=(120, 40)) as pilot:
+                await pilot.pause()
+                composer = h.app.query_one("#composer", Composer)
+                provider: Any = h.runtime._provider
+                for close_mode in ("back", "esc", "button"):
+                    composer.focus()
+                    await pilot.pause()
+                    composer.load_text("/btw")
+                    await pilot.press("enter")
+                    await _wait_btw_idle(pilot, h.app)
+                    session = h.app._btw_session
+                    assert session is not None
+                    if close_mode == "back":
+                        # Focus moved to the drawer input on open; bring it back
+                        # so Enter submits the main command, not a side question.
+                        composer.focus()
+                        await pilot.pause()
+                        composer.load_text("/back")
+                        await pilot.press("enter")
+                    elif close_mode == "esc":
+                        await pilot.press("escape")
+                    else:
+                        await pilot.click("#btw-close")
+                    # Close is async (message handler -> drawer remove -> closer
+                    # worker); poll for the end state instead of fixed pauses.
+                    deadline = time.monotonic() + 10
+                    while time.monotonic() < deadline:
+                        await pilot.pause()
+                        if not h.app.query(BtwDrawer) and session.is_closed:
+                            break
+                        await asyncio.sleep(0.02)
+                    await h.app.workers.wait_for_complete()
+                    await pilot.pause()
+                    assert not h.app.query(BtwDrawer)
+                    assert session.is_closed  # closed after the worker wait
+                    assert h.app._btw_session is None
+                    # The shared Provider stays alive; focus returns to the main input.
+                    assert not provider._client.is_closed
+                    assert h.app.focused is composer
+                # /back with no drawer is a gentle hint, not an error.
+                composer.load_text("/back")
+                await pilot.press("enter")
+                await pilot.pause()
+                assert any(
+                    "No /btw drawer is open." in t
+                    for t in _system_texts(h.app.query_one(TranscriptView))
+                )
+
+    asyncio.run(scenario())
+
+
+def test_btw_close_waits_ask_worker_before_session_close(tmp_path: Path) -> None:
+    cfg, home, _work = _make_config(tmp_path)
+    btw_release = threading.Event()
+
+    async def scenario() -> None:
+        with _Harness(cfg, home, _btw_routing_handler(btw_release=btw_release)) as h:
+            async with h.app.run_test(size=(120, 40)) as pilot:
+                await pilot.pause()
+                h.app.query_one(Composer).load_text("/btw BTW slow")
+                await pilot.press("enter")
+                deadline = time.monotonic() + 10
+                while not h.app._btw_busy and time.monotonic() < deadline:
+                    await pilot.pause()
+                    await asyncio.sleep(0.02)
+                session = h.app._btw_session
+                assert session is not None
+                main_composer = h.app.query_one("#composer", Composer)
+                # Focus is on the drawer input; bring it back for the main command.
+                main_composer.focus()
+                await pilot.pause()
+                main_composer.load_text("/back")
+                await pilot.press("enter")
+                # Wait until the drawer is hidden (close handler ran), but the
+                # blocked ask worker has not been released yet: the session must
+                # NOT be closed before that worker finishes.
+                deadline = time.monotonic() + 10
+                while time.monotonic() < deadline:
+                    await pilot.pause()
+                    if not h.app.query(BtwDrawer):
+                        break
+                    await asyncio.sleep(0.02)
+                assert not h.app.query(BtwDrawer)
+                assert not session.is_closed
+                btw_release.set()
+                deadline = time.monotonic() + 10
+                while time.monotonic() < deadline:
+                    await pilot.pause()
+                    if session.is_closed:
+                        break
+                    await asyncio.sleep(0.02)
+                await h.app.workers.wait_for_complete()
+                await pilot.pause()
+                assert session.is_closed
+                provider: Any = h.runtime._provider
+                assert not provider._client.is_closed
+
+    asyncio.run(scenario())
+
+
+def test_exit_closes_open_btw(tmp_path: Path) -> None:
+    cfg, home, _work = _make_config(tmp_path)
+    holder: dict[str, Any] = {}
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        # Block until the app's btw cancel event is set: quit must signal it
+        # before the executor shutdown, or this worker would hang the exit.
+        # Read it live from the app: the event is created when the ask starts.
+        app = holder.get("app")
+        cancel = getattr(app, "_btw_cancel", None)
+        if cancel is not None:
+            holder["seen_cancel"] = cancel
+            cancel.wait(timeout=30)
+        return _ok({"role": "assistant", "content": "btw-answer"})
+
+    async def scenario() -> None:
+        with _Harness(cfg, home, handler) as h:
+            holder["app"] = h.app
+            session = None
+            async with h.app.run_test(size=(120, 40)) as pilot:
+                await pilot.pause()
+                h.app.query_one(Composer).load_text("/btw BTW slow")
+                await pilot.press("enter")
+                deadline = time.monotonic() + 10
+                while not h.app._btw_busy and time.monotonic() < deadline:
+                    await pilot.pause()
+                    await asyncio.sleep(0.02)
+                session = h.app._btw_session
+                assert session is not None
+                await h.app.action_quit()
+                # Quit signalled the side worker and waited for it before exiting.
+                assert holder["seen_cancel"].is_set()
+                assert not h.app._worker_events
+            # _shutdown runs as the app task finishes (context exit): the still-open
+            # side session is closed there, without touching the shared Provider.
+            assert session is not None and session.is_closed
+
+    asyncio.run(scenario())
+
+
+def test_btw_zero_main_pollution(tmp_path: Path) -> None:
+    cfg, home, _work = _make_config(tmp_path)
+
+    async def scenario() -> None:
+        with _Harness(cfg, home, _btw_routing_handler()) as h:
+            async with h.app.run_test(size=(120, 40)) as pilot:
+                await pilot.pause()
+                h.app.query_one(Composer).load_text("MAIN seed")
+                await pilot.press("enter")
+                await h.app.workers.wait_for_complete()
+                await pilot.pause()
+                transcript = h.runtime.session_dir / "transcript.json"
+                before = transcript.read_bytes()
+                history_len = len(h.runtime.agent.store.load())
+                h.app.query_one("#composer", Composer).load_text("/btw BTW q")
+                await pilot.press("enter")
+                await h.app.workers.wait_for_complete()
+                await pilot.pause()
+                assert transcript.read_bytes() == before
+                assert len(h.runtime.agent.store.load()) == history_len
+
+    asyncio.run(scenario())
+
+
+def test_btw_flush_and_events_survive_drawer_pruning(tmp_path: Path) -> None:
+    from lingagent.core.types import AgentEvent
+    from lingagent.tui.messages import BtwEventMessage
+
+    cfg, home, _work = _make_config(tmp_path)
+
+    async def scenario() -> None:
+        with _Harness(cfg, home, _btw_routing_handler()) as h:
+            async with h.app.run_test(size=(120, 40)) as pilot:
+                await pilot.pause()
+                h.app.query_one(Composer).load_text("/btw")
+                await pilot.press("enter")
+                await _wait_btw_idle(pilot, h.app)
+                drawer = h.app.query_one(BtwDrawer)
+                # Simulate mid-removal pruning deterministically: the drawer is
+                # still in the DOM but its children are gone. The interval flush,
+                # queued events, and status refreshes must all survive it.
+                await drawer.remove_children()
+                await h.app._flush_buffers(force=True)  # must not raise NoMatches
+                h.app.post_message(BtwEventMessage(AgentEvent(type="run_end", data={})))
+                h.app._refresh_btw_status()
+                await pilot.pause()
+                assert h.app.return_code is None  # no fatal crash
+
+    asyncio.run(scenario())
+
+
+def test_btw_busy_rejects_second_question(tmp_path: Path) -> None:
+    cfg, home, _work = _make_config(tmp_path)
+    btw_release = threading.Event()
+
+    async def scenario() -> None:
+        with _Harness(cfg, home, _btw_routing_handler(btw_release=btw_release)) as h:
+            async with h.app.run_test(size=(120, 40)) as pilot:
+                await pilot.pause()
+                h.app.query_one(Composer).load_text("/btw BTW slow")
+                await pilot.press("enter")
+                deadline = time.monotonic() + 10
+                while not h.app._btw_busy and time.monotonic() < deadline:
+                    await pilot.pause()
+                    await asyncio.sleep(0.02)
+                drawer = h.app.query_one(BtwDrawer)
+                drawer.query_one(BtwComposer).load_text("BTW second")
+                await pilot.press("enter")
+                await pilot.pause()
+                # The second question is rejected while the first is running.
+                assert h.app._btw_session is not None
+                assert h.app._btw_session.question_count == 0
+                user_lines = [
+                    c for c in drawer.query_one(TranscriptView).children if "user-line" in c.classes
+                ]
+                assert len(user_lines) == 1
+                btw_release.set()
+                await h.app.workers.wait_for_complete()
+                await pilot.pause()
 
     asyncio.run(scenario())

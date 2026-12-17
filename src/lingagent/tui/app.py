@@ -13,6 +13,7 @@ from typing import Any, Literal
 from textual import work
 from textual.app import App, ComposeResult
 from textual.binding import Binding
+from textual.widgets import Button, TextArea
 
 from lingagent.context import (
     clone_session,
@@ -25,18 +26,26 @@ from lingagent.core.types import AgentEvent, LingAgentError
 from lingagent.providers import ProviderRegistry
 from lingagent.runtime import (
     AgentRuntime,
+    BtwSession,
     RuntimeConfig,
     create_runtime,
     resolve_session_target,
     summarize_fork_boundary,
 )
 from lingagent.tui.messages import (
+    BtwAskFinished,
+    BtwClosed,
+    BtwEventMessage,
+    BtwOpened,
+    BtwOpenFailed,
+    BtwSubmitted,
     CompactFinished,
     EventMessage,
     RunFinished,
     Submitted,
     TraceWarningMessage,
 )
+from lingagent.tui.panels import BtwDrawer
 from lingagent.tui.widgets import (
     AssistantMarkdown,
     Composer,
@@ -53,8 +62,8 @@ _HISTORY_CAP = 100
 
 _HELP_TEXT = (
     "Commands: /status /compact [focus] /clone [target_dir] /fork [idx] [target_dir] "
-    "/rewind [id] [--chat|--code] /help /exit /quit\n"
-    "Keys: Enter send · Ctrl+J newline · Esc interrupt · Ctrl+T thinking · Ctrl+Q quit"
+    "/rewind [id] [--chat|--code] /btw [question] /back /help /exit /quit\n"
+    "Keys: Enter send · Ctrl+J newline · Esc interrupt · Ctrl+B btw · Ctrl+T thinking · Ctrl+Q quit"
 )
 
 
@@ -90,6 +99,7 @@ class LingAgentTUIApp(App):
     BINDINGS = [
         Binding("ctrl+c", "tri_state", priority=True, show=False),
         Binding("escape", "interrupt", priority=True, show=False),
+        Binding("ctrl+b", "btw", show=False),
         Binding("ctrl+t", "toggle_thinking", show=False),
         Binding("ctrl+q", "quit", priority=True, show=False),
     ]
@@ -131,6 +141,21 @@ class LingAgentTUIApp(App):
         # Guards _worker_events across the UI thread (add), worker threads
         # (discard), and the cleanup snapshot, which run concurrently.
         self._worker_lock = threading.Lock()
+        # /btw side session: an independent worker group, never gated by
+        # _main_busy; its rendering state mirrors the main turn buffers.
+        self._btw_session: BtwSession | None = None
+        self._btw_busy = False
+        self._btw_cancel: threading.Event | None = None
+        self._btw_ask_done: threading.Event | None = None
+        self._btw_pending_question: str | None = None
+        self._btw_closing = False
+        self._btw_turn = 0
+        self._btw_turn_md: AssistantMarkdown | None = None
+        self._btw_turn_think: ThinkingBlock | None = None
+        self._btw_turn_text = ""
+        self._btw_think_text = ""
+        self._btw_toolcards: dict[tuple[int, str], ToolCard] = {}
+        self._btw_tool_started: dict[tuple[int, str], float] = {}
 
     # --- layout & lifecycle ---
 
@@ -153,6 +178,8 @@ class LingAgentTUIApp(App):
         # the Provider pool is released by run_tui_app's context exit afterwards.
         if self._main_cancel is not None:
             self._main_cancel.set()
+        if self._btw_cancel is not None:
+            self._btw_cancel.set()
         try:
             await self.workers.wait_for_complete()
         except Exception:
@@ -169,10 +196,17 @@ class LingAgentTUIApp(App):
         # including the fatal-exception path, before that executor shutdown.
         if self._main_cancel is not None:
             self._main_cancel.set()
+        if self._btw_cancel is not None:
+            self._btw_cancel.set()
         try:
             await self.workers.wait_for_complete()
         except Exception:
             pass  # a failed/cancelled worker must not block shutdown
+        # Close any still-open side session (idempotent; the closer worker may
+        # have done it already). Never touches the shared Provider.
+        if self._btw_session is not None:
+            self._btw_session.close()
+            self._btw_session = None
         self.bridge.detach()
         await super()._shutdown()
 
@@ -186,6 +220,8 @@ class LingAgentTUIApp(App):
         """
         if self._main_cancel is not None:
             self._main_cancel.set()
+        if self._btw_cancel is not None:
+            self._btw_cancel.set()
         with self._worker_lock:
             pending = list(self._worker_events)
         for done in pending:
@@ -197,6 +233,9 @@ class LingAgentTUIApp(App):
                     "[tui] warning: a background worker did not finish within "
                     f"{timeout:.0f}s of shutdown; continuing exit.\n"
                 )
+        if self._btw_session is not None:
+            self._btw_session.close()
+            self._btw_session = None
 
     def _refresh_header(self) -> None:
         self.query_one(HeaderBar).set_state(
@@ -403,19 +442,47 @@ class LingAgentTUIApp(App):
             if self._turn_think is not None and self._think_text != self._turn_think.current_text:
                 self._turn_think.set_text(self._think_text)
             view._after_content()
+            # The drawer's streaming buffers flush under the same lock, so the
+            # reentrancy guarantee covers both transcripts.
+            if (
+                self._btw_turn_md is not None
+                and self._btw_turn_text != self._btw_turn_md.current_text
+            ):
+                await self._btw_turn_md.set_text(self._btw_turn_text)
+            if (
+                self._btw_turn_think is not None
+                and self._btw_think_text != self._btw_turn_think.current_text
+            ):
+                self._btw_turn_think.set_text(self._btw_think_text)
+            btw_drawer = self._btw_drawer()
+            if btw_drawer is not None:
+                # Defensive: the interval can fire while drawer.remove() is
+                # pruning its children; a bare query_one would crash the app.
+                btw_views = btw_drawer.query(TranscriptView)
+                if btw_views:
+                    btw_views.first()._after_content()
 
     # --- key bindings ---
 
     def action_interrupt(self) -> None:
+        # Esc is context-routed: an open drawer owns it (cancel the side answer
+        # when busy, close when idle) and never touches the main task's cancel.
+        if self._btw_drawer() is not None:
+            if self._btw_busy and self._btw_cancel is not None:
+                self._btw_cancel.set()
+            else:
+                self.call_later(self._close_btw)
+            return
         if self._main_busy and self._main_cancel is not None:
             self._main_cancel.set()
             self._badge = "CANCELLING"
             self._refresh_header()
 
     def action_tri_state(self) -> None:
-        composer = self.query_one(Composer)
-        if composer.selected_text:
-            self.copy_to_clipboard(composer.selected_text)
+        # Copy from whichever TextArea is focused (main composer or drawer input).
+        focused = self.focused
+        if isinstance(focused, TextArea) and focused.selected_text:
+            self.copy_to_clipboard(focused.selected_text)
             return
         if self._main_busy:
             self.action_interrupt()
@@ -449,6 +516,18 @@ class LingAgentTUIApp(App):
             return
         if cmd == "/status":
             view.add_system(self._status_line())
+            return
+        # /btw and /back are deliberately ahead of the busy gate: the side
+        # session is an independent worker group and stays usable while the
+        # main task runs (spec §9.5).
+        if cmd == "/btw":
+            await self._open_btw(arg or None)
+            return
+        if cmd == "/back":
+            if self._btw_drawer() is not None:
+                await self._close_btw()
+            else:
+                view.add_system("No /btw drawer is open.")
             return
         if self._main_busy or self._compact_busy:
             if self._main_busy:
@@ -669,6 +748,332 @@ class LingAgentTUIApp(App):
         self._replay_history()
         view.add_system(summary)
         self._refresh_footer()
+
+    # --- /btw side session (independent worker group, spec §9.5) ---
+
+    def action_btw(self) -> None:
+        drawer = self._btw_drawer()
+        if drawer is not None:
+            drawer.focus_input()
+            return
+        self.call_later(self._open_btw, None)
+
+    def _btw_drawer(self) -> BtwDrawer | None:
+        drawers = self.query(BtwDrawer)
+        return drawers.first() if drawers else None
+
+    async def _open_btw(self, question: str | None) -> None:
+        drawer = self._btw_drawer()
+        if drawer is not None:
+            drawer.focus_input()
+            if question:
+                self._submit_btw_question(question)
+            return
+        self._btw_closing = False
+        self._btw_pending_question = question
+        await self.mount(BtwDrawer(id="btw-drawer"))
+        self.query_one(BtwDrawer).focus_input()
+        # open_btw reads the transcript from disk; keep it off the UI thread.
+        done = threading.Event()
+        with self._worker_lock:
+            self._worker_events.add(done)
+        self._open_btw_worker(done)
+
+    def _submit_btw_question(self, question: str) -> None:
+        if self._btw_session is None:
+            # Still opening: queue the question; BtwOpened starts it.
+            self._btw_pending_question = question
+            return
+        if self._btw_busy:
+            self.notify(
+                "Side question running — press Esc to interrupt.",
+                severity="warning",
+                markup=False,
+            )
+            return
+        self._start_btw_ask(question)
+
+    def _start_btw_ask(self, question: str) -> None:
+        session = self._btw_session
+        drawer = self._btw_drawer()
+        if session is None or drawer is None:
+            return
+        views = drawer.query(TranscriptView)
+        if not views:
+            return  # drawer mid-removal
+        self._btw_busy = True
+        self._btw_cancel = threading.Event()
+        view = views.first()
+        view.resume_follow()
+        view.add_user(question)
+        self._refresh_btw_status()
+        done = threading.Event()
+        with self._worker_lock:
+            self._worker_events.add(done)
+        self._btw_ask_done = done
+        self._btw_ask_worker(session, question, self._btw_cancel, done)
+
+    def _post_btw_event(self, event: AgentEvent) -> None:
+        # Called from the side-session worker thread; post_message is the one
+        # thread-safe UI entry. Separate channel from the main EventMessage.
+        self.post_message(BtwEventMessage(event))
+
+    @work(thread=True)
+    def _open_btw_worker(self, done: threading.Event) -> None:
+        try:
+            session = self.runtime.open_btw(on_event=self._post_btw_event)
+            self.post_message(BtwOpened(session))
+        except Exception as exc:
+            self.post_message(BtwOpenFailed(exc))
+        finally:
+            done.set()
+            with self._worker_lock:
+                self._worker_events.discard(done)
+
+    @work(thread=True)
+    def _btw_ask_worker(
+        self,
+        session: BtwSession,
+        question: str,
+        cancel: threading.Event,
+        done: threading.Event,
+    ) -> None:
+        try:
+            result = session.ask(question, cancel=cancel)
+            self.post_message(BtwAskFinished(result))
+        except Exception as exc:
+            self.post_message(BtwAskFinished(None, exc))
+        finally:
+            done.set()
+            with self._worker_lock:
+                self._worker_events.discard(done)
+
+    @work(thread=True)
+    def _btw_close_worker(
+        self, session: BtwSession, ask_done: threading.Event | None, done: threading.Event
+    ) -> None:
+        try:
+            try:
+                # Wait for the ask worker BEFORE closing the session's temp dir;
+                # bounded so a stuck provider call cannot hang cleanup forever.
+                if ask_done is not None and not ask_done.wait(self.config.timeout_s + 5.0):
+                    sys.stderr.write(
+                        "[tui] warning: /btw worker did not finish before close; continuing.\n"
+                    )
+                session.close()
+            except Exception as exc:
+                sys.stderr.write(f"[tui] warning: /btw cleanup failed: {exc}\n")
+            self.post_message(BtwClosed())
+        finally:
+            done.set()
+            with self._worker_lock:
+                self._worker_events.discard(done)
+
+    def on_btw_opened(self, message: BtwOpened) -> None:
+        if self._shutting_down:
+            message.session.close()
+            return
+        drawer = self._btw_drawer()
+        if drawer is None or self._btw_closing:
+            # The drawer was closed while open_btw was in flight; no ask worker
+            # exists yet, so closing here is safe and immediate.
+            message.session.close()
+            return
+        views = drawer.query(TranscriptView)
+        if not views:
+            # Drawer mid-removal: nothing to render into; release the session.
+            message.session.close()
+            return
+        self._btw_session = message.session
+        view = views.first()
+        view.add_system(
+            f"Snapshot: {message.session.snapshot_length} messages · read-only tools · "
+            "main session untouched"
+        )
+        self._refresh_btw_status()
+        question = self._btw_pending_question
+        self._btw_pending_question = None
+        if question:
+            self._start_btw_ask(question)
+
+    async def on_btw_open_failed(self, message: BtwOpenFailed) -> None:
+        if self._shutting_down:
+            return
+        self.query_one(TranscriptView).add_system(
+            f"[btw error] {type(message.error).__name__}: {message.error}", error=True
+        )
+        await self._remove_btw_drawer()
+
+    def on_btw_ask_finished(self, message: BtwAskFinished) -> None:
+        if self._shutting_down:
+            return
+        self._btw_busy = False
+        self._btw_cancel = None
+        self._btw_ask_done = None
+        drawer = self._btw_drawer()
+        if drawer is None:
+            return
+        views = drawer.query(TranscriptView)
+        if not views:
+            return  # drawer mid-removal
+        view = views.first()
+        if message.error is not None:
+            view.add_system(
+                f"[btw error] {type(message.error).__name__}: {message.error}", error=True
+            )
+        else:
+            result = message.result
+            if result is not None and result.status == "cancelled":
+                view.add_system("[cancelled]")
+            elif result is not None and result.status == "max_turns":
+                view.add_system(f"[stopped: reached max_turns ({result.turns})]")
+        self._refresh_btw_status()
+
+    def on_btw_submitted(self, message: BtwSubmitted) -> None:
+        if self._shutting_down:
+            return
+        self._submit_btw_question(message.text)
+
+    def on_btw_closed(self, message: BtwClosed) -> None:
+        self._btw_closing = False
+
+    async def on_button_pressed(self, message: Button.Pressed) -> None:
+        if message.button.id == "btw-close":
+            await self._close_btw()
+
+    async def _close_btw(self) -> None:
+        drawer = self._btw_drawer()
+        if drawer is None or self._btw_closing:
+            return
+        self._btw_closing = True
+        if self._btw_cancel is not None:
+            self._btw_cancel.set()
+        session = self._btw_session
+        ask_done = self._btw_ask_done
+        await drawer.remove()
+        self._reset_btw_render_state()
+        if not self._shutting_down:
+            self.query_one("#composer", Composer).focus()
+        if session is None:
+            # open_btw still in flight: BtwOpened / BtwOpenFailed cleans up.
+            self._btw_closing = False
+            return
+        self._btw_session = None
+        self._btw_busy = False
+        self._btw_cancel = None
+        self._btw_ask_done = None
+        done = threading.Event()
+        with self._worker_lock:
+            self._worker_events.add(done)
+        self._btw_close_worker(session, ask_done, done)
+
+    async def _remove_btw_drawer(self) -> None:
+        drawer = self._btw_drawer()
+        if drawer is not None:
+            await drawer.remove()
+        self._reset_btw_render_state()
+        self._btw_closing = False
+        if not self._shutting_down:
+            self.query_one("#composer", Composer).focus()
+
+    def _reset_btw_render_state(self) -> None:
+        self._btw_turn = 0
+        self._btw_turn_md = None
+        self._btw_turn_think = None
+        self._btw_turn_text = ""
+        self._btw_think_text = ""
+        self._btw_toolcards.clear()
+        self._btw_tool_started.clear()
+
+    def _refresh_btw_status(self) -> None:
+        drawer = self._btw_drawer()
+        session = self._btw_session
+        if drawer is None or session is None:
+            return
+        drawer.set_status(
+            questions=session.question_count,
+            snapshot_length=session.snapshot_length,
+            usage=session.total_usage,
+            busy=self._btw_busy,
+        )
+
+    async def on_btw_event_message(self, message: BtwEventMessage) -> None:
+        if self._shutting_down:
+            return
+        drawer = self._btw_drawer()
+        if drawer is None:
+            return
+        event = message.event
+        kind = event.type
+        data = event.data
+        views = drawer.query(TranscriptView)
+        if not views:
+            return  # drawer mid-removal: queued events must not touch pruned children
+        view = views.first()
+        if kind == "turn_start":
+            await self._flush_buffers(force=True)
+            self._btw_turn = event.turn if event.turn is not None else self._btw_turn + 1
+            self._btw_turn_md = None
+            self._btw_turn_think = None
+            self._btw_turn_text = ""
+            self._btw_think_text = ""
+        elif kind == "llm_delta":
+            delta_kind = data.get("kind")
+            text = data.get("text") or ""
+            if delta_kind == "text" and text:
+                if self._btw_turn_md is None:
+                    self._btw_turn_md = view.new_assistant()
+                self._btw_turn_text += text
+            elif delta_kind == "thinking" and text:
+                if self._btw_turn_think is None:
+                    self._btw_turn_think = view.new_thinking(expanded=self._thinking_expanded)
+                self._btw_think_text += text
+        elif kind == "llm_response":
+            content = data.get("content")
+            if self._btw_turn_md is None and isinstance(content, str) and content.strip():
+                self._btw_turn_md = view.new_assistant()
+                self._btw_turn_text = content
+                await self._btw_turn_md.set_text(content)
+            self._refresh_btw_status()
+        elif kind == "tool_start":
+            await self._flush_buffers(force=True)
+            key = (self._btw_turn, str(data.get("id")))
+            self._btw_toolcards[key] = view.new_toolcard(
+                str(data.get("id")), str(data.get("name")), data.get("args")
+            )
+            self._btw_tool_started[key] = time.monotonic()
+        elif kind == "tool_end":
+            key = (self._btw_turn, str(data.get("id")))
+            card = self._btw_toolcards.get(key)
+            if card is not None:
+                started = self._btw_tool_started.pop(key, None)
+                elapsed = time.monotonic() - started if started is not None else 0.0
+                card.mark_done(
+                    is_error=bool(data.get("is_error")),
+                    cancelled=bool(data.get("cancelled")),
+                    elapsed_s=elapsed,
+                    content_len=int(data.get("content_len", 0)),
+                    output_file=data.get("output_file"),
+                )
+        elif kind == "retry":
+            view.add_system(
+                f"[retry {data.get('attempt')}/{data.get('max_retries')}] "
+                f"{data.get('error')} (backoff {data.get('delay_s')}s)"
+            )
+        elif kind == "context_compacted":
+            view.add_system(
+                f"[compacted {data.get('kind')}] "
+                f"{data.get('before_tokens')} -> {data.get('after_tokens')} tokens"
+            )
+            self._refresh_btw_status()
+        elif kind == "compaction_superseded":
+            view.add_system("[compaction superseded by concurrent external edits]")
+            self._refresh_btw_status()
+        elif kind == "error":
+            view.add_system(f"[error] {data.get('error')}", error=True)
+        elif kind == "run_end":
+            await self._flush_buffers(force=True)
+            self._refresh_btw_status()
 
     # --- resume replay & warnings ---
 
