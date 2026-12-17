@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterator
 from dataclasses import fields
+import importlib
 import io
 import json
 import os
@@ -32,7 +33,13 @@ from lingagent.core.io import PathAccessError, atomic_write_bytes
 from lingagent.core.types import AgentEvent, AgentRunResult, AuthError, ShellRunResult, Usage
 from lingagent.prompts import load_prompt
 from lingagent.providers import OpenAIChatProvider, ProviderRegistry
-from lingagent.runtime import RuntimeConfig, create_runtime, resolve_runtime_config
+from lingagent.runtime import (
+    RuntimeConfig,
+    create_runtime,
+    resolve_runtime_config,
+    resolve_session_target,
+    summarize_fork_boundary,
+)
 from lingagent.trace import reconstruct_request
 
 
@@ -280,6 +287,197 @@ def test_load_config_forwards_all_runtime_fields(tmp_path: Path) -> None:
         assert getattr(cfg, f.name) == getattr(rt_cfg, f.name), f.name
 
 
+def test_cli_mode_flag_and_routing_matrix(tmp_path: Path) -> None:
+    home, workdir = _make_home_and_work(tmp_path)
+    env = {"OPENAI_API_KEY": "sk-test"}
+    base = ["--workdir", str(workdir), "--model", "gpt-test"]
+
+    # --cli is a CLI-only flag: parsed into CLIConfig, absent from RuntimeConfig.
+    cfg = load_config(["--cli", *base], env=env, home=home, cwd=workdir)
+    assert cfg.cli_mode is True
+    assert "cli_mode" not in {f.name for f in fields(RuntimeConfig)}
+    cfg_default = load_config(base, env=env, home=home, cwd=workdir)
+    assert cfg_default.cli_mode is False
+
+    calls: list[dict[str, Any]] = []
+
+    def fake_runner(config: RuntimeConfig, **kwargs: Any) -> int:
+        calls.append({"config": config, **kwargs})
+        return 0
+
+    registry = _mock_registry(
+        lambda req: _ok_response({"role": "assistant", "content": "reply ok"})
+    )
+
+    # Default (no -p, no --cli) routes to the TUI runner with explicit scalars.
+    code = main(
+        [*base, "--show-thinking"],
+        env=env,
+        home=home,
+        out=io.StringIO(),
+        err=io.StringIO(),
+        is_tty=lambda: True,
+        tui_runner=fake_runner,
+    )
+    assert code == 0
+    assert len(calls) == 1
+    assert calls[0]["show_thinking"] is True
+    assert calls[0]["env"] == env
+    assert calls[0]["home"] == home
+    assert isinstance(calls[0]["config"], RuntimeConfig)
+
+    # --cli routes to the plain REPL; the TUI runner is never called.
+    code = main(
+        ["--cli", *base],
+        env=env,
+        home=home,
+        out=io.StringIO(),
+        err=io.StringIO(),
+        input_fn=lambda _: "/exit",
+        provider_registry=registry,
+        shell_backend_factory=FakeShellBackend,
+        is_tty=lambda: True,
+        tui_runner=fake_runner,
+    )
+    assert code == 0
+    assert len(calls) == 1
+
+    # -p wins over --cli: single-shot mode, still no TUI.
+    code = main(
+        ["--cli", *base, "-p", "hi"],
+        env=env,
+        home=home,
+        out=io.StringIO(),
+        err=io.StringIO(),
+        provider_registry=registry,
+        shell_backend_factory=FakeShellBackend,
+        is_tty=lambda: True,
+        tui_runner=fake_runner,
+    )
+    assert code == 0
+    assert len(calls) == 1
+
+
+def test_tui_guards_fire_before_runtime_assembly(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home, workdir = _make_home_and_work(tmp_path)
+    env = {"OPENAI_API_KEY": "sk-test"}
+    base = ["--workdir", str(workdir), "--model", "gpt-test"]
+    runner_calls: list[int] = []
+
+    def spy_runner(*args: Any, **kwargs: Any) -> int:
+        runner_calls.append(1)
+        return 0
+
+    # Non-TTY: exact message, exit 2, zero session/trace residue under home.
+    err = io.StringIO()
+    code = main(
+        base,
+        env=env,
+        home=home,
+        out=io.StringIO(),
+        err=err,
+        is_tty=lambda: False,
+        tui_runner=spy_runner,
+    )
+    assert code == 2
+    assert err.getvalue() == (
+        "Error: TUI requires an interactive terminal (TTY). "
+        "Pass --cli for plain REPL or -p/--prompt for single-shot mode.\n"
+    )
+    assert not (home / ".lingagent").exists()
+    assert runner_calls == []
+
+    # Missing textual: the dependency guard fires first even when also non-TTY.
+    real_import_module = importlib.import_module
+
+    def blocked_import(name: str, *args: Any, **kwargs: Any) -> Any:
+        if name == "textual" or name.startswith("textual."):
+            raise ImportError(f"blocked: {name}")
+        return real_import_module(name, *args, **kwargs)
+
+    monkeypatch.setattr(importlib, "import_module", blocked_import)
+    err2 = io.StringIO()
+    code = main(
+        base,
+        env=env,
+        home=home,
+        out=io.StringIO(),
+        err=err2,
+        is_tty=lambda: False,
+        tui_runner=spy_runner,
+    )
+    assert code == 2
+    assert err2.getvalue() == (
+        "Error: TUI requires optional dependencies. Install with: "
+        'pip install "lingagent[tui]" (or pass --cli for plain terminal mode).\n'
+    )
+    assert not (home / ".lingagent").exists()
+    assert runner_calls == []
+
+
+def test_runtime_session_helpers_exports_and_behavior(tmp_path: Path) -> None:
+    import lingagent.runtime as rt_mod
+
+    # Sunk helpers export from runtime only; the top-level facade stays SDK-only.
+    assert "resolve_session_target" in rt_mod.__all__
+    assert "summarize_fork_boundary" in rt_mod.__all__
+    assert "_new_session_dir" not in rt_mod.__all__
+    assert "resolve_session_target" not in lingagent.__all__
+    assert "summarize_fork_boundary" not in lingagent.__all__
+
+    home = tmp_path / "home"
+    workdir = tmp_path / "work"
+    workdir.mkdir()
+    target = resolve_session_target("", home=home, workdir=workdir, trace_dir=None)
+    assert target.parent == home / ".lingagent" / "sessions"
+    with pytest.raises(ValueError, match="must not overlap"):
+        resolve_session_target(str(workdir), home=home, workdir=workdir, trace_dir=None)
+    trace = tmp_path / "trace"
+    with pytest.raises(ValueError, match="must not overlap"):
+        resolve_session_target(str(trace), home=home, workdir=workdir, trace_dir=trace)
+
+    assert summarize_fork_boundary([], 0) == "<empty session>"
+    preview = summarize_fork_boundary([{"role": "user", "content": "x" * 100}], 1)
+    assert preview.startswith("after #0 (user): ")
+    assert preview.endswith("...")
+    # Remaining branches: invalid entry, tool_calls preview, empty content.
+    assert summarize_fork_boundary(["not-a-dict"], 1) == "after #0 (invalid entry)"  # type: ignore[arg-type]
+    tc_preview = summarize_fork_boundary(
+        [{"role": "assistant", "tool_calls": [{"id": "a"}, {"id": "b"}]}], 1
+    )
+    assert tc_preview == "after #0 (assistant): [tool_calls x2]"
+    assert summarize_fork_boundary([{"role": "assistant", "content": "  "}], 1) == (
+        "after #0 (assistant): (empty)"
+    )
+
+
+def test_default_tui_runner_imports_lazily(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import lingagent.tui as tui_pkg
+
+    home, workdir = _make_home_and_work(tmp_path)
+    called: list[Any] = []
+
+    def fake_run_tui(config: RuntimeConfig, **kwargs: Any) -> int:
+        called.append(config)
+        return 0
+
+    # No tui_runner injection: main must take the real lazy-import branch.
+    monkeypatch.setattr(tui_pkg, "run_tui", fake_run_tui)
+    code = main(
+        ["--workdir", str(workdir), "--model", "gpt-test"],
+        env={"OPENAI_API_KEY": "sk-test"},
+        home=home,
+        out=io.StringIO(),
+        err=io.StringIO(),
+        is_tty=lambda: True,
+    )
+    assert code == 0
+    assert len(called) == 1
+    assert isinstance(called[0], RuntimeConfig)
+
+
 def test_help_text_and_empty_prompt_rejected(tmp_path: Path) -> None:
     help_text = _build_arg_parser().format_help()
     assert "reading and writing" in help_text
@@ -332,14 +530,14 @@ def test_cli_fail_fast_exit_code_2_errors(tmp_path: Path) -> None:
     out, err = io.StringIO(), io.StringIO()
 
     # 1. Missing model
-    code = main(["--workdir", str(workdir)], env={}, home=home, out=out, err=err)
+    code = main(["--cli", "--workdir", str(workdir)], env={}, home=home, out=out, err=err)
     assert code == 2
     assert "No model configured" in err.getvalue()
 
     # 2. Missing API key env
     err = io.StringIO()
     code = main(
-        ["--workdir", str(workdir), "--model", "gpt-test"],
+        ["--cli", "--workdir", str(workdir), "--model", "gpt-test"],
         env={},
         home=home,
         out=out,
@@ -351,7 +549,15 @@ def test_cli_fail_fast_exit_code_2_errors(tmp_path: Path) -> None:
     # 3. openai-compatible without base_url
     err = io.StringIO()
     code = main(
-        ["--workdir", str(workdir), "--provider", "openai-compatible", "--model", "deepseek"],
+        [
+            "--cli",
+            "--workdir",
+            str(workdir),
+            "--provider",
+            "openai-compatible",
+            "--model",
+            "deepseek",
+        ],
         env={"OPENAI_API_KEY": "sk-test"},
         home=home,
         out=out,
@@ -363,7 +569,7 @@ def test_cli_fail_fast_exit_code_2_errors(tmp_path: Path) -> None:
     # 4. Unsupported profile
     err = io.StringIO()
     code = main(
-        ["--workdir", str(workdir), "--profile", "unknown-profile", "--model", "m"],
+        ["--cli", "--workdir", str(workdir), "--profile", "unknown-profile", "--model", "m"],
         env={"OPENAI_API_KEY": "sk-test"},
         home=home,
         out=out,
@@ -375,7 +581,7 @@ def test_cli_fail_fast_exit_code_2_errors(tmp_path: Path) -> None:
     # 5. workdir == home overlaps default ~/.lingagent/sessions & traces -> requires both overrides
     err = io.StringIO()
     code = main(
-        ["--workdir", str(home), "--model", "gpt-test"],
+        ["--cli", "--workdir", str(home), "--model", "gpt-test"],
         env={"OPENAI_API_KEY": "sk-test"},
         home=home,
         out=out,
@@ -387,7 +593,7 @@ def test_cli_fail_fast_exit_code_2_errors(tmp_path: Path) -> None:
     ext_session = tmp_path / "ext-session"
     err = io.StringIO()
     code = main(
-        ["--workdir", str(home), "--session-dir", str(ext_session), "--model", "gpt-test"],
+        ["--cli", "--workdir", str(home), "--session-dir", str(ext_session), "--model", "gpt-test"],
         env={"OPENAI_API_KEY": "sk-test"},
         home=home,
         out=out,
@@ -427,7 +633,7 @@ def test_cli_fail_fast_exit_code_2_errors(tmp_path: Path) -> None:
     for bad_flag in (["--timeout", "nan"], ["--max-turns", "0"]):
         err = io.StringIO()
         code_bad = main(
-            ["--workdir", str(workdir), "--model", "gpt-test", *bad_flag],
+            ["--cli", "--workdir", str(workdir), "--model", "gpt-test", *bad_flag],
             env={"OPENAI_API_KEY": "sk-test"},
             home=home,
             out=io.StringIO(),
@@ -674,7 +880,7 @@ def test_repl_commands_compact_and_ctrl_c_d_exit(tmp_path: Path) -> None:
     )
     out, err = io.StringIO(), io.StringIO()
     code = main(
-        ["--workdir", str(workdir), "--model", "gpt-test", "--context-window", "128000"],
+        ["--cli", "--workdir", str(workdir), "--model", "gpt-test", "--context-window", "128000"],
         env={"OPENAI_API_KEY": "sk-test"},
         home=home,
         out=out,
@@ -743,7 +949,7 @@ def test_repl_commands_compact_and_ctrl_c_d_exit(tmp_path: Path) -> None:
 
     out3, err3 = io.StringIO(), io.StringIO()
     code3 = main(
-        ["--workdir", str(workdir), "--model", "gpt-test"],
+        ["--cli", "--workdir", str(workdir), "--model", "gpt-test"],
         env={"OPENAI_API_KEY": "sk-test"},
         home=home,
         out=out3,
@@ -763,7 +969,7 @@ def test_repl_commands_compact_and_ctrl_c_d_exit(tmp_path: Path) -> None:
         raise EOFError
 
     code4 = main(
-        ["--workdir", str(workdir), "--model", "gpt-test"],
+        ["--cli", "--workdir", str(workdir), "--model", "gpt-test"],
         env={"OPENAI_API_KEY": "sk-test"},
         home=home,
         out=io.StringIO(),
@@ -845,6 +1051,7 @@ def test_resume_and_trace_dir_validation_and_corrupt_recovery(tmp_path: Path) ->
     err = io.StringIO()
     code = main(
         [
+            "--cli",
             "--workdir",
             str(workdir),
             "--session-dir",
@@ -868,7 +1075,15 @@ def test_resume_and_trace_dir_validation_and_corrupt_recovery(tmp_path: Path) ->
     for bad_target in (tmp_path / "missing-sess", empty_sess):
         err = io.StringIO()
         code = main(
-            ["--workdir", str(workdir), "--resume", str(bad_target), "--model", "gpt-test"],
+            [
+                "--cli",
+                "--workdir",
+                str(workdir),
+                "--resume",
+                str(bad_target),
+                "--model",
+                "gpt-test",
+            ],
             env={"OPENAI_API_KEY": "sk-test"},
             home=home,
             out=io.StringIO(),
@@ -1453,6 +1668,7 @@ def test_repl_clone_and_fork_commands(tmp_path: Path) -> None:
     out, err = io.StringIO(), io.StringIO()
     code = main(
         [
+            "--cli",
             "--workdir",
             str(workdir),
             "--session-dir",
@@ -1779,6 +1995,7 @@ def test_repl_fork_listing_rejects_invalid_message_entry(tmp_path: Path) -> None
     out, err = io.StringIO(), io.StringIO()
     code = main(
         [
+            "--cli",
             "--workdir",
             str(workdir),
             "--resume",
@@ -2170,6 +2387,7 @@ def test_repl_btw_multiturn_commands_signals_and_zero_main_pollution(tmp_path: P
     times = iter([10.0, 10.1])
     code = main(
         [
+            "--cli",
             "--workdir",
             str(workdir),
             "--session-dir",
@@ -2236,6 +2454,7 @@ def test_repl_btw_multiturn_commands_signals_and_zero_main_pollution(tmp_path: P
     out2, err2 = io.StringIO(), io.StringIO()
     code2 = main(
         [
+            "--cli",
             "--workdir",
             str(workdir),
             "--session-dir",
@@ -2271,6 +2490,7 @@ def test_repl_btw_multiturn_commands_signals_and_zero_main_pollution(tmp_path: P
     err3 = io.StringIO()
     code3 = main(
         [
+            "--cli",
             "--workdir",
             str(workdir),
             "--resume",
@@ -2334,6 +2554,7 @@ def test_repl_btw_running_sigint_stays_in_btw_subrepl(tmp_path: Path) -> None:
     out, err = io.StringIO(), io.StringIO()
     code = main(
         [
+            "--cli",
             "--workdir",
             str(workdir),
             "--session-dir",
@@ -2453,6 +2674,7 @@ def test_repl_rewind_auto_checkpoint_modes_undo_and_corrupt_skip(tmp_path: Path)
     out, err = io.StringIO(), io.StringIO()
     code = main(
         [
+            "--cli",
             "--workdir",
             str(workdir),
             "--session-dir",
@@ -2496,6 +2718,7 @@ def test_repl_rewind_auto_checkpoint_modes_undo_and_corrupt_skip(tmp_path: Path)
     out2, err2 = io.StringIO(), io.StringIO()
     code2 = main(
         [
+            "--cli",
             "--workdir",
             str(workdir),
             "--resume",

@@ -64,6 +64,8 @@ __all__ = [
     "create_runtime",
     "load_toml_config",
     "resolve_runtime_config",
+    "resolve_session_target",
+    "summarize_fork_boundary",
 ]
 
 
@@ -1063,3 +1065,52 @@ def create_runtime(
         _checkpoint_store=checkpoint_store,
         _git_shadow=git_shadow,
     )
+
+
+def _new_session_dir(home: Path) -> Path:
+    """Generate a unique timestamped session directory under ~/.lingagent/sessions."""
+    stamp = datetime.now(UTC).strftime("%Y%m%d-%H%M%S")
+    return home / ".lingagent" / "sessions" / f"{stamp}-{uuid4().hex[:8]}"
+
+
+def resolve_session_target(
+    raw_target: str,
+    *,
+    home: Path,
+    workdir: Path,
+    trace_dir: Path | None,
+) -> Path:
+    """Resolve /clone or /fork target relative to ~/.lingagent/sessions and block overlaps."""
+    sessions_root = home / ".lingagent" / "sessions"
+    target_dir = resolve_path(raw_target, sessions_root) if raw_target else _new_session_dir(home)
+    if paths_overlap(target_dir, workdir):
+        raise ValueError(
+            f"Target session directory ({target_dir.as_posix()}) must not overlap "
+            f"workdir ({workdir.as_posix()})."
+        )
+    if trace_dir is not None and paths_overlap(target_dir, trace_dir):
+        raise ValueError(
+            f"Target session directory ({target_dir.as_posix()}) must not overlap "
+            f"trace_dir ({trace_dir.as_posix()})."
+        )
+    return target_dir
+
+
+def summarize_fork_boundary(items: Sequence[dict[str, Any]], cut_idx: int) -> str:
+    """Format a concise one-line preview for a safe fork boundary index."""
+    if cut_idx == 0:
+        return "<empty session>"
+    prev = items[cut_idx - 1]
+    if not isinstance(prev, dict):
+        return f"after #{cut_idx - 1} (invalid entry)"
+    role = str(prev.get("role", "?"))
+    content = prev.get("content")
+    if isinstance(content, str) and content.strip():
+        snippet = " ".join(content.split())
+        if len(snippet) > 60:
+            snippet = snippet[:57] + "..."
+    elif isinstance(prev.get("tool_calls"), list) and prev["tool_calls"]:
+        snippet = f"[tool_calls x{len(prev['tool_calls'])}]"
+    else:
+        snippet = "(empty)"
+    return f"after #{cut_idx - 1} ({role}): {snippet}"

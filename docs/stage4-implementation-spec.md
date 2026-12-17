@@ -238,10 +238,10 @@ Wave 1 聚焦“薄组装工厂 + 流式输出与毫秒级取消 + `ContextStrat
 
 ### 9.1 定位、技术栈与分期交付
 
-- **技术栈**：选用 **Textual（`textual>=3.0`）**，归属可选依赖组 `[project.optional-dependencies] tui`，核心运行依赖严格维持仅 `httpx>=0.28`，全仓懒导入。
+- **技术栈**：选用 **Textual（`textual>=8.0,<9.0`）**，归属可选依赖组 `[project.optional-dependencies] tui`，核心运行依赖严格维持仅 `httpx>=0.28`，全仓懒导入。版本区间由初稿的 `>=3.0` 收紧（2026-12-17 拍板）：仓内没有 Textual 历史包袱，直接以 8.x API 为准；上界 `<9.0` 防未来 9.0 破坏性更新，`uv.lock` 锁定当前 8.2.x。
 - **产品定位**：面向 SSH / 纯终端的高效开发界面，保持克制精干（聚焦流式对话、上下文水位、并发 `/btw`、交互式 `/rewind` 与 `/fork`，不堆砌复杂设置页）。
 - **两期原子 PR 划分**（与 `tools/fs.py`、`tools/shell.py` 零交集）：
-  - **PR 1（`feat/s4-tui-core`）**：依赖与 CI 配置、入口路由与守卫、`runtime.py` 辅助下沉、`CLIConfig` 透传修复、`tui/` 核心对话界面与基础斜杠命令、边界与无头离线测试。
+  - **PR 1（`feat/s4-tui-core`）**：依赖与 CI 配置、入口路由与守卫、`runtime.py` 辅助下沉、`tui/` 核心对话界面与基础斜杠命令、边界与无头离线测试（`CLIConfig` 透传修复已由 PR #50 先行合入，不在本 PR 重复）。
   - **PR 2（`feat/s4-tui-panels`）**：主任务运行中可并发打开的 `/btw` 抽屉面板、交互式 `/rewind` 与 `/fork` 模态选择器、`/` 命令补全浮层、窄屏与快捷键打磨、文档同步。
 
 ### 9.2 目录边界、依赖与 CI 护栏
@@ -263,14 +263,14 @@ Wave 1 聚焦“薄组装工厂 + 流式输出与毫秒级取消 + `ContextStrat
    ```
 
 2. **`runtime.py` 共享辅助导出边界**：
-   - 将 `resolve_session_target()` 与 `summarize_fork_boundary()` 从 `cli/main.py` 下沉至 `src/lingagent/runtime.py`，导出在 `lingagent.runtime.__all__`，**不进入**顶层 `lingagent.__all__`（保持顶层门面仅面向 SDK）。
+   - 将 `resolve_session_target()` 与 `summarize_fork_boundary()` 从 `cli/main.py` 下沉至 `src/lingagent/runtime.py`，导出在 `lingagent.runtime.__all__`，**不进入**顶层 `lingagent.__all__`（保持顶层门面仅面向 SDK）。`resolve_session_target()` 依赖时间戳目录名生成逻辑，因此 `_new_session_dir()` 作为私有 helper 一并搬入 `runtime.py`（不进 `__all__`，对外仍只导出前述两个函数）。
 
 3. **依赖与 CI 配置**：
    - `pyproject.toml` 保持 `dependencies = ["httpx>=0.28"]` 不变，新增：
 
      ```toml
      [project.optional-dependencies]
-     tui = ["textual>=3.0"]
+     tui = ["textual>=8.0,<9.0"]
      ```
 
    - `.github/workflows/ci.yml` 更新为 `uv sync --frozen --extra tui --python ${{ matrix.python-version }}`，保障 `pyright` 与 `tests/test_tui.py` 在 Windows / Linux CI 全量通过；无头异步测试直接用标准库 `asyncio.run(...)` 驱动 `app.run_test()`，**不新增 `pytest-asyncio` 依赖**。
@@ -290,8 +290,8 @@ Wave 1 聚焦“薄组装工厂 + 流式输出与毫秒级取消 + `ContextStrat
    - 缺依赖报错（`stderr` + 退出码 `2`）：`Error: TUI requires optional dependencies. Install with: pip install "lingagent[tui]" (or pass --cli for plain terminal mode).`
    - 非 TTY 报错（`stderr` + 退出码 `2`）：`Error: TUI requires an interactive terminal (TTY). Pass --cli for plain REPL or -p/--prompt for single-shot mode.`
    - `cli/main.py` 的 `main()` 新增可选注入参数 `is_tty: Callable[[], bool] | None = None` 与 `tui_runner: Callable[..., int] | None = None`，离线测试 TTY 与路由守卫时不污染全局 `sys.stdin` / `sys.stdout`。
-3. **顺手修复 PR #48 `redact_env_keys` 漏透传 Bug**：
-   - `cli/main.py` 的 `load_config()` 改用 `{f.name: getattr(rt_cfg, f.name) for f in dataclasses.fields(RuntimeConfig)}` 透传所有 `RuntimeConfig` 基类字段构造 `CLIConfig`，立即修复 `redact_env_keys` 被静默重置为 `()` 的问题并防止后续新增配置字段漏拷贝；在 `tests/test_cli.py` 补 1 条回归断言。
+3. **`redact_env_keys` 透传修复（已由 PR #50 先行合入，PR 1 不重复）**：
+   - `cli/main.py` 的 `load_config()` 已改用 `{f.name: getattr(rt_cfg, f.name) for f in dataclasses.fields(RuntimeConfig)}` 透传所有 `RuntimeConfig` 基类字段构造 `CLIConfig`，`tests/test_cli.py` 已含回归断言与全字段结构守卫；PR 1 只需保持这些测试全绿。
 4. **`run_tui()` 解耦签名与 `_EventBridge` 延迟绑定**：
    - 为保证 `tui/` 零导入 `cli/`，`run_tui()` 接收 `RuntimeConfig` 及显式标量/注入参数（严禁接收 `CLIConfig`）：
 
@@ -318,8 +318,8 @@ Wave 1 聚焦“薄组装工厂 + 流式输出与毫秒级取消 + `ContextStrat
      - 智能自动滚底：仅在用户处于底部附近时随流式输出跟滚；向上翻阅时暂停，回到底部或发送新消息时恢复。
    - **FooterStatus + Composer**：
      - 底部状态条展示 `last_prompt_tokens / context_window (XX%)`（超 75% 高亮警告）、累计 tokens（`in / out / cached`）与快捷键提示；
-     - 多行输入框（自定义 `TextArea`）：`Enter` 提交，**同时支持 `Ctrl+J` 与 `Shift+Enter` 换行**（兼容 Windows ConPTY），支持上下键输入历史回溯。
-     - **键位防冲突**：主中断键为 `Esc`；`Ctrl+C` 在输入框**存在选中文本时保留复制行为**，无选区时执行运行中取消或空闲态 2 秒内双按退出；`Ctrl+T` 切换 Thinking 块默认展开/收起；`Ctrl+Q` 退出。
+     - 多行输入框（自定义 `TextArea`）：`Enter` 提交，**`Ctrl+J` 换行是跨平台 100% 可靠的保证**（Footer 快捷键提示优先写 `Ctrl+J`）；`Shift+Enter` 作为终端支持时的 best-effort 增强（2026-12-17 拍板：ConPTY 等传统终端对 Shift+Enter 与 Enter 发送相同回车，协议层面无法区分，因此只做代码绑定 + 无头 pilot 验证，不强求突破终端协议限制）；支持上下键输入历史回溯。
+     - **键位防冲突**：主中断键为 `Esc`；`Ctrl+C` 在输入框**存在选中文本时保留复制行为**，无选区时执行运行中取消或空闲态 2 秒内双按退出；`Ctrl+T` 切换 Thinking 块默认展开/收起；`Ctrl+Q` 退出。实现前须核实 Textual 8.x 的 `App` 默认 `ctrl+c` 绑定与 `TextArea` 复制绑定链（尤其无选区时 `TextArea` 是否吞掉事件或复制整行），在 `Composer` 与 `App` 中显式接管三态语义并用无头测试锁死。
 2. **完整事件契约映射（不改 `core/agent.py`）**：
    - 消费全部 11 类事件：`run_start`、`turn_start`、`llm_delta`、`llm_response`、`tool_start`、`tool_end`、`retry`、`context_compacted`、`compaction_superseded`、`error`、`run_end`。
    - **状态条快照刷新**：在 `llm_response`、`context_compacted`、`compaction_superseded`、`run_end` 及 `/rewind` 完成后，直接读取 `runtime.agent.last_prompt_tokens` 与 `runtime.agent.total_usage` 快照刷新 UI，严禁在 UI 侧手工累加。
@@ -352,7 +352,7 @@ Wave 1 聚焦“薄组装工厂 + 流式输出与毫秒级取消 + `ContextStrat
 
 ### TUI 验收测试清单
 
-- [ ] **PR 1 — 依赖、路由与防回归**：`pyproject.toml` 核心依赖仍仅 `httpx>=0.28`；AST 边界覆盖 `tui/` 零导入 `cli/` 与仓内零越界导入 `textual`；干净子进程阻断 `textual` 后 `import lingagent`、`--cli`、`-p` 正常且默认启动返回 `2`；非 TTY 守卫在 `create_runtime()` 之前拦截（零空会话/轨迹目录残留）；`importlib.resources.files("lingagent.tui").joinpath("app.tcss").is_file()` 通过；`CLIConfig` 透传 `redact_env_keys` 回归测试与全部存量 `tests/test_cli.py`（补 `--cli`）全绿。
+- [ ] **PR 1 — 依赖、路由与防回归**：`pyproject.toml` 核心依赖仍仅 `httpx>=0.28`；AST 边界覆盖 `tui/` 零导入 `cli/` 与仓内零越界导入 `textual`；干净子进程阻断 `textual` 后 `import lingagent`、`--cli`、`-p` 正常且默认启动返回 `2`；非 TTY 守卫在 `create_runtime()` 之前拦截（零空会话/轨迹目录残留）；`importlib.resources.files("lingagent.tui").joinpath("app.tcss").is_file()` 通过；`CLIConfig` 透传 `redact_env_keys` 回归测试（PR #50 已合入）与全部存量 `tests/test_cli.py`（补 `--cli`）全绿。
 - [ ] **PR 1 — 无头核心流式与状态机**：`asyncio.run(app.run_test(size=(120, 40)))` + `OpenAIChatProvider(stream=True, transport=MockTransport)` 测通流式 Markdown（含节流防重入）、Thinking 折叠块、`ToolCard`（含跨轮同 `tool_call_id` 不覆写历史卡）、多轮不吞字不重复、`compaction_superseded` 与状态条快照同步、`_main_busy` 互斥拒绝并发提交、`Esc` 中断、`Ctrl+C` 选区复制 vs 无选区中断/双按退出、`--resume` 配对回放与超长裁剪及坏盘放行、基础命令与退出时安全等待 worker 后关闭 `Provider`。
 - [ ] **PR 2 — 并发 `/btw` 与交互面板**：无头测试测通主任务运行中并发打开 `/btw` 抽屉完成多轮问答、独立 `Esc` 取消不干扰主任务、关闭后主会话零污染与坏盘拒入；交互式 `/rewind`（`both`/`chat`/`code` + `pre-rewind` 撤销 + 运行中拦截）与 `/fork` 模态框；`/` 命令补全；`80x24` 窄屏渲染不崩溃；`ARCHITECTURE.md` / `README.md` / `docs/stage4-implementation-spec.md` 同步完成。
 - [ ] **全量门禁**：`uv run rumdl check .`、`uv run ruff format --check .`、`uv run ruff check .`、`uv run pyright`、`uv run pytest -v`，全部新增/修改文件保持 UTF-8（无 BOM）+ 纯 LF + 末尾换行。

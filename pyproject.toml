@@ -13,6 +13,9 @@ Homepage = "https://github.com/Richardo11chen/Lingagent"
 Repository = "https://github.com/Richardo11chen/Lingagent"
 Issues = "https://github.com/Richardo11chen/Lingagent/issues"
 
+[project.optional-dependencies]
+tui = ["textual>=8.0,<9.0"]
+
 [project.scripts]
 lingagent = "lingagent.cli.main:main"
 

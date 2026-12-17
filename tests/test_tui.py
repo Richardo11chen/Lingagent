@@ -1,0 +1,2031 @@
+"""Headless TUI tests: asyncio.run(app.run_test()) + MockTransport, no pytest-asyncio."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from pathlib import Path
+import threading
+import time
+from typing import Any
+
+import httpx
+import pytest
+
+from lingagent.core.types import ShellRunResult
+from lingagent.providers import OpenAIChatProvider, ProviderRegistry
+from lingagent.runtime import RuntimeConfig, create_runtime, resolve_runtime_config
+from lingagent.tui.app import LingAgentTUIApp, _EventBridge
+from lingagent.tui.widgets import (
+    AssistantMarkdown,
+    Composer,
+    FooterStatus,
+    HeaderBar,
+    ThinkingBlock,
+    ToolCard,
+    TranscriptView,
+)
+
+
+class _StubBackend:
+    os_name = "posix"
+
+    def run(
+        self,
+        command: str,
+        *,
+        cwd: Path,
+        output_file: Path,
+        timeout_s: int,
+        cancel: threading.Event | None = None,
+        redact_env_keys: set[str] | None = None,
+    ) -> ShellRunResult:
+        raise AssertionError("shell must not run in TUI unit tests")
+
+
+def _make_config(tmp_path: Path, **overrides: Any) -> tuple[RuntimeConfig, Path, Path]:
+    home = tmp_path / "home"
+    work = tmp_path / "work"
+    home.mkdir(parents=True)
+    work.mkdir(parents=True)
+    merged = {"model": "gpt-test", "stream": False, **overrides}
+    cfg = resolve_runtime_config(workdir=work, env={}, home=home, cwd=work, overrides=merged)
+    return cfg, home, work
+
+
+def _registry(handler: Any) -> ProviderRegistry:
+    transport = httpx.MockTransport(handler)
+    registry = ProviderRegistry()
+    registry.register("openai", lambda **kw: OpenAIChatProvider(transport=transport, **kw))
+    return registry
+
+
+def _ok(message: dict[str, Any], usage: dict[str, Any] | None = None) -> httpx.Response:
+    body: dict[str, Any] = {
+        "choices": [{"message": message, "finish_reason": "stop"}],
+        "model": "gpt-test",
+    }
+    if usage is not None:
+        body["usage"] = usage
+    return httpx.Response(200, json=body)
+
+
+def _sse(chunks: list[str], usage: dict[str, Any] | None = None) -> httpx.Response:
+    parts = [
+        f"data: {json.dumps({'model': 'gpt-test', 'choices': [{'delta': {'content': c}}]})}\n\n"
+        for c in chunks
+    ]
+    parts.append(
+        "data: "
+        + json.dumps(
+            {
+                "model": "gpt-test",
+                "choices": [{"delta": {}, "finish_reason": "stop"}],
+                **({"usage": usage} if usage else {}),
+            }
+        )
+        + "\n\n"
+    )
+    parts.append("data: [DONE]\n\n")
+    return httpx.Response(200, text="".join(parts), headers={"content-type": "text/event-stream"})
+
+
+class _Harness:
+    """Assemble runtime + app exactly like run_tui_app, but headless-testable."""
+
+    def __init__(self, cfg: RuntimeConfig, home: Path, handler: Any) -> None:
+        self.bridge = _EventBridge()
+        self.runtime = create_runtime(
+            cfg,
+            env={"OPENAI_API_KEY": "sk-test"},
+            home=home,
+            on_event=self.bridge.on_event,
+            on_trace_warning=self.bridge.on_trace_warning,
+            provider_registry=_registry(handler),
+            shell_backend_factory=_StubBackend,
+        )
+        self.app = LingAgentTUIApp(self.runtime, self.bridge, cfg, home=home)
+        self.bridge.attach(self.app)
+
+    def close(self) -> None:
+        self.bridge.detach()
+        self.runtime.close()
+
+    def __enter__(self) -> _Harness:
+        return self
+
+    def __exit__(self, *exc_info: object) -> None:
+        self.close()
+
+
+def test_streaming_markdown_and_footer_snapshot(tmp_path: Path) -> None:
+    cfg, home, _work = _make_config(tmp_path, stream=True, context_window=1000)
+    usage = {"prompt_tokens": 200, "completion_tokens": 5, "total_tokens": 205}
+
+    async def scenario() -> None:
+        with _Harness(cfg, home, lambda req: _sse(["Hel", "lo ", "world"], usage)) as h:
+            async with h.app.run_test(size=(120, 40)) as pilot:
+                await pilot.pause()
+                composer = h.app.query_one(Composer)
+                composer.load_text("hi there")
+                await pilot.press("enter")
+                await h.app.workers.wait_for_complete()
+                await pilot.pause()
+                md = h.app.query_one(AssistantMarkdown)
+                assert md.current_text == "Hello world"
+                footer = h.app.query_one(FooterStatus)
+                # Snapshot reads from AgentLoop, never UI-side accumulation.
+                assert "200/1000 (20%)" in str(footer.content)
+                assert "in 200 / out 5" in str(footer.content)
+                assert "[IDLE]" in str(h.app.query_one(HeaderBar).content)
+                assert h.app._main_busy is False
+
+    asyncio.run(scenario())
+
+
+def test_non_streamed_content_backfill(tmp_path: Path) -> None:
+    cfg, home, _work = _make_config(tmp_path)  # stream=False: no llm_delta at all
+
+    async def scenario() -> None:
+        with _Harness(
+            cfg, home, lambda req: _ok({"role": "assistant", "content": "backfilled"})
+        ) as h:
+            async with h.app.run_test(size=(120, 40)) as pilot:
+                await pilot.pause()
+                h.app.query_one(Composer).load_text("question")
+                await pilot.press("enter")
+                await h.app.workers.wait_for_complete()
+                await pilot.pause()
+                md = h.app.query_one(AssistantMarkdown)
+                assert md.current_text == "backfilled"
+
+    asyncio.run(scenario())
+
+
+def test_toolcard_cross_turn_same_id_not_overwritten(tmp_path: Path) -> None:
+    cfg, home, work = _make_config(tmp_path)
+    (work / "note.txt").write_text("file body", encoding="utf-8")
+    turn = 0
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        nonlocal turn
+        turn += 1
+        if turn == 1:
+            return _ok(
+                {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [
+                        {
+                            "id": "call_1",
+                            "type": "function",
+                            "function": {
+                                "name": "read_file",
+                                "arguments": json.dumps({"path": "note.txt"}),
+                            },
+                        }
+                    ],
+                }
+            )
+        if turn == 2:
+            # Compatible model reuses the same tool_call id in a later turn.
+            return _ok(
+                {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [
+                        {
+                            "id": "call_1",
+                            "type": "function",
+                            "function": {
+                                "name": "read_file",
+                                "arguments": json.dumps({"path": "note.txt"}),
+                            },
+                        }
+                    ],
+                }
+            )
+        return _ok({"role": "assistant", "content": "done reading"})
+
+    async def scenario() -> None:
+        with _Harness(cfg, home, handler) as h:
+            async with h.app.run_test(size=(120, 40)) as pilot:
+                await pilot.pause()
+                h.app.query_one(Composer).load_text("read it twice")
+                await pilot.press("enter")
+                await h.app.workers.wait_for_complete()
+                await pilot.pause()
+                cards = list(h.app.query(ToolCard))
+                assert len(cards) == 2
+                assert all("ok" in str(c.content) for c in cards)
+                assert len(h.app._toolcards) == 2
+                assert h.app.query_one(AssistantMarkdown).current_text == "done reading"
+
+    asyncio.run(scenario())
+
+
+def _blocking_handler(release: threading.Event) -> Any:
+    def handler(req: httpx.Request) -> httpx.Response:
+        release.wait(timeout=10)
+        return _ok({"role": "assistant", "content": "released"})
+
+    return handler
+
+
+def test_main_busy_rejects_second_submit(tmp_path: Path) -> None:
+    cfg, home, _work = _make_config(tmp_path)
+    release = threading.Event()
+
+    async def scenario() -> None:
+        with _Harness(cfg, home, _blocking_handler(release)) as h:
+            async with h.app.run_test(size=(120, 40)) as pilot:
+                await pilot.pause()
+                composer = h.app.query_one(Composer)
+                composer.load_text("first")
+                await pilot.press("enter")
+                await pilot.pause()
+                assert h.app._main_busy is True
+                composer.load_text("second")
+                await pilot.press("enter")
+                await pilot.pause()
+                view = h.app.query_one(TranscriptView)
+                user_lines = [c for c in view.children if "user-line" in c.classes]
+                assert len(user_lines) == 1  # second submit rejected, no second worker
+                assert len(list(h.app.workers)) == 1
+                release.set()
+                await h.app.workers.wait_for_complete()
+                await pilot.pause()
+                assert h.app._main_busy is False
+
+    asyncio.run(scenario())
+
+
+def test_esc_interrupts_running_task(tmp_path: Path) -> None:
+    cfg, home, work = _make_config(tmp_path)
+    (work / "note.txt").write_text("body", encoding="utf-8")
+    release = threading.Event()
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        release.wait(timeout=10)
+        # A tool-call response routes through the pre-dispatch cancel check,
+        # so the pending cancellation deterministically yields status=cancelled.
+        return _ok(
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {
+                            "name": "read_file",
+                            "arguments": json.dumps({"path": "note.txt"}),
+                        },
+                    }
+                ],
+            }
+        )
+
+    async def scenario() -> None:
+        with _Harness(cfg, home, handler) as h:
+            async with h.app.run_test(size=(120, 40)) as pilot:
+                await pilot.pause()
+                h.app.query_one(Composer).load_text("slow task")
+                await pilot.press("enter")
+                await pilot.pause()
+                assert h.app._main_busy is True
+                await pilot.press("escape")
+                await pilot.pause()
+                assert h.app._main_cancel is not None and h.app._main_cancel.is_set()
+                assert "[CANCELLING]" in str(h.app.query_one(HeaderBar).content)
+                release.set()
+                await h.app.workers.wait_for_complete()
+                await pilot.pause()
+                view = h.app.query_one(TranscriptView)
+                assert any("[cancelled]" in str(getattr(c, "content", "")) for c in view.children)
+                assert h.app._main_busy is False
+                assert "[IDLE]" in str(h.app.query_one(HeaderBar).content)
+
+    asyncio.run(scenario())
+
+
+def test_ctrl_c_tri_state(tmp_path: Path) -> None:
+    cfg, home, _work = _make_config(tmp_path)
+    release = threading.Event()
+
+    async def scenario() -> None:
+        with _Harness(cfg, home, _blocking_handler(release)) as h:
+            async with h.app.run_test(size=(120, 40)) as pilot:
+                await pilot.pause()
+                composer = h.app.query_one(Composer)
+                # 1. Selection present: copy wins over everything else.
+                composer.load_text("hello world")
+                composer.select_all()
+                await pilot.pause()
+                await pilot.press("ctrl+c")
+                await pilot.pause()
+                assert h.app.clipboard == "hello world"
+                assert h.app._main_busy is False
+                # 2. Running without selection: cancel the run.
+                composer.clear()
+                composer.load_text("slow")
+                await pilot.press("enter")
+                await pilot.pause()
+                await pilot.press("ctrl+c")
+                await pilot.pause()
+                assert h.app._main_cancel is not None and h.app._main_cancel.is_set()
+                release.set()
+                await h.app.workers.wait_for_complete()
+                await pilot.pause()
+                # 3. Idle: first press warns, second within 2s quits.
+                await pilot.press("ctrl+c")
+                await pilot.pause()
+                assert h.app.return_code is None
+                await pilot.press("ctrl+c")
+                await pilot.pause()
+                assert h.app.return_code == 0
+
+    asyncio.run(scenario())
+
+
+def test_composer_newline_and_history_keys(tmp_path: Path) -> None:
+    cfg, home, _work = _make_config(tmp_path)
+
+    async def scenario() -> None:
+        with _Harness(cfg, home, lambda req: _ok({"role": "assistant", "content": "ok"})) as h:
+            async with h.app.run_test(size=(120, 40)) as pilot:
+                await pilot.pause()
+                composer = h.app.query_one(Composer)
+                composer.load_text("line one")
+                await pilot.press("ctrl+j")
+                await pilot.pause()
+                # load_text leaves the cursor at the start; the newline lands
+                # at the cursor, so assert the line count, not the exact text.
+                assert composer.document.line_count == 2
+                await pilot.press("shift+enter")
+                await pilot.pause()
+                assert composer.document.line_count == 3
+                composer.clear()
+                composer.load_text("first question")
+                await pilot.press("enter")
+                await h.app.workers.wait_for_complete()
+                await pilot.pause()
+                composer.load_text("second question")
+                await pilot.press("enter")
+                await h.app.workers.wait_for_complete()
+                await pilot.pause()
+                # Up at the first row recalls history backwards.
+                await pilot.press("up")
+                await pilot.pause()
+                assert composer.text == "second question"
+                await pilot.press("up")
+                await pilot.pause()
+                assert composer.text == "first question"
+                await pilot.press("down")
+                await pilot.pause()
+                assert composer.text == "second question"
+
+    asyncio.run(scenario())
+
+
+def test_thinking_block_and_ctrl_t_toggle(tmp_path: Path) -> None:
+    cfg, home, _work = _make_config(tmp_path)
+
+    async def scenario() -> None:
+        with _Harness(cfg, home, lambda req: _ok({"role": "assistant", "content": "ok"})) as h:
+            async with h.app.run_test(size=(120, 40)) as pilot:
+                await pilot.pause()
+                h.app._on_llm_delta({"kind": "thinking", "text": "pondering"})
+                # The mount is async and the text lands on the next flush tick;
+                # pause until the block is in the DOM with its buffered text.
+                block = None
+                for _ in range(40):
+                    await pilot.pause()
+                    blocks = h.app.query(ThinkingBlock)
+                    if blocks and blocks.first().current_text == "pondering":
+                        block = blocks.first()
+                        break
+                assert block is not None
+                assert block.current_text == "pondering"
+                assert block.expanded is False
+                assert "Ctrl+T" in str(block.content)
+                await pilot.press("ctrl+t")
+                await pilot.pause()
+                assert block.expanded is True
+                assert "pondering" in str(block.content)
+                await pilot.press("ctrl+t")
+                await pilot.pause()
+                assert block.expanded is False
+
+    asyncio.run(scenario())
+
+
+def test_quit_waits_for_workers(tmp_path: Path) -> None:
+    cfg, home, _work = _make_config(tmp_path)
+    release = threading.Event()
+
+    async def scenario() -> None:
+        with _Harness(cfg, home, _blocking_handler(release)) as h:
+            async with h.app.run_test(size=(120, 40)) as pilot:
+                await pilot.pause()
+                h.app.query_one(Composer).load_text("slow")
+                await pilot.press("enter")
+                await pilot.pause()
+                # Drive quit as a task: pilot.press would block until the action
+                # finishes, hiding the very wait invariant under test.
+                quit_task = asyncio.create_task(h.app.action_quit())
+                await asyncio.sleep(0.2)
+                assert not quit_task.done()  # blocked worker holds the exit
+                assert h.app.return_code is None
+                assert h.app._main_cancel is not None and h.app._main_cancel.is_set()
+                release.set()
+                await quit_task
+                assert h.app.return_code == 0
+                assert h.bridge._app is None  # detached before provider release
+
+    asyncio.run(scenario())
+
+
+def test_footer_warning_and_header_truncation(tmp_path: Path) -> None:
+    cfg, home, work = _make_config(tmp_path, context_window=1000)
+    usage = {"prompt_tokens": 800, "completion_tokens": 10, "total_tokens": 810}
+
+    async def scenario() -> None:
+        with _Harness(
+            cfg, home, lambda req: _ok({"role": "assistant", "content": "ok"}, usage)
+        ) as h:
+            async with h.app.run_test(size=(120, 40)) as pilot:
+                await pilot.pause()
+                h.app.query_one(Composer).load_text("fill context")
+                await pilot.press("enter")
+                await h.app.workers.wait_for_complete()
+                await pilot.pause()
+                footer = h.app.query_one(FooterStatus)
+                assert "800/1000 (80%)" in str(footer.content)
+                assert "warning" in footer.classes
+                header = h.app.query_one(HeaderBar)
+                workdir_str = work.as_posix()
+                if len(workdir_str) > 40:
+                    assert "…" in str(header.content)
+                    assert workdir_str[-20:] in str(header.content)
+
+    asyncio.run(scenario())
+
+
+def _system_texts(view: TranscriptView) -> list[str]:
+    return [str(getattr(c, "content", "")) for c in view.children]
+
+
+def test_commands_help_status_unknown_and_write_blocked(tmp_path: Path) -> None:
+    cfg, home, _work = _make_config(tmp_path)
+    release = threading.Event()
+
+    async def scenario() -> None:
+        with _Harness(cfg, home, _blocking_handler(release)) as h:
+            async with h.app.run_test(size=(120, 40)) as pilot:
+                await pilot.pause()
+                composer = h.app.query_one(Composer)
+                composer.load_text("/help")
+                await pilot.press("enter")
+                await pilot.pause()
+                view = h.app.query_one(TranscriptView)
+                assert any("/compact" in t and "/rewind" in t for t in _system_texts(view))
+                composer.load_text("/status")
+                await pilot.press("enter")
+                await pilot.pause()
+                assert any("session:" in t for t in _system_texts(view))
+                composer.load_text("/bogus")
+                await pilot.press("enter")
+                await pilot.pause()
+                assert any("Unknown command: /bogus" in t for t in _system_texts(view))
+                # While the main task runs, write commands are blocked.
+                composer.load_text("slow main")
+                await pilot.press("enter")
+                await pilot.pause()
+                composer.load_text("/compact")
+                await pilot.press("enter")
+                await pilot.pause()
+                assert h.app._compact_busy is False
+                assert not any("Compacted" in t for t in _system_texts(view))
+                release.set()
+                await h.app.workers.wait_for_complete()
+                await pilot.pause()
+
+    asyncio.run(scenario())
+
+
+def test_compact_command_pass_through_profile(tmp_path: Path) -> None:
+    cfg, home, _work = _make_config(tmp_path, context_strategy="pass_through")
+
+    async def scenario() -> None:
+        with _Harness(cfg, home, lambda req: _ok({"role": "assistant", "content": "ok"})) as h:
+            async with h.app.run_test(size=(120, 40)) as pilot:
+                await pilot.pause()
+                h.app.query_one(Composer).load_text("/compact keep facts")
+                await pilot.press("enter")
+                await h.app.workers.wait_for_complete()
+                await pilot.pause()
+                view = h.app.query_one(TranscriptView)
+                assert any("not available or not needed" in t for t in _system_texts(view))
+                assert "[IDLE]" in str(h.app.query_one(HeaderBar).content)
+
+    asyncio.run(scenario())
+
+
+def test_clone_and_fork_commands(tmp_path: Path) -> None:
+    cfg, home, work = _make_config(tmp_path)
+
+    async def scenario() -> None:
+        with _Harness(cfg, home, lambda req: _ok({"role": "assistant", "content": "ok"})) as h:
+            async with h.app.run_test(size=(120, 40)) as pilot:
+                await pilot.pause()
+                composer = h.app.query_one(Composer)
+                composer.load_text("seed question")
+                await pilot.press("enter")
+                await h.app.workers.wait_for_complete()
+                await pilot.pause()
+                view = h.app.query_one(TranscriptView)
+                clone_target = tmp_path / "cloned"
+                composer.load_text(f"/clone {clone_target.as_posix()}")
+                await pilot.press("enter")
+                await pilot.pause()
+                assert (clone_target / "transcript.json").exists()
+                assert any("Cloned session to" in t for t in _system_texts(view))
+                composer.load_text("/fork")
+                await pilot.press("enter")
+                await pilot.pause()
+                assert any("Safe fork points:" in t for t in _system_texts(view))
+                fork_target = tmp_path / "forked"
+                composer.load_text(f"/fork 0 {fork_target.as_posix()}")
+                await pilot.press("enter")
+                await pilot.pause()
+                assert (fork_target / "transcript.json").exists()
+                assert any("Forked session at #0" in t for t in _system_texts(view))
+                composer.load_text("/fork 999")
+                await pilot.press("enter")
+                await pilot.pause()
+                assert any("not a safe fork boundary" in t for t in _system_texts(view))
+
+    asyncio.run(scenario())
+
+
+def test_rewind_listing_and_chat_rewind(tmp_path: Path) -> None:
+    cfg, home, _work = _make_config(tmp_path)
+
+    async def scenario() -> None:
+        with _Harness(cfg, home, lambda req: _ok({"role": "assistant", "content": "ok"})) as h:
+            async with h.app.run_test(size=(120, 40)) as pilot:
+                await pilot.pause()
+                composer = h.app.query_one(Composer)
+                composer.load_text("before rewind")
+                await pilot.press("enter")
+                await h.app.workers.wait_for_complete()
+                await pilot.pause()
+                view = h.app.query_one(TranscriptView)
+                composer.load_text("/rewind")
+                await pilot.press("enter")
+                await pilot.pause()
+                assert any("Checkpoints:" in t for t in _system_texts(view))
+                cp_id = h.runtime.list_checkpoints()[0].id
+                composer.load_text(f"/rewind {cp_id} --chat")
+                await pilot.press("enter")
+                await pilot.pause()
+                texts = _system_texts(view)
+                assert any(f"Rewound to {cp_id} (chat=yes, code=no" in t for t in texts)
+                assert any("Undo with: /rewind" in t and "--chat" in t for t in texts)
+                # Chat reverted to the pre-run snapshot: the seeded turn is gone.
+                assert not any("before rewind" in t for t in texts)
+                # Footer refreshed from the agent snapshot after rewind.
+                footer = str(h.app.query_one(FooterStatus).content)
+                assert str(h.runtime.agent.last_prompt_tokens) in footer
+
+    asyncio.run(scenario())
+
+
+def _resume_config(
+    tmp_path: Path, items: list[dict[str, Any]] | None, *, raw: bytes | None = None
+) -> tuple[Any, Path, Path]:
+    home = tmp_path / "home"
+    work = tmp_path / "work"
+    sess = tmp_path / "sess"
+    home.mkdir(parents=True)
+    work.mkdir(parents=True)
+    sess.mkdir(parents=True)
+    if items is not None:
+        (sess / "transcript.json").write_text(json.dumps({"items": items}), encoding="utf-8")
+    if raw is not None:
+        (sess / "transcript.json").write_bytes(raw)
+    cfg = resolve_runtime_config(
+        workdir=work,
+        env={},
+        home=home,
+        cwd=work,
+        overrides={"model": "gpt-test", "stream": False},
+        resume=str(sess),
+    )
+    return cfg, home, sess
+
+
+def test_resume_replay_pairing_orphan_and_cap(tmp_path: Path) -> None:
+    items: list[dict[str, Any]] = [
+        {"role": "user", "content": "hello"},
+        {
+            "role": "assistant",
+            "content": "using a tool",
+            "tool_calls": [
+                {
+                    "id": "call_1",
+                    "type": "function",
+                    "function": {"name": "read_file", "arguments": '{"path": "a.txt"}'},
+                },
+                {
+                    "id": "call_orphan",
+                    "type": "function",
+                    "function": {"name": "bash", "arguments": '{"command": "true"}'},
+                },
+            ],
+        },
+        {"role": "tool", "tool_call_id": "call_1", "content": "file body"},
+        {"role": "assistant", "content": "final answer"},
+    ]
+    cfg, home, _sess = _resume_config(tmp_path, items)
+
+    async def scenario() -> None:
+        with _Harness(cfg, home, lambda req: _ok({"role": "assistant", "content": "ok"})) as h:
+            async with h.app.run_test(size=(120, 40)) as pilot:
+                await pilot.pause()
+                view = h.app.query_one(TranscriptView)
+                texts = _system_texts(view)
+                assert any("You: hello" in t for t in texts)
+                cards = list(h.app.query(ToolCard))
+                assert len(cards) == 2
+                assert any("ok" in str(c.content) for c in cards)
+                assert any("interrupted" in str(c.content) for c in cards)
+                mds = list(h.app.query(AssistantMarkdown))
+                assert [m.current_text for m in mds] == ["using a tool", "final answer"]
+
+    asyncio.run(scenario())
+
+    # Over-long history: only the last 100 items render, with an omission banner.
+    many = [{"role": "user", "content": f"q{i}"} for i in range(150)]
+    cfg2, home2, _sess2 = _resume_config(tmp_path / "cap", many)
+
+    async def cap_scenario() -> None:
+        with _Harness(cfg2, home2, lambda req: _ok({"role": "assistant", "content": "ok"})) as h:
+            async with h.app.run_test(size=(120, 40)) as pilot:
+                await pilot.pause()
+                view = h.app.query_one(TranscriptView)
+                texts = _system_texts(view)
+                assert any("50 earlier messages omitted" in t for t in texts)
+                assert not any("You: q0" in t for t in texts)
+                assert any("You: q149" in t for t in texts)
+
+    asyncio.run(cap_scenario())
+
+
+def test_resume_corrupt_transcript_banner(tmp_path: Path) -> None:
+    cfg, home, sess = _resume_config(tmp_path, None, raw=b"{corrupt")
+    # Realistic bad disk: a prior good run left a last_good backup to roll back to.
+    state = sess / ".state"
+    state.mkdir()
+    (state / "transcript.last_good.json").write_text(
+        json.dumps({"items": [{"role": "user", "content": "earlier good turn"}]}),
+        encoding="utf-8",
+    )
+
+    async def scenario() -> None:
+        with _Harness(cfg, home, lambda req: _ok({"role": "assistant", "content": "ok"})) as h:
+            async with h.app.run_test(size=(120, 40)) as pilot:
+                await pilot.pause()
+                view = h.app.query_one(TranscriptView)
+                assert any("transcript unreadable" in t for t in _system_texts(view))
+                # The app stays usable; the first run self-heals the store.
+                h.app.query_one(Composer).load_text("fresh start")
+                await pilot.press("enter")
+                await h.app.workers.wait_for_complete()
+                await pilot.pause()
+                assert h.app.query_one(AssistantMarkdown).current_text == "ok"
+
+    asyncio.run(scenario())
+
+
+def test_checkpoint_per_run_and_bad_disk_warning(tmp_path: Path) -> None:
+    cfg, home, _work = _make_config(tmp_path)
+
+    async def scenario() -> None:
+        with _Harness(cfg, home, lambda req: _ok({"role": "assistant", "content": "ok"})) as h:
+            async with h.app.run_test(size=(120, 40)) as pilot:
+                await pilot.pause()
+                h.app.query_one(Composer).load_text("checkpoint label")
+                await pilot.press("enter")
+                await h.app.workers.wait_for_complete()
+                await pilot.pause()
+                records = h.runtime.list_checkpoints()
+                assert len(records) == 1
+                assert records[0].label == "checkpoint label"
+
+    asyncio.run(scenario())
+
+    cfg2, home2, _work2 = _make_config(tmp_path / "bad")
+
+    async def bad_scenario() -> None:
+        with _Harness(cfg2, home2, lambda req: _ok({"role": "assistant", "content": "ok"})) as h:
+
+            def broken_checkpoint(*, label: str) -> Any:
+                raise OSError("disk on fire")
+
+            h.runtime.create_checkpoint = broken_checkpoint  # type: ignore[method-assign]
+            async with h.app.run_test(size=(120, 40)) as pilot:
+                await pilot.pause()
+                h.app.query_one(Composer).load_text("still runs")
+                await pilot.press("enter")
+                await h.app.workers.wait_for_complete()
+                await pilot.pause()
+                # Checkpoint failure is a non-blocking warning, never a crash.
+                assert h.app.query_one(AssistantMarkdown).current_text == "ok"
+                assert h.app._main_busy is False
+
+    asyncio.run(bad_scenario())
+
+
+def test_autoscroll_follow_pause_and_resume(tmp_path: Path) -> None:
+    cfg, home, _work = _make_config(tmp_path)
+
+    async def scenario() -> None:
+        with _Harness(cfg, home, lambda req: _ok({"role": "assistant", "content": "ok"})) as h:
+            async with h.app.run_test(size=(120, 20)) as pilot:
+                await pilot.pause()
+                view = h.app.query_one(TranscriptView)
+                for i in range(60):
+                    view.add_system(f"line {i}")
+                # Let the deferred follow-scrolls settle before scrolling up.
+                for _ in range(20):
+                    await pilot.pause()
+                    if view.max_scroll_y > 0 and view.scroll_offset.y >= view.max_scroll_y - 1:
+                        break
+                assert view._follow is True
+                assert view.scroll_offset.y >= view.max_scroll_y - 1
+                # Scrolling up pauses the follow (no animation: apply synchronously).
+                view.scroll_home(animate=False, immediate=True)
+                await pilot.pause()
+                assert view._follow is False
+                # New content while paused must not re-enable the follow.
+                view.add_system("while reading history")
+                await pilot.pause()
+                assert view._follow is False
+                # Submitting a new message resumes the follow.
+                view.resume_follow()
+                await pilot.pause()
+                assert view._follow is True
+                assert view.scroll_offset.y >= view.max_scroll_y - 1
+
+    asyncio.run(scenario())
+
+
+def test_tcss_resource_is_packaged() -> None:
+    from importlib.resources import files
+
+    assert files("lingagent.tui").joinpath("app.tcss").is_file()
+
+
+def test_event_mapping_retry_compaction_and_error(tmp_path: Path) -> None:
+    from lingagent.core.types import AgentEvent
+
+    cfg, home, _work = _make_config(tmp_path, context_window=1000)
+
+    async def scenario() -> None:
+        with _Harness(cfg, home, lambda req: _ok({"role": "assistant", "content": "ok"})) as h:
+            async with h.app.run_test(size=(120, 40)) as pilot:
+                await pilot.pause()
+                view = h.app.query_one(TranscriptView)
+                h.bridge.on_event(
+                    AgentEvent(
+                        type="retry",
+                        data={"attempt": 1, "max_retries": 3, "delay_s": 0.5, "error": "boom"},
+                    )
+                )
+                h.bridge.on_event(
+                    AgentEvent(
+                        type="context_compacted",
+                        data={"kind": "manual", "before_tokens": 900, "after_tokens": 300},
+                    )
+                )
+                h.bridge.on_event(AgentEvent(type="compaction_superseded", data={"kind": "micro"}))
+                h.bridge.on_event(AgentEvent(type="error", data={"error": "provider down"}))
+                await pilot.pause()
+                texts = _system_texts(view)
+                assert any("[retry 1/3] boom" in t for t in texts)
+                assert any("[compacted manual] 900 -> 300" in t for t in texts)
+                assert any("superseded" in t for t in texts)
+                assert any("[error] provider down" in t for t in texts)
+
+    asyncio.run(scenario())
+
+
+def test_delta_throttle_batching_and_reentrancy(tmp_path: Path) -> None:
+    cfg, home, _work = _make_config(tmp_path)
+
+    async def scenario() -> None:
+        with _Harness(cfg, home, lambda req: _ok({"role": "assistant", "content": "ok"})) as h:
+            async with h.app.run_test(size=(120, 40)) as pilot:
+                await pilot.pause()
+                # Many deltas inside one tick merge into a single update.
+                for piece in ("a", "b", "c", "d"):
+                    h.app._on_llm_delta({"kind": "text", "text": piece})
+                await h.app._flush_buffers(force=True)
+                md = h.app.query_one(AssistantMarkdown)
+                assert md.current_text == "abcd"
+                # Reentrancy: while a flush holds the lock, a non-forced tick is
+                # skipped (merged into the next round); once free it lands.
+                h.app._on_llm_delta({"kind": "text", "text": "e"})
+                await h.app._flush_lock.acquire()
+                try:
+                    await h.app._flush_buffers()
+                    assert md.current_text == "abcd"
+                finally:
+                    h.app._flush_lock.release()
+                await h.app._flush_buffers()
+                assert md.current_text == "abcde"
+                # A forced flush serializes behind the lock (waits), unlike a
+                # non-forced tick which skips. Drive it as a task (not a message
+                # handler) so holding the lock does not deadlock pilot.pause.
+                h.app._on_llm_delta({"kind": "text", "text": "f"})
+                await h.app._flush_lock.acquire()
+                task = asyncio.create_task(h.app._flush_buffers(force=True))
+                await asyncio.sleep(0.05)
+                assert not task.done()  # force waits on the held lock
+                h.app._flush_lock.release()
+                await task
+                assert md.current_text == "abcdef"
+
+    asyncio.run(scenario())
+
+
+def test_slash_exit_quits(tmp_path: Path) -> None:
+    cfg, home, _work = _make_config(tmp_path)
+
+    async def scenario() -> None:
+        with _Harness(cfg, home, lambda req: _ok({"role": "assistant", "content": "ok"})) as h:
+            async with h.app.run_test(size=(120, 40)) as pilot:
+                await pilot.pause()
+                h.app.query_one(Composer).load_text("/exit")
+                await pilot.press("enter")
+                await pilot.pause()
+                assert h.app.return_code == 0
+
+    asyncio.run(scenario())
+
+
+def test_header_workdir_left_truncation(tmp_path: Path) -> None:
+    deep = tmp_path / ("nested-" * 8) / "work"
+    deep.mkdir(parents=True)
+    home = tmp_path / "home"
+    home.mkdir()
+    cfg = resolve_runtime_config(
+        workdir=deep, env={}, home=home, cwd=deep, overrides={"model": "gpt-test"}
+    )
+    assert len(cfg.workdir.as_posix()) > 40
+
+    async def scenario() -> None:
+        with _Harness(cfg, home, lambda req: _ok({"role": "assistant", "content": "ok"})) as h:
+            async with h.app.run_test(size=(120, 40)) as pilot:
+                await pilot.pause()
+                header_text = str(h.app.query_one(HeaderBar).content)
+                assert "…" in header_text
+                assert cfg.workdir.as_posix()[-20:] in header_text
+                assert cfg.workdir.as_posix()[:20] not in header_text
+
+    asyncio.run(scenario())
+
+
+def test_run_tui_signature_takes_runtime_config() -> None:
+    import inspect
+
+    from lingagent.tui import run_tui
+
+    sig = inspect.signature(run_tui)
+    assert list(sig.parameters) == [
+        "config",
+        "show_thinking",
+        "env",
+        "home",
+        "provider_registry",
+        "shell_backend_factory",
+    ]
+    assert sig.parameters["config"].annotation in ("RuntimeConfig", RuntimeConfig)
+    assert sig.return_annotation in ("int", int)
+
+
+def test_run_tui_full_lifecycle(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from lingagent.tui import run_tui
+
+    cfg, home, _work = _make_config(tmp_path)
+    captured: dict[str, Any] = {}
+
+    def headless_run(self: LingAgentTUIApp) -> None:
+        captured["runtime"] = self.runtime
+        captured["bridge"] = self.bridge
+        captured["provider"] = self.runtime._provider
+
+        async def drive() -> None:
+            async with self.run_test(size=(120, 40)) as pilot:
+                await pilot.pause()
+                self.bridge.on_trace_warning("disk hiccup")
+                await pilot.pause()
+                texts = _system_texts(self.query_one(TranscriptView))
+                assert any("[trace] disk hiccup" in t for t in texts)
+                self.exit()
+
+        asyncio.run(drive())
+
+    monkeypatch.setattr(LingAgentTUIApp, "run", headless_run)
+    code = run_tui(
+        cfg,
+        env={"OPENAI_API_KEY": "sk-test"},
+        home=home,
+        provider_registry=_registry(lambda req: _ok({"role": "assistant", "content": "ok"})),
+        shell_backend_factory=_StubBackend,
+    )
+    assert code == 0
+    # Provider pool released and bridge detached after the app loop ends.
+    assert captured["provider"]._client.is_closed
+    assert captured["bridge"]._app is None
+
+
+def test_command_error_paths(tmp_path: Path) -> None:
+    cfg, home, work = _make_config(tmp_path)
+
+    async def scenario() -> None:
+        with _Harness(cfg, home, lambda req: _ok({"role": "assistant", "content": "ok"})) as h:
+            async with h.app.run_test(size=(120, 40)) as pilot:
+                await pilot.pause()
+                composer = h.app.query_one(Composer)
+                view = h.app.query_one(TranscriptView)
+                # /rewind with no checkpoints yet.
+                composer.load_text("/rewind")
+                await pilot.press("enter")
+                await pilot.pause()
+                assert any("No checkpoints yet." in t for t in _system_texts(view))
+                # /clone onto the workdir itself: overlap rejected.
+                composer.load_text(f"/clone {work.as_posix()}")
+                await pilot.press("enter")
+                await pilot.pause()
+                assert any("[clone error]" in t for t in _system_texts(view))
+                # /fork with a non-numeric index: usage line.
+                composer.load_text("/fork abc")
+                await pilot.press("enter")
+                await pilot.pause()
+                assert any("Usage: /fork" in t for t in _system_texts(view))
+                # /rewind with an unknown id: error line, app stays usable.
+                composer.load_text("/rewind cp-9999")
+                await pilot.press("enter")
+                await pilot.pause()
+                assert any("[rewind error]" in t for t in _system_texts(view))
+                assert h.app._main_busy is False
+
+    asyncio.run(scenario())
+
+
+def test_toolcard_click_expands_args(tmp_path: Path) -> None:
+    cfg, home, work = _make_config(tmp_path)
+    (work / "note.txt").write_text("body", encoding="utf-8")
+    turn = 0
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        nonlocal turn
+        turn += 1
+        if turn == 1:
+            return _ok(
+                {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [
+                        {
+                            "id": "call_1",
+                            "type": "function",
+                            "function": {
+                                "name": "read_file",
+                                "arguments": json.dumps({"path": "note.txt"}),
+                            },
+                        }
+                    ],
+                }
+            )
+        return _ok({"role": "assistant", "content": "done"})
+
+    async def scenario() -> None:
+        with _Harness(cfg, home, handler) as h:
+            async with h.app.run_test(size=(120, 40)) as pilot:
+                await pilot.pause()
+                h.app.query_one(Composer).load_text("read")
+                await pilot.press("enter")
+                await h.app.workers.wait_for_complete()
+                await pilot.pause()
+                card = h.app.query_one(ToolCard)
+                collapsed_text = str(card.content)
+                assert "note.txt" in collapsed_text
+                await pilot.click(ToolCard)
+                await pilot.pause()
+                expanded_text = str(card.content)
+                assert '"path": "note.txt"' in expanded_text
+                assert "output_file" in expanded_text or len(expanded_text) > len(collapsed_text)
+
+    asyncio.run(scenario())
+
+
+def test_run_error_and_compact_paths(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from lingagent.core.types import CompactionResult
+
+    cfg, home, _work = _make_config(tmp_path)
+
+    async def scenario() -> None:
+        with _Harness(cfg, home, lambda req: _ok({"role": "assistant", "content": "ok"})) as h:
+            async with h.app.run_test(size=(120, 40)) as pilot:
+                await pilot.pause()
+                view = h.app.query_one(TranscriptView)
+                composer = h.app.query_one(Composer)
+
+                # Worker exception escapes as an error line, never a crash.
+                def boom(*args: Any, **kwargs: Any) -> Any:
+                    raise RuntimeError("provider exploded")
+
+                monkeypatch.setattr(h.runtime.agent, "run", boom)
+                composer.load_text("trigger error")
+                await pilot.press("enter")
+                await h.app.workers.wait_for_complete()
+                await pilot.pause()
+                assert any(
+                    "[run error] RuntimeError: provider exploded" in t for t in _system_texts(view)
+                )
+                assert "[ERROR]" in str(h.app.query_one(HeaderBar).content)
+                assert h.app._main_busy is False
+                monkeypatch.undo()
+
+                # /compact success summary from a real CompactionResult shape.
+                monkeypatch.setattr(
+                    h.runtime.agent,
+                    "compact",
+                    lambda focus=None: CompactionResult(
+                        new_items=[], kind="manual", before_tokens=900, after_tokens=300
+                    ),
+                )
+                composer.load_text("/compact")
+                await pilot.press("enter")
+                await h.app.workers.wait_for_complete()
+                await pilot.pause()
+                assert any("Compacted (manual): 900 -> 300" in t for t in _system_texts(view))
+                monkeypatch.undo()
+
+                # /compact failure surfaces as error text.
+                def compact_boom(focus: str | None = None) -> Any:
+                    raise RuntimeError("compact failed")
+
+                monkeypatch.setattr(h.runtime.agent, "compact", compact_boom)
+                composer.load_text("/compact")
+                await pilot.press("enter")
+                await h.app.workers.wait_for_complete()
+                await pilot.pause()
+                assert any(
+                    "[compact error] RuntimeError: compact failed" in t for t in _system_texts(view)
+                )
+                assert "[IDLE]" in str(h.app.query_one(HeaderBar).content)
+
+    asyncio.run(scenario())
+
+
+def test_fork_error_paths_and_toolcard_edges(tmp_path: Path) -> None:
+    cfg, home, work = _make_config(tmp_path)
+    (work / "note.txt").write_text("body", encoding="utf-8")
+
+    async def scenario() -> None:
+        with _Harness(cfg, home, lambda req: _ok({"role": "assistant", "content": "ok"})) as h:
+            async with h.app.run_test(size=(120, 40)) as pilot:
+                await pilot.pause()
+                composer = h.app.query_one(Composer)
+                view = h.app.query_one(TranscriptView)
+                # Corrupt the transcript on disk: /fork must report, not crash.
+                (h.runtime.session_dir / "transcript.json").write_bytes(b"{bad")
+                composer.load_text("/fork")
+                await pilot.press("enter")
+                await pilot.pause()
+                assert any("[fork error] transcript unreadable" in t for t in _system_texts(view))
+                # Restore a valid transcript for the remaining checks.
+                (h.runtime.session_dir / "transcript.json").write_text(
+                    json.dumps({"items": [{"role": "user", "content": "seed"}]}),
+                    encoding="utf-8",
+                )
+                # Fork target equal to the source session: overlap rejected.
+                composer.load_text(f"/fork 0 {h.runtime.session_dir.as_posix()}")
+                await pilot.press("enter")
+                await pilot.pause()
+                assert any("[fork error]" in t for t in _system_texts(view))
+
+    asyncio.run(scenario())
+
+    # White-box widget edges: long args truncation, non-JSON args, output_file line.
+    from lingagent.tui.widgets import ToolCard
+
+    long_args = json.dumps({"command": "x" * 120})
+    card = ToolCard("id1", "bash", long_args)
+    assert "..." in str(card.content)
+    raw_card = ToolCard("id2", "bash", "not-json{{{")
+    raw_card.mark_done(
+        is_error=False, cancelled=False, elapsed_s=0.1, content_len=5, output_file="/tmp/out.log"
+    )
+    raw_card.toggle()
+    text = str(raw_card.content)
+    assert "not-json{{{" in text
+    assert "output_file: /tmp/out.log" in text
+
+
+def test_composer_empty_submit_and_history_edges(tmp_path: Path) -> None:
+    cfg, home, _work = _make_config(tmp_path)
+
+    async def scenario() -> None:
+        with _Harness(cfg, home, lambda req: _ok({"role": "assistant", "content": "ok"})) as h:
+            async with h.app.run_test(size=(120, 40)) as pilot:
+                await pilot.pause()
+                composer = h.app.query_one(Composer)
+                view = h.app.query_one(TranscriptView)
+                # Empty submit is a no-op.
+                await pilot.press("enter")
+                await pilot.pause()
+                assert not any("You:" in t for t in _system_texts(view))
+                # Up with empty history just moves the cursor.
+                await pilot.press("up")
+                await pilot.pause()
+                composer.load_text("one\ntwo")
+                composer.move_cursor((1, 0))
+                await pilot.pause()
+                # Up mid-document moves the cursor, not the history.
+                await pilot.press("up")
+                await pilot.pause()
+                assert composer.cursor_location[0] == 0
+                assert composer.text == "one\ntwo"
+                # Down at the last row with no history ahead clears nothing yet.
+                composer.move_cursor((1, 3))
+                await pilot.press("down")
+                await pilot.pause()
+                assert composer.text == "one\ntwo"
+                # Submit, recall the entry, then down past the end clears back to empty.
+                composer.clear()
+                composer.load_text("submitted line")
+                await pilot.press("enter")
+                await h.app.workers.wait_for_complete()
+                await pilot.pause()
+                await pilot.press("up")
+                await pilot.pause()
+                assert composer.text == "submitted line"
+                await pilot.press("down")
+                await pilot.pause()
+                assert composer.text == ""
+
+    asyncio.run(scenario())
+
+
+def test_follow_scroll_aborts_after_user_scrolls_up(tmp_path: Path) -> None:
+    cfg, home, _work = _make_config(tmp_path)
+
+    async def scenario() -> None:
+        with _Harness(cfg, home, lambda req: _ok({"role": "assistant", "content": "ok"})) as h:
+            async with h.app.run_test(size=(120, 20)) as pilot:
+                await pilot.pause()
+                view = h.app.query_one(TranscriptView)
+                # Directly exercise the position-mark guard (no scroll timing):
+                # a mark far below the current position means the user scrolled up
+                # while the follow scroll was pending, so it must abort even if the
+                # reactive watch has not cleared the stale _follow flag yet.
+                view._follow = True
+                view._scroll_mark = view.scroll_offset.y + 50
+                view._do_follow_scroll()
+                assert view._follow is False
+                # With the mark at the current position (still at the bottom), the
+                # follow scroll proceeds and keeps following.
+                view._follow = True
+                view._scroll_mark = view.scroll_offset.y
+                view._do_follow_scroll()
+                assert view._follow is True
+
+    asyncio.run(scenario())
+
+
+def test_replay_skips_invalid_toolcall_entries(tmp_path: Path) -> None:
+    # Strict transcript validation rejects malformed tool_calls upstream; the
+    # renderer's skip branch is defense-in-depth, exercised directly here.
+    items: list[dict[str, Any]] = [
+        {"role": "user", "content": "hi"},
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                "bogus-entry",
+                {"id": "c1", "function": {"name": "bash", "arguments": "{}"}},
+            ],
+        },
+        {"role": "tool", "tool_call_id": "c1", "content": "ok"},
+    ]
+    cfg, home, _work = _make_config(tmp_path)
+
+    async def scenario() -> None:
+        with _Harness(cfg, home, lambda req: _ok({"role": "assistant", "content": "ok"})) as h:
+            async with h.app.run_test(size=(120, 40)) as pilot:
+                await pilot.pause()
+                h.app.query_one(TranscriptView).render_history(items)
+                await pilot.pause()
+                cards = list(h.app.query(ToolCard))
+                assert len(cards) == 1  # the non-dict entry is skipped, not fatal
+
+    asyncio.run(scenario())
+
+
+def test_compact_running_blocks_normal_message(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg, home, _work = _make_config(tmp_path)
+    release = threading.Event()
+
+    async def scenario() -> None:
+        with _Harness(cfg, home, lambda req: _ok({"role": "assistant", "content": "ok"})) as h:
+
+            def slow_compact(focus: str | None = None) -> Any:
+                release.wait(timeout=10)
+                return None
+
+            monkeypatch.setattr(h.runtime.agent, "compact", slow_compact)
+            async with h.app.run_test(size=(120, 40)) as pilot:
+                await pilot.pause()
+                composer = h.app.query_one(Composer)
+                view = h.app.query_one(TranscriptView)
+                composer.load_text("/compact")
+                await pilot.press("enter")
+                await pilot.pause()
+                assert h.app._compact_busy is True
+                # A normal message during compaction must be rejected: no second
+                # worker may touch the shared AgentLoop/store concurrently.
+                composer.load_text("sneaky message")
+                await pilot.press("enter")
+                await pilot.pause()
+                assert h.app._main_busy is False
+                assert not any("You: sneaky message" in t for t in _system_texts(view))
+                assert len(list(h.app.workers)) == 1
+                release.set()
+                await h.app.workers.wait_for_complete()
+                await pilot.pause()
+                assert h.app._compact_busy is False
+
+    asyncio.run(scenario())
+
+
+def test_rewind_corrupt_index_error_line(tmp_path: Path) -> None:
+    cfg, home, _work = _make_config(tmp_path)
+
+    async def scenario() -> None:
+        with _Harness(cfg, home, lambda req: _ok({"role": "assistant", "content": "ok"})) as h:
+            async with h.app.run_test(size=(120, 40)) as pilot:
+                await pilot.pause()
+                state = h.runtime.session_dir / ".state" / "checkpoints"
+                state.mkdir(parents=True, exist_ok=True)
+                (state / "index.json").write_bytes(b"{corrupt index")
+                h.app.query_one(Composer).load_text("/rewind")
+                await pilot.press("enter")
+                await pilot.pause()
+                view = h.app.query_one(TranscriptView)
+                assert any("[rewind error]" in t for t in _system_texts(view))
+                assert h.app.return_code is None  # app survived, no fatal exit
+
+    asyncio.run(scenario())
+
+
+def test_resume_malformed_function_shape(tmp_path: Path) -> None:
+    # The validator tolerates a truthy non-dict `function`; replay must not crash.
+    items = [
+        {"role": "user", "content": "hi"},
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [{"id": "c1", "function": "oops"}],
+        },
+    ]
+    cfg, home, _sess = _resume_config(tmp_path, items)
+
+    async def scenario() -> None:
+        with _Harness(cfg, home, lambda req: _ok({"role": "assistant", "content": "ok"})) as h:
+            async with h.app.run_test(size=(120, 40)) as pilot:
+                await pilot.pause()
+                assert h.app.return_code is None  # no fatal AttributeError exit
+                cards = list(h.app.query(ToolCard))
+                assert len(cards) == 1
+                assert "?" in str(cards[0].content)  # name fell back safely
+
+    asyncio.run(scenario())
+
+
+def test_resume_follow_with_pending_scroll(tmp_path: Path) -> None:
+    cfg, home, _work = _make_config(tmp_path)
+
+    async def scenario() -> None:
+        with _Harness(cfg, home, lambda req: _ok({"role": "assistant", "content": "ok"})) as h:
+            async with h.app.run_test(size=(120, 20)) as pilot:
+                await pilot.pause()
+                view = h.app.query_one(TranscriptView)
+                for i in range(60):
+                    view.add_system(f"line {i}")
+                for _ in range(20):
+                    await pilot.pause()
+                    if view.max_scroll_y > 0 and view.scroll_offset.y >= view.max_scroll_y - 1:
+                        break
+                # A follow scroll is pending; user scrolls up; a new message must
+                # still resume the follow (the stale pending mark must not abort it).
+                view._after_content()
+                assert view._scroll_pending is True
+                view.scroll_home(animate=False, immediate=True)
+                view.resume_follow()
+                for _ in range(20):
+                    await pilot.pause()
+                    if view.max_scroll_y > 0 and view.scroll_offset.y >= view.max_scroll_y - 1:
+                        break
+                assert view._follow is True
+                assert view.scroll_offset.y >= view.max_scroll_y - 1
+
+    asyncio.run(scenario())
+
+
+def test_rewind_note_flags_and_undo_mode(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from lingagent.context.checkpoint import CheckpointRecord
+    from lingagent.runtime import RewindResult
+
+    cfg, home, _work = _make_config(tmp_path)
+    rec = CheckpointRecord(id="cp-0001", created_at="2026-12-17", label="seed", message_count=1)
+    pre = CheckpointRecord(id="cp-0002", created_at="2026-12-17", label="pre", message_count=2)
+    result = RewindResult(
+        checkpoint=rec,
+        mode="both",
+        chat_reverted=True,
+        code_reverted=False,
+        pre_rewind_checkpoint=pre,
+        restored_paths=(),
+        deleted_paths=(),
+        skipped_gitlinks=(),
+        note="workspace is not a Git repo; chat only",
+    )
+
+    async def scenario() -> None:
+        with _Harness(cfg, home, lambda req: _ok({"role": "assistant", "content": "ok"})) as h:
+            monkeypatch.setattr(h.runtime, "rewind", lambda *a, **k: result)
+            async with h.app.run_test(size=(120, 40)) as pilot:
+                await pilot.pause()
+                h.app.query_one(Composer).load_text("/rewind cp-0001")
+                await pilot.press("enter")
+                await pilot.pause()
+                texts = _system_texts(h.app.query_one(TranscriptView))
+                assert any("chat=yes, code=no" in t for t in texts)
+                assert any("Note: workspace is not a Git repo" in t for t in texts)
+                # mode=both → undo carries no --chat/--code suffix.
+                assert any(
+                    "Undo with: /rewind cp-0002" in t
+                    and "--" not in t.split("Undo with: /rewind cp-0002")[1]
+                    for t in texts
+                )
+
+    asyncio.run(scenario())
+
+
+def test_fork_target_with_spaces(tmp_path: Path) -> None:
+    cfg, home, work = _make_config(tmp_path)
+    (work / "note.txt").write_text("body", encoding="utf-8")
+
+    async def scenario() -> None:
+        with _Harness(cfg, home, lambda req: _ok({"role": "assistant", "content": "ok"})) as h:
+            async with h.app.run_test(size=(120, 40)) as pilot:
+                await pilot.pause()
+                composer = h.app.query_one(Composer)
+                composer.load_text("seed")
+                await pilot.press("enter")
+                await h.app.workers.wait_for_complete()
+                await pilot.pause()
+                spaced = tmp_path / "fork target with spaces"
+                composer.load_text(f"/fork 0 {spaced.as_posix()}")
+                await pilot.press("enter")
+                await pilot.pause()
+                assert (spaced / "transcript.json").exists()
+                assert any(
+                    "Forked session at #0" in t
+                    for t in _system_texts(h.app.query_one(TranscriptView))
+                )
+
+    asyncio.run(scenario())
+
+
+def test_shutdown_workers_sync_cancels_and_joins(tmp_path: Path) -> None:
+    cfg, home, _work = _make_config(tmp_path)
+    release = threading.Event()
+    started = threading.Event()
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        started.set()
+        release.wait(timeout=10)
+        return _ok({"role": "assistant", "content": "ok"})
+
+    async def scenario() -> None:
+        with _Harness(cfg, home, handler) as h:
+            async with h.app.run_test(size=(120, 40)) as pilot:
+                await pilot.pause()
+                h.app.query_one(Composer).load_text("slow")
+                await pilot.press("enter")
+                for _ in range(100):
+                    await pilot.pause()
+                    if started.is_set():
+                        break
+                assert started.is_set()
+                assert h.app._worker_events  # the live worker is tracked
+                done = threading.Event()
+
+                def shutdown() -> None:
+                    h.app._shutdown_workers_sync(timeout=10)
+                    done.set()
+
+                t = threading.Thread(target=shutdown)
+                t.start()
+                for _ in range(40):
+                    await asyncio.sleep(0.05)
+                    if h.app._main_cancel is not None and h.app._main_cancel.is_set():
+                        break
+                assert h.app._main_cancel is not None and h.app._main_cancel.is_set()
+                assert not done.is_set()  # still joining the blocked worker
+                release.set()
+                for _ in range(100):
+                    await asyncio.sleep(0.05)
+                    if done.is_set():
+                        break
+                assert done.is_set()  # joined once the worker finished
+                assert not h.app._worker_events
+
+    asyncio.run(scenario())
+
+
+def test_run_tui_app_fatal_path_joins_workers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from lingagent.tui import run_tui
+
+    cfg, home, _work = _make_config(tmp_path)
+    captured: dict[str, Any] = {}
+    holder: dict[str, Any] = {}
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        # Block until the cancel event is set: only run_tui_app's cleanup sets it.
+        cancel = holder.get("cancel")
+        if cancel is not None:
+            cancel.wait(timeout=10)
+        return _ok({"role": "assistant", "content": "ok"})
+
+    def fake_run(self: LingAgentTUIApp) -> None:
+        # Mimic a fatal exit that returns while a worker is still blocked. A plain
+        # thread (not @work/run_test, whose headless shutdown would itself wait for
+        # workers and mask the finally guarantee) registers the same completion
+        # event contract as _run_main_worker.
+        captured["provider"] = self.runtime._provider
+        captured["app"] = self
+        self._main_cancel = threading.Event()
+        holder["cancel"] = self._main_cancel
+        done = threading.Event()
+        captured["done"] = done
+        self._worker_events.add(done)
+
+        def work() -> None:
+            try:
+                self.runtime.agent.run("slow", cancel=self._main_cancel)
+            finally:
+                done.set()
+                self._worker_events.discard(done)
+
+        threading.Thread(target=work, daemon=True).start()
+        time.sleep(0.1)  # let the worker start, then return without waiting
+
+    monkeypatch.setattr(LingAgentTUIApp, "run", fake_run)
+    run_tui(
+        cfg,
+        env={"OPENAI_API_KEY": "sk-test"},
+        home=home,
+        provider_registry=_registry(handler),
+        shell_backend_factory=_StubBackend,
+    )
+    # The finally canceled+waited for the worker before the Provider pool closed.
+    # Assert worker completion (not a handler-side flag: cancel may land before the
+    # worker reaches the handler, so agent.run can short-circuit pre-request).
+    assert captured["done"].is_set()
+    assert captured["provider"]._client.is_closed
+    assert not captured["app"]._worker_events
+
+
+def test_busy_blocks_rewind_allows_readonly(tmp_path: Path) -> None:
+    cfg, home, _work = _make_config(tmp_path)
+    release = threading.Event()
+
+    async def scenario() -> None:
+        with _Harness(cfg, home, _blocking_handler(release)) as h:
+            async with h.app.run_test(size=(120, 40)) as pilot:
+                await pilot.pause()
+                composer = h.app.query_one(Composer)
+                view = h.app.query_one(TranscriptView)
+                composer.load_text("slow main")
+                await pilot.press("enter")
+                await pilot.pause()
+                composer.load_text("/rewind")
+                await pilot.press("enter")
+                await pilot.pause()
+                assert not any("Checkpoints:" in t for t in _system_texts(view))
+                composer.load_text("/status")
+                await pilot.press("enter")
+                await pilot.pause()
+                assert any("session:" in t for t in _system_texts(view))
+                composer.load_text("/help")
+                await pilot.press("enter")
+                await pilot.pause()
+                assert any("/compact" in t for t in _system_texts(view))
+                release.set()
+                await h.app.workers.wait_for_complete()
+                await pilot.pause()
+
+    asyncio.run(scenario())
+
+
+def test_footer_snapshot_not_accumulated(tmp_path: Path) -> None:
+    from lingagent.core.types import AgentEvent
+
+    cfg, home, _work = _make_config(tmp_path, context_window=1000)
+
+    async def scenario() -> None:
+        with _Harness(cfg, home, lambda req: _ok({"role": "assistant", "content": "ok"})) as h:
+            async with h.app.run_test(size=(120, 40)) as pilot:
+                await pilot.pause()
+                # Pin the agent snapshot; the footer must read it verbatim after
+                # compaction events, never a UI-side accumulated value.
+                h.runtime.agent._last_prompt_tokens = 500
+                h.bridge.on_event(
+                    AgentEvent(
+                        type="context_compacted",
+                        data={"kind": "manual", "before_tokens": 900, "after_tokens": 500},
+                    )
+                )
+                await pilot.pause()
+                assert "500/1000 (50%)" in str(h.app.query_one(FooterStatus).content)
+                # Change the snapshot, then fire superseded ALONE: its own
+                # _refresh_footer must be what updates the footer to 600.
+                h.runtime.agent._last_prompt_tokens = 600
+                h.bridge.on_event(AgentEvent(type="compaction_superseded", data={"kind": "micro"}))
+                await pilot.pause()
+                footer = str(h.app.query_one(FooterStatus).content)
+                assert "600/1000 (60%)" in footer
+
+    asyncio.run(scenario())
+
+
+def test_force_flush_and_event_triggered_flush(tmp_path: Path) -> None:
+    from lingagent.core.types import AgentEvent
+
+    cfg, home, _work = _make_config(tmp_path)
+
+    async def scenario() -> None:
+        with _Harness(cfg, home, lambda req: _ok({"role": "assistant", "content": "ok"})) as h:
+            async with h.app.run_test(size=(120, 40)) as pilot:
+                await pilot.pause()
+                h.app._on_llm_delta({"kind": "text", "text": "buf"})
+                # A forced flush lands the buffered text immediately.
+                await h.app._flush_buffers(force=True)
+                md1 = h.app.query_one(AssistantMarkdown)
+                assert md1.current_text == "buf"
+                # turn_start force-flushes the pending buffer into the current
+                # turn's markdown, then resets for the next turn.
+                h.app._on_llm_delta({"kind": "text", "text": "X"})
+                h.bridge.on_event(AgentEvent(type="turn_start", data={}, turn=2))
+                await pilot.pause()
+                assert md1.current_text == "bufX"
+                # A new-turn delta plus run_end force-flushes a fresh markdown.
+                h.app._on_llm_delta({"kind": "text", "text": "more"})
+                h.bridge.on_event(
+                    AgentEvent(
+                        type="run_end",
+                        data={"status": "completed", "turns": 2, "usage": None, "error": None},
+                    )
+                )
+                await pilot.pause()
+                mds = list(h.app.query(AssistantMarkdown))
+                assert mds[-1].current_text == "more"
+
+    asyncio.run(scenario())
+
+
+def test_idle_esc_noop_and_quit_alias_and_btw_unregistered(tmp_path: Path) -> None:
+    cfg, home, _work = _make_config(tmp_path)
+
+    async def scenario() -> None:
+        with _Harness(cfg, home, lambda req: _ok({"role": "assistant", "content": "ok"})) as h:
+            async with h.app.run_test(size=(120, 40)) as pilot:
+                await pilot.pause()
+                await pilot.press("escape")  # idle: no-op, no crash
+                await pilot.pause()
+                assert "[IDLE]" in str(h.app.query_one(HeaderBar).content)
+                composer = h.app.query_one(Composer)
+                composer.load_text("/btw")
+                await pilot.press("enter")
+                await pilot.pause()
+                assert any(
+                    "Unknown command: /btw" in t
+                    for t in _system_texts(h.app.query_one(TranscriptView))
+                )
+                composer.load_text("/quit")
+                await pilot.press("enter")
+                await pilot.pause()
+                assert h.app.return_code == 0
+
+    asyncio.run(scenario())
+
+
+def test_footer_75_boundary(tmp_path: Path) -> None:
+    cfg, home, _work = _make_config(tmp_path, context_window=1000)
+
+    async def scenario() -> None:
+        with _Harness(cfg, home, lambda req: _ok({"role": "assistant", "content": "ok"})) as h:
+            async with h.app.run_test(size=(120, 40)) as pilot:
+                await pilot.pause()
+                footer = h.app.query_one(FooterStatus)
+                h.runtime.agent._last_prompt_tokens = 750
+                h.app._refresh_footer()
+                assert "warning" not in footer.classes  # exactly 75%: no warning
+                h.runtime.agent._last_prompt_tokens = 760
+                h.app._refresh_footer()
+                assert "warning" in footer.classes  # 76% (>75%): warning
+
+    asyncio.run(scenario())
+
+
+def test_ctrl_c_double_press_timeout(tmp_path: Path) -> None:
+    cfg, home, _work = _make_config(tmp_path)
+
+    async def scenario() -> None:
+        with _Harness(cfg, home, lambda req: _ok({"role": "assistant", "content": "ok"})) as h:
+            async with h.app.run_test(size=(120, 40)) as pilot:
+                await pilot.pause()
+                await pilot.press("ctrl+c")
+                await pilot.pause()
+                assert h.app.return_code is None
+                # Simulate the first press being >2s ago (no global clock patch:
+                # Textual's own timers rely on time.monotonic).
+                h.app._last_ctrl_c = time.monotonic() - 3.0
+                await pilot.press("ctrl+c")
+                await pilot.pause()
+                assert h.app.return_code is None  # timed out: warns again, no quit
+                # A fresh first press, then a quick second within 2s quits.
+                h.app._last_ctrl_c = time.monotonic()
+                await pilot.press("ctrl+c")
+                await pilot.pause()
+                assert h.app.return_code == 0
+
+    asyncio.run(scenario())
+
+
+def test_render_history_orphan_tool_and_unknown_role(tmp_path: Path) -> None:
+    cfg, home, _work = _make_config(tmp_path)
+    items = [
+        {"role": "tool", "tool_call_id": "no-card", "content": "orphan result"},
+        {"role": "mystery", "content": "unknown role"},
+        {"role": "user", "content": "real"},
+    ]
+
+    async def scenario() -> None:
+        with _Harness(cfg, home, lambda req: _ok({"role": "assistant", "content": "ok"})) as h:
+            async with h.app.run_test(size=(120, 40)) as pilot:
+                await pilot.pause()
+                h.app.query_one(TranscriptView).render_history(items)
+                await pilot.pause()
+                texts = _system_texts(h.app.query_one(TranscriptView))
+                assert any("You: real" in t for t in texts)
+                assert not any("orphan result" in t for t in texts)  # no card: skipped
+                assert h.app.return_code is None
+
+    asyncio.run(scenario())
+
+
+def test_thinking_multi_delta_append(tmp_path: Path) -> None:
+    cfg, home, _work = _make_config(tmp_path)
+
+    async def scenario() -> None:
+        with _Harness(cfg, home, lambda req: _ok({"role": "assistant", "content": "ok"})) as h:
+            async with h.app.run_test(size=(120, 40)) as pilot:
+                await pilot.pause()
+                h.app._on_llm_delta({"kind": "thinking", "text": "first "})
+                h.app._on_llm_delta({"kind": "thinking", "text": "second"})
+                await h.app._flush_buffers(force=True)
+                block = h.app.query_one(ThinkingBlock)
+                assert block.current_text == "first second"  # appended, not replaced
+                assert len(list(h.app.query(ThinkingBlock))) == 1  # one block reused
+
+    asyncio.run(scenario())
+
+
+def test_tool_start_forces_flush(tmp_path: Path) -> None:
+    from lingagent.core.types import AgentEvent
+
+    cfg, home, work = _make_config(tmp_path)
+    (work / "note.txt").write_text("body", encoding="utf-8")
+
+    async def scenario() -> None:
+        with _Harness(cfg, home, lambda req: _ok({"role": "assistant", "content": "ok"})) as h:
+            async with h.app.run_test(size=(120, 40)) as pilot:
+                await pilot.pause()
+                h.app._on_llm_delta({"kind": "text", "text": "pending body"})
+                # tool_start force-flushes the pending buffer and switches the badge.
+                h.bridge.on_event(
+                    AgentEvent(
+                        type="tool_start",
+                        data={"id": "c1", "name": "read_file", "args": {"path": "note.txt"}},
+                        turn=1,
+                    )
+                )
+                await pilot.pause()
+                assert h.app.query_one(AssistantMarkdown).current_text == "pending body"
+                assert "[TOOL: read_file]" in str(h.app.query_one(HeaderBar).content)
+
+    asyncio.run(scenario())
+
+
+def test_rewind_no_pre_rewind_backup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from lingagent.context.checkpoint import CheckpointRecord
+    from lingagent.runtime import RewindResult
+
+    cfg, home, _work = _make_config(tmp_path)
+    rec = CheckpointRecord(id="cp-0001", created_at="2026-12-17", label="seed", message_count=1)
+    result = RewindResult(
+        checkpoint=rec,
+        mode="chat",
+        chat_reverted=True,
+        code_reverted=False,
+        pre_rewind_checkpoint=None,
+        restored_paths=(),
+        deleted_paths=(),
+        skipped_gitlinks=(),
+        note=None,
+    )
+
+    async def scenario() -> None:
+        with _Harness(cfg, home, lambda req: _ok({"role": "assistant", "content": "ok"})) as h:
+            monkeypatch.setattr(h.runtime, "rewind", lambda *a, **k: result)
+            async with h.app.run_test(size=(120, 40)) as pilot:
+                await pilot.pause()
+                h.app.query_one(Composer).load_text("/rewind cp-0001 --chat")
+                await pilot.press("enter")
+                await pilot.pause()
+                texts = _system_texts(h.app.query_one(TranscriptView))
+                assert any("Rewound to cp-0001" in t for t in texts)
+                assert not any("Undo with" in t for t in texts)  # no backup: no undo line
+
+    asyncio.run(scenario())
+
+
+def test_fork_target_with_consecutive_spaces(tmp_path: Path) -> None:
+    cfg, home, work = _make_config(tmp_path)
+    (work / "note.txt").write_text("body", encoding="utf-8")
+
+    async def scenario() -> None:
+        with _Harness(cfg, home, lambda req: _ok({"role": "assistant", "content": "ok"})) as h:
+            async with h.app.run_test(size=(120, 40)) as pilot:
+                await pilot.pause()
+                composer = h.app.query_one(Composer)
+                composer.load_text("seed")
+                await pilot.press("enter")
+                await h.app.workers.wait_for_complete()
+                await pilot.pause()
+                spaced = tmp_path / "fork  target"  # two consecutive spaces
+                composer.load_text(f"/fork 0 {spaced.as_posix()}")
+                await pilot.press("enter")
+                await pilot.pause()
+                assert (spaced / "transcript.json").exists()  # path not collapsed
+                assert any(
+                    "Forked session at #0" in t
+                    for t in _system_texts(h.app.query_one(TranscriptView))
+                )
+
+    asyncio.run(scenario())
+
+
+def test_real_run_fatal_path_cancels_before_executor_shutdown(tmp_path: Path) -> None:
+    # Exercises the REAL App.run() (asyncio.run + shutdown_default_executor), not
+    # a fake: on Python 3.12 the executor shutdown blocks before run() returns, so
+    # cancel must be set in _shutdown (loop alive) or the blocked worker hangs.
+    cfg, home, _work = _make_config(tmp_path)
+    holder: dict[str, Any] = {}
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        cancel = holder.get("cancel")
+        if cancel is not None:
+            cancel.wait(timeout=30)
+        return _ok({"role": "assistant", "content": "ok"})
+
+    bridge = _EventBridge()
+    runtime = create_runtime(
+        cfg,
+        env={"OPENAI_API_KEY": "sk-test"},
+        home=home,
+        on_event=bridge.on_event,
+        on_trace_warning=bridge.on_trace_warning,
+        provider_registry=_registry(handler),
+        shell_backend_factory=_StubBackend,
+    )
+    app = LingAgentTUIApp(runtime, bridge, cfg, home=home)
+    bridge.attach(app)
+
+    async def pilot_driver(pilot: Any) -> None:
+        await pilot.pause()
+        app._start_main("slow")
+        holder["cancel"] = app._main_cancel
+        await asyncio.sleep(0.1)
+        # Raise inside an except block: Textual's fatal renderer (rich Traceback)
+        # needs an active exception, exactly as the real message pump does.
+        try:
+            raise RuntimeError("boom")
+        except RuntimeError as exc:
+            app._handle_exception(exc)  # fatal path, no ExitApp
+
+    t0 = time.monotonic()
+    try:
+        app.run(headless=True, size=(120, 40), auto_pilot=pilot_driver)
+    except RuntimeError:
+        pass  # the fatal exception is re-raised after shutdown
+    elapsed = time.monotonic() - t0
+    runtime.close()
+    # Worker completed (cancel may land pre-request, so assert completion via the
+    # tracked events, not a handler-side flag); early cancel avoids the 300s hang.
+    assert not app._worker_events
+    assert elapsed < 15  # not the 300s executor-shutdown hang
+    assert bridge._app is None  # detached during _shutdown
+
+
+def test_markup_disabled_no_crash_or_swallow(tmp_path: Path) -> None:
+    cfg, home, work = _make_config(tmp_path)
+    (work / "note.txt").write_text("body", encoding="utf-8")
+
+    async def scenario() -> None:
+        with _Harness(cfg, home, lambda req: _ok({"role": "assistant", "content": "ok"})) as h:
+            async with h.app.run_test(size=(120, 40)) as pilot:
+                await pilot.pause()
+                view = h.app.query_one(TranscriptView)
+                # Uncontrolled text with Rich markup syntax must render literally,
+                # neither swallowed ([red]) nor crashing on a stray close tag ([/]).
+                composer = h.app.query_one(Composer)
+                composer.load_text("hi [/] [red]raw[/] a[/b]")
+                await pilot.press("enter")
+                await pilot.pause()
+                assert h.app.return_code is None  # no MarkupError fatal exit
+                user_lines = [
+                    str(getattr(c, "content", ""))
+                    for c in view.children
+                    if "user-line" in c.classes
+                ]
+                assert any("[/]" in t and "[red]raw[/]" in t for t in user_lines)
+                # Thinking and tool args likewise render bracket text literally.
+                h.app._on_llm_delta({"kind": "thinking", "text": "ponder [/bold] [x]"})
+                await h.app._flush_buffers(force=True)
+                block = h.app.query_one(ThinkingBlock)
+                assert block.current_text == "ponder [/bold] [x]"
+                block.set_expanded(True)  # collapsed view shows only a summary
+                await pilot.pause()
+                assert "[/bold]" in str(block.content)
+                card = view.new_toolcard("c1", "bash", {"command": "echo [/] [red]x[/]"})
+                await pilot.pause()
+                assert "[/]" in str(card.content)
+                assert h.app.return_code is None
+
+    asyncio.run(scenario())
+
+
+def test_rewind_strict_flag_parsing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from lingagent.context.checkpoint import CheckpointRecord
+    from lingagent.runtime import RewindResult
+
+    cfg, home, _work = _make_config(tmp_path)
+    rec = CheckpointRecord(id="cp-0001", created_at="2026-12-17", label="seed", message_count=1)
+    result = RewindResult(
+        checkpoint=rec,
+        mode="chat",
+        chat_reverted=True,
+        code_reverted=False,
+        pre_rewind_checkpoint=None,
+        restored_paths=(),
+        deleted_paths=(),
+        skipped_gitlinks=(),
+        note=None,
+    )
+    calls: list[tuple[str, str]] = []
+
+    def fake_rewind(cp_id: str, *, mode: str = "both") -> RewindResult:
+        calls.append((cp_id, mode))
+        return result
+
+    async def scenario() -> None:
+        with _Harness(cfg, home, lambda req: _ok({"role": "assistant", "content": "ok"})) as h:
+            monkeypatch.setattr(h.runtime, "rewind", fake_rewind)
+            async with h.app.run_test(size=(120, 40)) as pilot:
+                await pilot.pause()
+                composer = h.app.query_one(Composer)
+                view = h.app.query_one(TranscriptView)
+
+                async def run_cmd(text: str) -> None:
+                    composer.load_text(text)
+                    await pilot.press("enter")
+                    await pilot.pause()
+
+                # Typo flag must NOT silently fall back to mode="both".
+                await run_cmd("/rewind cp-0001 --chat-only")
+                assert any("Unknown flag" in t for t in _system_texts(view))
+                assert calls == []
+                # Conflicting flags rejected.
+                await run_cmd("/rewind cp-0001 --chat --code")
+                assert any("at most one" in t for t in _system_texts(view))
+                assert calls == []
+                # Extra argument rejected.
+                await run_cmd("/rewind cp-0001 extra")
+                assert any("Unexpected extra argument" in t for t in _system_texts(view))
+                assert calls == []
+                # Missing id reports usage.
+                await run_cmd("/rewind --chat")
+                assert any("Missing checkpoint id" in t for t in _system_texts(view))
+                assert calls == []
+                # Arbitrary order accepted: flag before id.
+                await run_cmd("/rewind --chat cp-0001")
+                assert calls == [("cp-0001", "chat")]
+
+    asyncio.run(scenario())
+
+
+def test_max_turns_notice(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from lingagent.core.types import AgentRunResult
+
+    cfg, home, _work = _make_config(tmp_path)
+
+    async def scenario() -> None:
+        with _Harness(cfg, home, lambda req: _ok({"role": "assistant", "content": "ok"})) as h:
+            monkeypatch.setattr(
+                h.runtime.agent,
+                "run",
+                lambda *a, **k: AgentRunResult(status="max_turns", turns=5),
+            )
+            async with h.app.run_test(size=(120, 40)) as pilot:
+                await pilot.pause()
+                h.app.query_one(Composer).load_text("loop forever")
+                await pilot.press("enter")
+                await h.app.workers.wait_for_complete()
+                await pilot.pause()
+                texts = _system_texts(h.app.query_one(TranscriptView))
+                assert any("[stopped: reached max_turns (5)]" in t for t in texts)
+                assert "[IDLE]" in str(h.app.query_one(HeaderBar).content)
+
+    asyncio.run(scenario())
+
+
+def test_status_shows_trace_dir(tmp_path: Path) -> None:
+    cfg, home, _work = _make_config(tmp_path)
+
+    async def scenario() -> None:
+        with _Harness(cfg, home, lambda req: _ok({"role": "assistant", "content": "ok"})) as h:
+            async with h.app.run_test(size=(120, 40)) as pilot:
+                await pilot.pause()
+                h.app.query_one(Composer).load_text("/status")
+                await pilot.press("enter")
+                await pilot.pause()
+                texts = _system_texts(h.app.query_one(TranscriptView))
+                assert any("session:" in t for t in texts)
+                assert any("trace:" in t for t in texts)
+
+    asyncio.run(scenario())
+
+
+def test_render_history_duplicate_orphan_interrupted(tmp_path: Path) -> None:
+    cfg, home, _work = _make_config(tmp_path)
+    items = [
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [{"id": "dup", "function": {"name": "bash", "arguments": "{}"}}],
+        },
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [{"id": "dup", "function": {"name": "bash", "arguments": "{}"}}],
+        },
+        {"role": "tool", "tool_call_id": "dup", "content": "result"},
+    ]
+
+    async def scenario() -> None:
+        with _Harness(cfg, home, lambda req: _ok({"role": "assistant", "content": "ok"})) as h:
+            async with h.app.run_test(size=(120, 40)) as pilot:
+                await pilot.pause()
+                h.app.query_one(TranscriptView).render_history(items)
+                await pilot.pause()
+                cards = list(h.app.query(ToolCard))
+                assert len(cards) == 2
+                # The first (orphaned by the repeat) is retired, not left running.
+                assert "interrupted" in str(cards[0].content)
+                assert "ok" in str(cards[1].content)
+
+    asyncio.run(scenario())

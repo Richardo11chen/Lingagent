@@ -323,3 +323,31 @@
 - **原因**：先改对话再还原磁盘，一旦磁盘恢复失败会留下“对话已退、代码未退”的撕裂态；直接调 `store.apply_replacement()` 不刷新 `.state/transcript.last_good.json` 也不归零 `AgentLoop._last_prompt_tokens`，会导致下一轮误触发压缩或异常时回滚回旧 `last_good`。
 - **准则**：联合回滚严格执行「预检目标快照 → 先恢复磁盘工作区 → 保存 `pre-rewind` 撤销点 → 再清空 `ToolContext` 文件缓存并调用 `AgentLoop.replace_history()`」；`replace_history()` 逐条校验消息、经 `_safe_load_for_trace()` 采样兼容坏盘自救、执行 `apply_replacement()` + `commit_good()` 并归零 `_last_prompt_tokens`。
 - **参考**：`src/lingagent/runtime.py`、`src/lingagent/core/agent.py`、`tests/test_checkpoint.py` / PR #46
+
+### [Stage 4 · Wave 2 · tui/widgets.py] Textual 自定义提交/换行键须用 priority 绑定，否则被输入框默认按键处理抢先消费
+
+- **场景**：在自定义 `TextArea` 子类（Composer）上把 `Enter` 绑为提交、`Ctrl+J`/`Shift+Enter` 绑为换行，期望覆盖输入框默认的“Enter 插换行”行为。
+- **原因**：Textual 的非 priority 绑定只在按键事件冒泡到 `App._on_key` 后才查询，而聚焦的 `TextArea._on_key` 会先把 `enter` 当作换行插入并消费事件，自定义绑定永远不触发；`App` 默认的 `ctrl+c` 同理会被 `TextArea` 的 copy 绑定遮蔽。
+- **准则**：覆盖输入框默认按键的自定义绑定（提交、换行、以及 App 级的 Ctrl+C 三态接管）必须设 `priority=True`，使其在事件转发给聚焦 widget 之前查询；并配无头 `pilot.press` 测试断言按键确实触发了自定义动作而非默认行为。
+- **参考**：`src/lingagent/tui/widgets.py`、`src/lingagent/tui/app.py`、`tests/test_tui.py` / Stage 4 Wave 2 TUI PR 1
+
+### [Stage 4 · Wave 2 · tui/app.py] Textual thread worker 的退出清理须用完成事件而非 join 线程，且取消信号要在 `_shutdown` 内置位
+
+- **场景**：TUI 用 `@work(thread=True)` 在后台跑 `agent.run`/`agent.compact`，退出（含致命异常路径）前需取消并等待这些线程结束，再释放 Provider 连接池。
+- **原因**：thread worker 跑在 asyncio 默认 `ThreadPoolExecutor` 的持久线程上，工作函数返回后线程不退出，`threading.current_thread().join()` 会永久挂死；Python 3.12 上 `App.run()` 走 `asyncio.run()`，其 `Runner.close()` 的 `shutdown_default_executor()` 在 `run()` 返回之前就阻塞等待 executor 线程，把取消置位放在 `run()` 之后的 finally 为时已晚（阻塞 worker 等不到信号，退出卡到 provider 超时或 300 秒）；致命异常经 `_handle_exception` 关闭消息但不投递 `ExitApp`，`_on_exit_app` 钩子兜不住；完成事件若在 worker 线程体内才注册，cleanup 快照会漏掉尚未进入函数体的 worker。
+- **准则**：每个 worker 配一个完成 `threading.Event`，在 UI 线程调度 worker 之前注册并传入，worker 仅在 finally 里 `set` 与移除；清理时 `event.wait(timeout)` 而非 join 线程；取消信号必须在 `App._shutdown`（run_async 内、loop 仍存活、executor 关闭之前）置位，`run_tui_app` 的 finally 仅作幂等兜底；有界等待超时须记录 warning 而非静默放弃。真实退出路径用 `app.run(headless=True, auto_pilot=...)` 测试，替换 `run` 的同步 fake 会绕过 `asyncio.run` 关闭顺序而检不出时机坑。
+- **参考**：`src/lingagent/tui/app.py`、`tests/test_tui.py` / Stage 4 Wave 2 TUI PR 1
+
+### [Stage 4 · Wave 2 · tui/app.py & tui/widgets.py] Textual 关闭剪枝期的定时器与消息处理器触碰 DOM 会崩溃，须设关闭守卫与防御查询
+
+- **场景**：TUI 退出或致命异常时，`set_interval` 的流式节流回调、排队的事件处理器仍可能触发，访问已被剪枝的 widget。
+- **原因**：`run_test` 上下文收尾与应用关闭会剪枝 DOM，但不一定置位 `_exit`；周期回调或消息处理器此时 `query_one` 抛 `NoMatches` 使应用崩溃，且崩溃归到当时正在收尾的测试上，表现为失败点在不同测试间漂移、单跑全绿合跑炸。
+- **准则**：DOM 访问前检查 `_exit`/`_closing`/`_pruning` 三标志（统一为 `_shutting_down` 属性）提前返回；周期回调用防御性 `query`（空即跳过）而非 `query_one`；跟滚等延迟滚动合并为每刷新一次并以位置 mark 中止守卫，规避异步 reactive watch 的 stale 标志竞态。
+- **参考**：`src/lingagent/tui/app.py`、`src/lingagent/tui/widgets.py`、`tests/test_tui.py` / Stage 4 Wave 2 TUI PR 1
+
+### [Stage 4 · Wave 2 · tui/widgets.py & tui/app.py] Textual 展示不可控文本须关闭 Rich markup，否则吞字或致命崩溃
+
+- **场景**：TUI 用 `Static` 子类与 `notify()` 展示用户输入、模型 thinking、工具参数 JSON、文件路径、异常信息、检查点 label、workdir 等不可控文本。
+- **原因**：`Static.__init__` 与 `App.notify` 默认 `markup=True`。文本中出现的 `[red]`/`[bold]` 等会被当作 Rich 标记静默吞掉并错色；一旦出现不匹配的闭合方括号（如 `[/]`、`a[/b]`，在代码、正则、报错串中极常见）会触发 `MarkupError`，使整个 TUI 崩溃退出。
+- **准则**：凡展示原始文本的 `Static` 子类、`add_user`/`add_system` 工厂与 `notify()` 一律显式 `markup=False`；只有刻意渲染 Markdown 的 `Markdown` widget 保留解析。配含 `[/]` 与 `[red]raw[/]` 的 prompt/thinking/tool-args 回归测试，断言文本逐字保留且应用不退出。
+- **参考**：`src/lingagent/tui/widgets.py`、`src/lingagent/tui/app.py`、`tests/test_tui.py` / Stage 4 Wave 2 TUI PR 1

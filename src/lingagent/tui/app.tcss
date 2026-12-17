@@ -1,0 +1,56 @@
+Screen {
+    layout: vertical;
+}
+
+#header {
+    height: 1;
+    background: $panel;
+    color: $text;
+    text-style: bold;
+}
+
+#transcript {
+    height: 1fr;
+    padding: 0 1;
+}
+
+#footer {
+    height: 1;
+    background: $panel;
+    color: $text-muted;
+}
+
+#footer.warning {
+    color: $warning;
+    text-style: bold;
+}
+
+#composer {
+    height: auto;
+    max-height: 8;
+    border-top: solid $panel;
+}
+
+.user-line {
+    color: $accent;
+    text-style: bold;
+    margin-top: 1;
+}
+
+.system-line {
+    color: $text-muted;
+}
+
+.error-line {
+    color: $error;
+}
+
+.thinking-block {
+    color: $text-muted;
+    text-style: italic;
+}
+
+.tool-card {
+    color: $secondary;
+    margin-left: 2;
+}
