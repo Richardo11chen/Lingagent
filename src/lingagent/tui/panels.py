@@ -42,7 +42,8 @@ class BtwDrawer(Vertical):
         if statuses:
             statuses[0].update(
                 f"{state} · questions {questions} · snapshot {snapshot_length} msgs · "
-                f"in {usage.prompt_tokens} / out {usage.completion_tokens}"
+                f"in {usage.prompt_tokens} / out {usage.completion_tokens} / "
+                f"cached {usage.cached_tokens}"
             )
 
     def focus_input(self) -> None:

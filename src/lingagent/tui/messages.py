@@ -59,37 +59,51 @@ class BtwSubmitted(Message):
 
 
 class BtwEventMessage(Message):
-    """One AgentEvent from the isolated /btw agent, routed to the drawer only."""
+    """One AgentEvent from the isolated /btw agent, routed to the drawer only.
 
-    def __init__(self, event: AgentEvent) -> None:
+    `generation` identifies the drawer open-cycle that produced it; late messages
+    from a closed/replaced session must not touch the current drawer's state.
+    """
+
+    def __init__(self, event: AgentEvent, generation: int) -> None:
         self.event = event
+        self.generation = generation
         super().__init__()
 
 
 class BtwOpened(Message):
     """open_btw worker succeeded; carries the isolated side session."""
 
-    def __init__(self, session: BtwSession) -> None:
+    def __init__(self, session: BtwSession, generation: int) -> None:
         self.session = session
+        self.generation = generation
         super().__init__()
 
 
 class BtwOpenFailed(Message):
     """open_btw worker failed (e.g. corrupt transcript); the drawer must close."""
 
-    def __init__(self, error: BaseException) -> None:
+    def __init__(self, error: BaseException, generation: int) -> None:
         self.error = error
+        self.generation = generation
         super().__init__()
 
 
 class BtwAskFinished(Message):
     """Side-question worker outcome: a result, or an exception escaped as text."""
 
-    def __init__(self, result: AgentRunResult | None, error: BaseException | None = None) -> None:
+    def __init__(
+        self, result: AgentRunResult | None, generation: int, error: BaseException | None = None
+    ) -> None:
         self.result = result
+        self.generation = generation
         self.error = error
         super().__init__()
 
 
 class BtwClosed(Message):
     """Closer worker finished: the session was closed after the ask worker exited."""
+
+    def __init__(self, generation: int) -> None:
+        self.generation = generation
+        super().__init__()

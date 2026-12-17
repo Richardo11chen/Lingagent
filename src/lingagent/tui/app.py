@@ -59,11 +59,19 @@ from lingagent.tui.widgets import (
 _FLUSH_INTERVAL_S = 0.04
 _CTRL_C_DOUBLE_PRESS_S = 2.0
 _HISTORY_CAP = 100
+_BTW_CLOSE_TIMEOUT_PAD_S = 5.0
 
 _HELP_TEXT = (
     "Commands: /status /compact [focus] /clone [target_dir] /fork [idx] [target_dir] "
     "/rewind [id] [--chat|--code] /btw [question] /back /help /exit /quit\n"
     "Keys: Enter send · Ctrl+J newline · Esc interrupt · Ctrl+B btw · Ctrl+T thinking · Ctrl+Q quit"
+)
+
+_BTW_HELP_TEXT = (
+    "Btw commands:\n"
+    "  /status                    Show side-session usage and snapshot size\n"
+    "  /back                      Return to main session (also /done, /exit, /quit)\n"
+    "  /help                      Show this help"
 )
 
 
@@ -149,6 +157,10 @@ class LingAgentTUIApp(App):
         self._btw_ask_done: threading.Event | None = None
         self._btw_pending_question: str | None = None
         self._btw_closing = False
+        # Open-cycle counter: every worker message carries the generation it was
+        # scheduled with, so late messages from a closed/replaced session cannot
+        # mutate the current drawer's state (busy flag, cancel event, transcript).
+        self._btw_generation = 0
         self._btw_turn = 0
         self._btw_turn_md: AssistantMarkdown | None = None
         self._btw_turn_think: ThinkingBlock | None = None
@@ -484,8 +496,19 @@ class LingAgentTUIApp(App):
         if isinstance(focused, TextArea) and focused.selected_text:
             self.copy_to_clipboard(focused.selected_text)
             return
-        if self._main_busy:
-            self.action_interrupt()
+        if self._btw_drawer() is not None:
+            # Drawer context mirrors the tri-state on the side session: cancel
+            # the side answer when busy, otherwise fall through to double-press
+            # quit (2026-12-17 ruling; Esc alone owns drawer close/cancel too).
+            if self._btw_busy:
+                if self._btw_cancel is not None:
+                    self._btw_cancel.set()
+                return
+        elif self._main_busy:
+            if self._main_cancel is not None:
+                self._main_cancel.set()
+                self._badge = "CANCELLING"
+                self._refresh_header()
             return
         now = time.monotonic()
         if self._last_ctrl_c and now - self._last_ctrl_c <= _CTRL_C_DOUBLE_PRESS_S:
@@ -770,6 +793,7 @@ class LingAgentTUIApp(App):
                 self._submit_btw_question(question)
             return
         self._btw_closing = False
+        self._btw_generation += 1
         self._btw_pending_question = question
         await self.mount(BtwDrawer(id="btw-drawer"))
         self.query_one(BtwDrawer).focus_input()
@@ -777,7 +801,7 @@ class LingAgentTUIApp(App):
         done = threading.Event()
         with self._worker_lock:
             self._worker_events.add(done)
-        self._open_btw_worker(done)
+        self._open_btw_worker(done, self._btw_generation)
 
     def _submit_btw_question(self, question: str) -> None:
         if self._btw_session is None:
@@ -811,20 +835,21 @@ class LingAgentTUIApp(App):
         with self._worker_lock:
             self._worker_events.add(done)
         self._btw_ask_done = done
-        self._btw_ask_worker(session, question, self._btw_cancel, done)
-
-    def _post_btw_event(self, event: AgentEvent) -> None:
-        # Called from the side-session worker thread; post_message is the one
-        # thread-safe UI entry. Separate channel from the main EventMessage.
-        self.post_message(BtwEventMessage(event))
+        self._btw_ask_worker(session, question, self._btw_cancel, done, self._btw_generation)
 
     @work(thread=True)
-    def _open_btw_worker(self, done: threading.Event) -> None:
+    def _open_btw_worker(self, done: threading.Event, generation: int) -> None:
+        def on_event(event: AgentEvent) -> None:
+            # Called from the side-session worker thread; post_message is the one
+            # thread-safe UI entry. The generation is captured at schedule time,
+            # not read live: a replaced drawer must not adopt this session's events.
+            self.post_message(BtwEventMessage(event, generation))
+
         try:
-            session = self.runtime.open_btw(on_event=self._post_btw_event)
-            self.post_message(BtwOpened(session))
+            session = self.runtime.open_btw(on_event=on_event)
+            self.post_message(BtwOpened(session, generation))
         except Exception as exc:
-            self.post_message(BtwOpenFailed(exc))
+            self.post_message(BtwOpenFailed(exc, generation))
         finally:
             done.set()
             with self._worker_lock:
@@ -837,12 +862,13 @@ class LingAgentTUIApp(App):
         question: str,
         cancel: threading.Event,
         done: threading.Event,
+        generation: int,
     ) -> None:
         try:
             result = session.ask(question, cancel=cancel)
-            self.post_message(BtwAskFinished(result))
+            self.post_message(BtwAskFinished(result, generation))
         except Exception as exc:
-            self.post_message(BtwAskFinished(None, exc))
+            self.post_message(BtwAskFinished(None, generation, exc))
         finally:
             done.set()
             with self._worker_lock:
@@ -850,26 +876,37 @@ class LingAgentTUIApp(App):
 
     @work(thread=True)
     def _btw_close_worker(
-        self, session: BtwSession, ask_done: threading.Event | None, done: threading.Event
+        self,
+        session: BtwSession,
+        ask_done: threading.Event | None,
+        done: threading.Event,
+        generation: int,
     ) -> None:
         try:
             try:
                 # Wait for the ask worker BEFORE closing the session's temp dir;
                 # bounded so a stuck provider call cannot hang cleanup forever.
-                if ask_done is not None and not ask_done.wait(self.config.timeout_s + 5.0):
+                if ask_done is not None and not ask_done.wait(
+                    self.config.timeout_s + _BTW_CLOSE_TIMEOUT_PAD_S
+                ):
                     sys.stderr.write(
                         "[tui] warning: /btw worker did not finish before close; continuing.\n"
                     )
                 session.close()
             except Exception as exc:
                 sys.stderr.write(f"[tui] warning: /btw cleanup failed: {exc}\n")
-            self.post_message(BtwClosed())
+            self.post_message(BtwClosed(generation))
         finally:
             done.set()
             with self._worker_lock:
                 self._worker_events.discard(done)
 
     def on_btw_opened(self, message: BtwOpened) -> None:
+        if message.generation != self._btw_generation:
+            # A replaced open-cycle: this session was never adopted (or already
+            # closed); release its temp dir and leave the current drawer alone.
+            message.session.close()
+            return
         if self._shutting_down:
             message.session.close()
             return
@@ -897,6 +934,8 @@ class LingAgentTUIApp(App):
             self._start_btw_ask(question)
 
     async def on_btw_open_failed(self, message: BtwOpenFailed) -> None:
+        if message.generation != self._btw_generation:
+            return  # stale failure from a replaced open-cycle
         if self._shutting_down:
             return
         self.query_one(TranscriptView).add_system(
@@ -905,6 +944,10 @@ class LingAgentTUIApp(App):
         await self._remove_btw_drawer()
 
     def on_btw_ask_finished(self, message: BtwAskFinished) -> None:
+        if message.generation != self._btw_generation:
+            # Late outcome from a closed/replaced session: its closer worker owns
+            # the cancel/wait/close sequence; never touch the current state.
+            return
         if self._shutting_down:
             return
         self._btw_busy = False
@@ -932,10 +975,45 @@ class LingAgentTUIApp(App):
     def on_btw_submitted(self, message: BtwSubmitted) -> None:
         if self._shutting_down:
             return
-        self._submit_btw_question(message.text)
+        text = message.text
+        if text.startswith("/"):
+            # Slash input in the drawer is a local command, never a model
+            # question (parity with the CLI btw> sub-REPL).
+            self._handle_btw_command(text)
+            return
+        self._submit_btw_question(text)
+
+    def _handle_btw_command(self, text: str) -> None:
+        drawer = self._btw_drawer()
+        if drawer is None:
+            return
+        cmd = text.split(None, 1)[0].lower()
+        if cmd in ("/back", "/done", "/exit", "/quit"):
+            # These return to the main session (close the drawer), not quit the app.
+            self.call_later(self._close_btw)
+            return
+        views = drawer.query(TranscriptView)
+        if not views:
+            return
+        view = views.first()
+        if cmd == "/help":
+            view.add_system(_BTW_HELP_TEXT)
+        elif cmd == "/status":
+            session = self._btw_session
+            if session is not None:
+                usage = session.total_usage
+                view.add_system(
+                    f"btw questions={session.question_count} | "
+                    f"snapshot_messages={session.snapshot_length} | "
+                    f"in {usage.prompt_tokens} / out {usage.completion_tokens} / "
+                    f"cached {usage.cached_tokens}"
+                )
+        else:
+            view.add_system(f"Unknown btw command: {cmd}. Type /help or /back.", error=True)
 
     def on_btw_closed(self, message: BtwClosed) -> None:
-        self._btw_closing = False
+        if message.generation == self._btw_generation:
+            self._btw_closing = False
 
     async def on_button_pressed(self, message: Button.Pressed) -> None:
         if message.button.id == "btw-close":
@@ -965,7 +1043,7 @@ class LingAgentTUIApp(App):
         done = threading.Event()
         with self._worker_lock:
             self._worker_events.add(done)
-        self._btw_close_worker(session, ask_done, done)
+        self._btw_close_worker(session, ask_done, done, self._btw_generation)
 
     async def _remove_btw_drawer(self) -> None:
         drawer = self._btw_drawer()
@@ -998,6 +1076,8 @@ class LingAgentTUIApp(App):
         )
 
     async def on_btw_event_message(self, message: BtwEventMessage) -> None:
+        if message.generation != self._btw_generation:
+            return  # stale event from a closed/replaced session
         if self._shutting_down:
             return
         drawer = self._btw_drawer()
@@ -1010,7 +1090,9 @@ class LingAgentTUIApp(App):
         if not views:
             return  # drawer mid-removal: queued events must not touch pruned children
         view = views.first()
-        if kind == "turn_start":
+        if kind == "run_start":
+            self._refresh_btw_status()
+        elif kind == "turn_start":
             await self._flush_buffers(force=True)
             self._btw_turn = event.turn if event.turn is not None else self._btw_turn + 1
             self._btw_turn_md = None
