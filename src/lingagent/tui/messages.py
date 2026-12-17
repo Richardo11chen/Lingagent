@@ -2,10 +2,15 @@
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 from textual.message import Message
 
 from lingagent.core.types import AgentEvent, AgentRunResult
 from lingagent.runtime import BtwSession
+
+if TYPE_CHECKING:
+    from lingagent.tui.panels import BtwDrawer
 
 
 class EventMessage(Message):
@@ -51,10 +56,15 @@ class Submitted(Message):
 
 
 class BtwSubmitted(Message):
-    """Drawer composer submit: a side question, never a main-session prompt."""
+    """Drawer composer submit: a side question, never a main-session prompt.
 
-    def __init__(self, text: str) -> None:
+    Carries the originating drawer so the app can drop submits queued by a
+    removed/replaced drawer (identity check against the currently mounted one).
+    """
+
+    def __init__(self, text: str, drawer: BtwDrawer | None) -> None:
         self.text = text
+        self.drawer = drawer
         super().__init__()
 
 

@@ -20,7 +20,10 @@ class BtwComposer(Composer):
             return
         self._history.append(text)
         self._hist_idx = len(self._history)
-        self.post_message(BtwSubmitted(text))
+        # Carry the owning drawer: a submit queued across drawer removal/rebuild
+        # must not act on the new cycle (the app checks drawer identity).
+        drawer = next((a for a in self.ancestors if isinstance(a, BtwDrawer)), None)
+        self.post_message(BtwSubmitted(text, drawer))
         self.clear()
 
 

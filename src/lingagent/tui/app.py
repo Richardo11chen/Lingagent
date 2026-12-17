@@ -901,25 +901,33 @@ class LingAgentTUIApp(App):
             with self._worker_lock:
                 self._worker_events.discard(done)
 
+    def _close_stale_session(self, session: BtwSession) -> None:
+        # Release a session that was never adopted (or already closed). Wrapped
+        # like the closer worker's cleanup: a temp-dir failure must not be fatal.
+        try:
+            session.close()
+        except Exception as exc:
+            sys.stderr.write(f"[tui] warning: /btw cleanup failed: {exc}\n")
+
     def on_btw_opened(self, message: BtwOpened) -> None:
         if message.generation != self._btw_generation:
             # A replaced open-cycle: this session was never adopted (or already
             # closed); release its temp dir and leave the current drawer alone.
-            message.session.close()
+            self._close_stale_session(message.session)
             return
         if self._shutting_down:
-            message.session.close()
+            self._close_stale_session(message.session)
             return
         drawer = self._btw_drawer()
         if drawer is None or self._btw_closing:
             # The drawer was closed while open_btw was in flight; no ask worker
             # exists yet, so closing here is safe and immediate.
-            message.session.close()
+            self._close_stale_session(message.session)
             return
         views = drawer.query(TranscriptView)
         if not views:
             # Drawer mid-removal: nothing to render into; release the session.
-            message.session.close()
+            self._close_stale_session(message.session)
             return
         self._btw_session = message.session
         view = views.first()
@@ -975,6 +983,8 @@ class LingAgentTUIApp(App):
     def on_btw_submitted(self, message: BtwSubmitted) -> None:
         if self._shutting_down:
             return
+        if message.drawer is None or message.drawer is not self._btw_drawer():
+            return  # submit queued by a removed/replaced drawer: never act on the new cycle
         text = message.text
         if text.startswith("/"):
             # Slash input in the drawer is a local command, never a model
@@ -1008,6 +1018,8 @@ class LingAgentTUIApp(App):
                     f"in {usage.prompt_tokens} / out {usage.completion_tokens} / "
                     f"cached {usage.cached_tokens}"
                 )
+            else:
+                view.add_system("btw session is still opening…")
         else:
             view.add_system(f"Unknown btw command: {cmd}. Type /help or /back.", error=True)
 

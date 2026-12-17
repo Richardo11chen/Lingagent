@@ -3195,7 +3195,12 @@ def test_btw_status_exact_values(tmp_path: Path) -> None:
         if isinstance(last_user, str) and last_user.startswith("BTW"):
             return _ok(
                 {"role": "assistant", "content": "btw-answer"},
-                {"prompt_tokens": 7, "completion_tokens": 3, "total_tokens": 10},
+                {
+                    "prompt_tokens": 7,
+                    "completion_tokens": 3,
+                    "total_tokens": 10,
+                    "prompt_tokens_details": {"cached_tokens": 2},
+                },
             )
         return _ok(
             {"role": "assistant", "content": "main-answer"},
@@ -3220,6 +3225,311 @@ def test_btw_status_exact_values(tmp_path: Path) -> None:
                 # questions counted, usage read from the side session snapshot.
                 assert "questions 1" in status
                 assert "snapshot 2 msgs" in status
-                assert "in 7 / out 3 / cached 0" in status
+                assert "in 7 / out 3 / cached 2" in status
 
     asyncio.run(scenario())
+
+
+def test_btw_close_while_open_in_flight_releases_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg, home, _work = _make_config(tmp_path)
+    open_gate = threading.Event()
+    sessions: list[Any] = []
+
+    async def scenario() -> None:
+        with _Harness(cfg, home, _btw_routing_handler()) as h:
+            orig = h.runtime.open_btw
+
+            def slow_open(**kwargs: Any) -> Any:
+                open_gate.wait(timeout=30)
+                session = orig(**kwargs)
+                sessions.append(session)
+                return session
+
+            monkeypatch.setattr(h.runtime, "open_btw", slow_open)
+            async with h.app.run_test(size=(120, 40)) as pilot:
+                await pilot.pause()
+                composer = h.app.query_one("#composer", Composer)
+                composer.load_text("/btw")
+                await pilot.press("enter")
+                await pilot.pause()
+                assert h.app._btw_session is None
+                composer.focus()
+                await pilot.pause()
+                composer.load_text("/back")
+                await pilot.press("enter")
+                await _wait_drawer_gone(pilot, h.app)
+                # No reopen: the late same-generation BtwOpened must still release
+                # the session (drawer-gone branch), not leak its temp dir.
+                open_gate.set()
+                deadline = time.monotonic() + 10
+                while time.monotonic() < deadline:
+                    await pilot.pause()
+                    if sessions and sessions[0].is_closed:
+                        break
+                    await asyncio.sleep(0.02)
+                assert sessions and sessions[0].is_closed
+                assert h.app._btw_session is None
+                assert not h.app.query(BtwDrawer)
+                await h.app.workers.wait_for_complete()
+
+    asyncio.run(scenario())
+
+
+def test_btw_stale_open_failed_does_not_touch_new_drawer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg, home, _work = _make_config(tmp_path)
+    open_gate = threading.Event()
+    calls: list[int] = []
+
+    async def scenario() -> None:
+        with _Harness(cfg, home, _btw_routing_handler()) as h:
+            orig = h.runtime.open_btw
+
+            def flaky_open(**kwargs: Any) -> Any:
+                idx = len(calls)
+                calls.append(idx)
+                if idx == 0:
+                    open_gate.wait(timeout=30)
+                    raise ValueError("corrupt snapshot")
+                return orig(**kwargs)
+
+            monkeypatch.setattr(h.runtime, "open_btw", flaky_open)
+            async with h.app.run_test(size=(120, 40)) as pilot:
+                await pilot.pause()
+                composer = h.app.query_one("#composer", Composer)
+                composer.load_text("/btw")
+                await pilot.press("enter")
+                await pilot.pause()
+                composer.focus()
+                await pilot.pause()
+                composer.load_text("/back")
+                await pilot.press("enter")
+                await _wait_drawer_gone(pilot, h.app)
+                composer.load_text("/btw")
+                await pilot.press("enter")
+                await _wait_btw_idle(pilot, h.app)
+                session_b = h.app._btw_session
+                assert session_b is not None
+                open_gate.set()  # the OLD open now fails; its message is stale
+                await h.app.workers.wait_for_complete()
+                await pilot.pause()
+                # The stale failure must not remove the new drawer or log an error.
+                assert h.app.query_one(BtwDrawer) is not None
+                assert h.app._btw_session is session_b
+                assert not any(
+                    "[btw error]" in t for t in _system_texts(h.app.query_one(TranscriptView))
+                )
+
+    asyncio.run(scenario())
+
+
+def test_btw_ctrl_c_idle_double_press_quits(tmp_path: Path) -> None:
+    cfg, home, _work = _make_config(tmp_path)
+
+    async def scenario() -> None:
+        with _Harness(cfg, home, _btw_routing_handler()) as h:
+            async with h.app.run_test(size=(120, 40)) as pilot:
+                await pilot.pause()
+                h.app.query_one(Composer).load_text("/btw")
+                await pilot.press("enter")
+                await _wait_btw_idle(pilot, h.app)
+                # Drawer idle: Ctrl+C falls through to the double-press quit.
+                await pilot.press("ctrl+c")
+                await pilot.pause()
+                assert h.app.return_code is None
+                await pilot.press("ctrl+c")
+                deadline = time.monotonic() + 10
+                while time.monotonic() < deadline:
+                    await pilot.pause()
+                    if h.app.return_code is not None:
+                        break
+                    await asyncio.sleep(0.02)
+                assert h.app.return_code == 0
+
+    asyncio.run(scenario())
+
+
+def test_btw_ctrl_c_copies_drawer_selection(tmp_path: Path) -> None:
+    cfg, home, _work = _make_config(tmp_path)
+
+    async def scenario() -> None:
+        with _Harness(cfg, home, _btw_routing_handler()) as h:
+            async with h.app.run_test(size=(120, 40)) as pilot:
+                await pilot.pause()
+                h.app.query_one(Composer).load_text("/btw")
+                await pilot.press("enter")
+                await _wait_btw_idle(pilot, h.app)
+                bc = h.app.query_one(BtwDrawer).query_one(BtwComposer)
+                bc.load_text("side text")
+                bc.select_all()
+                await pilot.pause()
+                await pilot.press("ctrl+c")
+                await pilot.pause()
+                assert h.app.clipboard == "side text"
+                assert h.app.query(BtwDrawer)  # copy does not close or cancel
+
+    asyncio.run(scenario())
+
+
+def test_btw_command_variants(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    cfg, home, _work = _make_config(tmp_path)
+    requests: list[str] = []
+    open_gate = threading.Event()
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        requests.append(req.url.path)
+        return _ok({"role": "assistant", "content": "ok"})
+
+    async def scenario() -> None:
+        with _Harness(cfg, home, handler) as h:
+            async with h.app.run_test(size=(120, 40)) as pilot:
+                await pilot.pause()
+                composer = h.app.query_one("#composer", Composer)
+                # /done, /quit and case-insensitive /BACK all close the drawer.
+                for cmd in ("/done", "/quit", "/BACK"):
+                    composer.focus()
+                    await pilot.pause()
+                    composer.load_text("/btw")
+                    await pilot.press("enter")
+                    await _wait_btw_idle(pilot, h.app)
+                    h.app.query_one(BtwDrawer).query_one(BtwComposer).load_text(cmd)
+                    await pilot.press("enter")
+                    await _wait_drawer_gone(pilot, h.app)
+                assert not requests
+                # /btw with no argument while open just focuses the drawer input.
+                composer.load_text("/btw")
+                await pilot.press("enter")
+                await _wait_btw_idle(pilot, h.app)
+                session = h.app._btw_session
+                composer.focus()
+                await pilot.pause()
+                composer.load_text("/btw")
+                await pilot.press("enter")
+                await pilot.pause()
+                assert isinstance(h.app.focused, BtwComposer)
+                assert h.app._btw_session is session
+                assert not requests
+                # /status while the session is still opening gives a hint.
+                composer.focus()
+                await pilot.pause()
+                composer.load_text("/back")
+                await pilot.press("enter")
+                await _wait_drawer_gone(pilot, h.app)
+                orig = h.runtime.open_btw
+
+                def slow_open(**kwargs: Any) -> Any:
+                    open_gate.wait(timeout=30)
+                    return orig(**kwargs)
+
+                monkeypatch.setattr(h.runtime, "open_btw", slow_open)
+                composer.load_text("/btw")
+                await pilot.press("enter")
+                await pilot.pause()
+                assert h.app._btw_session is None
+                h.app.query_one(BtwDrawer).query_one(BtwComposer).load_text("/status")
+                await pilot.press("enter")
+                await pilot.pause()
+                view = h.app.query_one(BtwDrawer).query_one(TranscriptView)
+                assert any("btw session is still opening…" in t for t in _system_texts(view))
+                open_gate.set()
+                await h.app.workers.wait_for_complete()
+
+    asyncio.run(scenario())
+
+
+def test_btw_stale_submit_does_not_act_on_new_drawer(tmp_path: Path) -> None:
+    from lingagent.tui.messages import BtwSubmitted
+
+    cfg, home, _work = _make_config(tmp_path)
+
+    async def scenario() -> None:
+        with _Harness(cfg, home, _btw_routing_handler()) as h:
+            async with h.app.run_test(size=(120, 40)) as pilot:
+                await pilot.pause()
+                composer = h.app.query_one("#composer", Composer)
+                composer.load_text("/btw")
+                await pilot.press("enter")
+                await _wait_btw_idle(pilot, h.app)
+                old_drawer = h.app.query_one(BtwDrawer)
+                composer.focus()
+                await pilot.pause()
+                composer.load_text("/back")
+                await pilot.press("enter")
+                await _wait_drawer_gone(pilot, h.app)
+                composer.load_text("/btw")
+                await pilot.press("enter")
+                await _wait_btw_idle(pilot, h.app)
+                new_drawer = h.app.query_one(BtwDrawer)
+                assert new_drawer is not old_drawer
+                session = h.app._btw_session
+                # A submit queued by the OLD drawer arrives after the rebuild:
+                # neither a question nor a /back may act on the new cycle.
+                h.app.post_message(BtwSubmitted("BTW stale question", old_drawer))
+                h.app.post_message(BtwSubmitted("/back", old_drawer))
+                await pilot.pause()
+                await h.app.workers.wait_for_complete()
+                await pilot.pause()
+                assert h.app.query_one(BtwDrawer) is new_drawer  # /back discarded
+                assert h.app._btw_session is session
+                assert session is not None and session.question_count == 0
+                assert h.app._btw_pending_question is None
+                assert not list(new_drawer.query(AssistantMarkdown))
+
+    asyncio.run(scenario())
+
+
+def test_run_tui_app_fatal_path_closes_btw(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from lingagent.tui import run_tui
+
+    cfg, home, _work = _make_config(tmp_path)
+    captured: dict[str, Any] = {}
+    holder: dict[str, Any] = {}
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        cancel = holder.get("cancel")
+        if cancel is not None:
+            cancel.wait(timeout=30)
+        return _ok({"role": "assistant", "content": "ok"})
+
+    def fake_run(self: LingAgentTUIApp) -> None:
+        # Mimic a fatal exit with a blocked side ask. A plain thread registers the
+        # same completion-event contract as _btw_ask_worker, so run_tui_app's
+        # finally (_shutdown_workers_sync) is the only cancel/wait/close point.
+        captured["provider"] = self.runtime._provider
+        captured["app"] = self
+        session = self.runtime.open_btw()
+        captured["session"] = session
+        self._btw_session = session
+        self._btw_cancel = threading.Event()
+        holder["cancel"] = self._btw_cancel
+        done = threading.Event()
+        captured["done"] = done
+        with self._worker_lock:
+            self._worker_events.add(done)
+
+        def work() -> None:
+            try:
+                session.ask("BTW slow", cancel=self._btw_cancel)
+            finally:
+                done.set()
+                with self._worker_lock:
+                    self._worker_events.discard(done)
+
+        threading.Thread(target=work, daemon=True).start()
+        time.sleep(0.1)
+
+    monkeypatch.setattr(LingAgentTUIApp, "run", fake_run)
+    run_tui(
+        cfg,
+        env={"OPENAI_API_KEY": "sk-test"},
+        home=home,
+        provider_registry=_registry(handler),
+        shell_backend_factory=_StubBackend,
+    )
+    assert captured["done"].is_set()
+    assert captured["session"].is_closed
+    assert captured["provider"]._client.is_closed
+    assert not captured["app"]._worker_events
