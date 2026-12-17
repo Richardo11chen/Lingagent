@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from datetime import UTC, datetime
 import os
 from pathlib import Path
@@ -238,25 +238,10 @@ def load_config(
         resume=ns.resume,
         trace_dir=ns.trace_dir,
     )
+    # Forward every RuntimeConfig field so newly added fields (e.g.
+    # redact_env_keys) can never be silently reset to their defaults here.
     return CLIConfig(
-        profile=rt_cfg.profile,
-        provider=rt_cfg.provider,
-        model=rt_cfg.model,
-        base_url=rt_cfg.base_url,
-        api_key_env=rt_cfg.api_key_env,
-        vendor=rt_cfg.vendor,
-        timeout_s=rt_cfg.timeout_s,
-        max_turns=rt_cfg.max_turns,
-        context_window=rt_cfg.context_window,
-        tool_output_max_chars=rt_cfg.tool_output_max_chars,
-        bash_max_timeout_s=rt_cfg.bash_max_timeout_s,
-        allow_outside_workdir=rt_cfg.allow_outside_workdir,
-        workdir=rt_cfg.workdir,
-        session_dir=rt_cfg.session_dir,
-        resume=rt_cfg.resume,
-        trace_dir=rt_cfg.trace_dir,
-        stream=rt_cfg.stream,
-        context_strategy=rt_cfg.context_strategy,
+        **{f.name: getattr(rt_cfg, f.name) for f in fields(RuntimeConfig)},
         prompt=prompt,
         show_thinking=bool(ns.show_thinking),
     )
