@@ -335,8 +335,15 @@
 
 - **场景**：在自定义 `TextArea` 子类（Composer）上把 `Enter` 绑为提交、`Ctrl+J`/`Shift+Enter` 绑为换行，期望覆盖输入框默认的“Enter 插换行”行为。
 - **原因**：Textual 的非 priority 绑定只在按键事件冒泡到 `App._on_key` 后才查询，而聚焦的 `TextArea._on_key` 会先把 `enter` 当作换行插入并消费事件，自定义绑定永远不触发；`App` 默认的 `ctrl+c` 同理会被 `TextArea` 的 copy 绑定遮蔽。
-- **准则**：覆盖输入框默认按键的自定义绑定（提交、换行、以及 App 级的 Ctrl+C 三态接管）必须设 `priority=True`，使其在事件转发给聚焦 widget 之前查询；并配无头 `pilot.press` 测试断言按键确实触发了自定义动作而非默认行为。
+- **准则**：覆盖输入框默认按键的自定义绑定（提交、换行、以及 App 级的 Ctrl+C 三态接管）必须设 `priority=True`，使其在事件转发给聚焦 widget 之前查询；并配无头 `pilot.press` 测试断言按键确实触发了自定义动作而非默认行为。**作用域限定**：priority 只应放在拥有该键语义的 widget 上（如 Composer 的 enter）；整屏级 priority 键会越权，见下条。
 - **参考**：`src/lingagent/tui/widgets.py`、`src/lingagent/tui/app.py`、`tests/test_tui.py` / Stage 4 Wave 2 TUI PR 1
+
+### [Stage 4 · Wave 2 · tui/panels.py] 整屏级 priority enter 会越权覆盖子控件原生键语义并引发跨泵乱序，模态确认应走原生事件
+
+- **场景**：模态屏（ModalScreen）为防止聚焦的 OptionList 吞掉 enter，在屏级绑 `Binding("enter", "confirm", priority=True)`，期望"回车确认高亮项"。
+- **原因**：priority 绑定在 App 泵按「App→模态→焦点控件」抢先消费，作用域是整屏而非单个控件：①焦点在 Cancel 按钮上按 Enter 也执行确认（压过 Button 自己的 enter→press）；②RadioSet 的 enter/space 原生 toggle 被截胡，键盘高亮与实际提交值不一致；③同一终端读取批次的快速按键中，导航/字符键前转给 OptionList/Input 自己的泵后 App 不等待其处理，紧接着在 App 泵消费 priority Enter——down+enter 选中旧项、Input 刚输入的字符丢失。
+- **准则**：模态/复合界面不要用整屏级 priority 键表达"确认"；改走原生事件语义——`OptionList.OptionSelected`（列表回车=选中即确认）、`Input.Submitted`（输入框回车）、`Button.Pressed`（各按钮自己的 enter/点击），RadioSet 保留原生 enter/space toggle。此类事件天然在控件泵内按序处理，跨泵乱序随之消失。配测试：Tab/焦点到 Cancel 后 Enter 必须取消、键盘选 radio 后确认值一致、同批 down+enter 与快速字符+enter 的结果正确。
+- **参考**：`src/lingagent/tui/panels.py`、`tests/test_tui.py` / Stage 4 Wave 2 TUI PR 2
 
 ### [Stage 4 · Wave 2 · tui/app.py] Textual thread worker 的退出清理须用完成事件而非 join 线程，且取消信号要在 `_shutdown` 内置位
 
@@ -352,12 +359,12 @@
 - **准则**：DOM 访问前检查 `_exit`/`_closing`/`_pruning` 三标志（统一为 `_shutting_down` 属性）提前返回；周期回调用防御性 `query`（空即跳过）而非 `query_one`；跟滚等延迟滚动合并为每刷新一次并以位置 mark 中止守卫，规避异步 reactive watch 的 stale 标志竞态。
 - **参考**：`src/lingagent/tui/app.py`、`src/lingagent/tui/widgets.py`、`tests/test_tui.py` / Stage 4 Wave 2 TUI PR 1
 
-### [Stage 4 · Wave 2 · tui/widgets.py & tui/app.py] Textual 展示不可控文本须关闭 Rich markup，否则吞字或致命崩溃
+### [Stage 4 · Wave 2 · tui/widgets.py & tui/app.py & tui/panels.py] Textual 展示不可控文本须关闭 Rich markup，否则吞字或致命崩溃
 
-- **场景**：TUI 用 `Static` 子类与 `notify()` 展示用户输入、模型 thinking、工具参数 JSON、文件路径、异常信息、检查点 label、workdir 等不可控文本。
-- **原因**：`Static.__init__` 与 `App.notify` 默认 `markup=True`。文本中出现的 `[red]`/`[bold]` 等会被当作 Rich 标记静默吞掉并错色；一旦出现不匹配的闭合方括号（如 `[/]`、`a[/b]`，在代码、正则、报错串中极常见）会触发 `MarkupError`，使整个 TUI 崩溃退出。
-- **准则**：凡展示原始文本的 `Static` 子类、`add_user`/`add_system` 工厂与 `notify()` 一律显式 `markup=False`；只有刻意渲染 Markdown 的 `Markdown` widget 保留解析。配含 `[/]` 与 `[red]raw[/]` 的 prompt/thinking/tool-args 回归测试，断言文本逐字保留且应用不退出。
-- **参考**：`src/lingagent/tui/widgets.py`、`src/lingagent/tui/app.py`、`tests/test_tui.py` / Stage 4 Wave 2 TUI PR 1
+- **场景**：TUI 用 `Static` 子类、`notify()` 与 `OptionList` 展示用户输入、模型 thinking、工具参数 JSON、文件路径、异常信息、检查点 label、workdir、转录摘要等不可控文本。
+- **原因**：`Static.__init__`、`App.notify` 与 `OptionList` 均默认 `markup=True`。文本中出现的 `[red]`/`[bold]` 等会被当作 Rich 标记静默吞掉并错色；一旦出现不匹配的闭合方括号（如 `[/]`、`a[/b]`，在代码、正则、报错串中极常见）会触发 `MarkupError`，使整个 TUI 崩溃退出（OptionList 在渲染取高时即崩，打开模态即致命）。
+- **准则**：凡展示原始文本的 `Static` 子类、`add_user`/`add_system` 工厂、`notify()` 与 `OptionList` 一律显式 `markup=False`；只有刻意渲染 Markdown 的 `Markdown` widget 保留解析。配含 `[/]` 与 `[red]raw[/]` 的 prompt/thinking/tool-args/检查点 label/转录摘要回归测试，**实际挂载渲染**（只比较 option.prompt 原始字符串测不出渲染崩溃），断言文本逐字保留且应用不退出。
+- **参考**：`src/lingagent/tui/widgets.py`、`src/lingagent/tui/app.py`、`src/lingagent/tui/panels.py`、`tests/test_tui.py` / Stage 4 Wave 2 TUI PR 1–2
 
 ### [Stage 4 · Wave 2 · runtime.py & tui/app.py] 跨接入层语义变更须 runtime 强制 + deprecated 字段过渡，UI 分歧立 issue 跟踪
 
