@@ -365,3 +365,10 @@
 - **原因**：接入层（cli/tui）直接引用公共 dataclass 字段并以断言固化旧行为；语义变更若只落在单一接入层，两端行为分叉；删除公共字段对并行分支属破坏性变更。
 - **准则**：新语义在 runtime 层强制（对所有接入层等效生效，如 `truncate_after` 截断未来记录）；公共字段保留为 deprecated 恒 `None` 过渡，UI 源码零改动，UX 对齐留给对应面板 PR 并在 spec 注记；还原 UI 测试时区分「源码还原」与「断言过期」——走真实 runtime 的旧断言仍会因新语义失效，须最小修正并注释原因；残留 UX 分歧必须立 issue 提醒并行开发者（如 TUI 无参仍列表、`/rewind list` 误报 Unknown checkpoint），不能只留在口头汇报。
 - **参考**：`src/lingagent/runtime.py`、`src/lingagent/tui/app.py`、`tests/test_tui.py` / PR #64、issue #55、issue #65
+
+### [Stage 4 · Wave 2 · tui/app.py] Textual 消息处理器的每个 await 挂起点都可能交错其他消息，状态作废须在 await 前、代际复核须在 await 后
+
+- **场景**：TUI 抽屉关闭流程 `await drawer.remove()` 挂起期间，消息泵继续投递排队的提交/快捷键消息；事件处理器内 `await` 强制 flush（可能等锁）或 `await Markdown.set_text()` 期间，抽屉可能已被关闭并重开。
+- **原因**：Textual 消息泵"串行处理"仅指同一时刻只有一个处理器在运行，**不代表 await 挂起期间没有其他消息被处理**——把"串行"误读为"await 期间不可重入"会漏掉两类竞态：①关闭流程在 await 之后才清空会话状态，挂起窗口内排队的提交会在垂死会话上启动新 worker（清理者不等它就删临时目录），或快速重开的新代际状态被恢复执行的旧关闭流程覆写；②事件处理器仅在入口校验代际，await 恢复后直接改写新代际的渲染状态。
+- **准则**：关闭/替换共享资源的异步流程，把快照、代际递增（作废旧代）、状态清空全部放在第一个 await **之前**同步完成，await 之后不再覆写任何运行态；事件处理器在**每个** await 之后复核代际/关闭标志/目标 widget 仍存在；入口守卫（如 closing 标志）覆盖所有能启动 worker 的路径。审查此类代码时逐个 await 挂起点按"可交错"走查；回归测试用 asyncio.Event 门控被包装的 remove/flush，在挂起窗口内注入消息确定性地复现竞态。
+- **参考**：`src/lingagent/tui/app.py`、`tests/test_tui.py` / Stage 4 Wave 2 TUI PR 2
