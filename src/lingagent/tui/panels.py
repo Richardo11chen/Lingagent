@@ -65,11 +65,12 @@ class BtwDrawer(Vertical):
 class RewindModal(ModalScreen[tuple[str, str] | None]):
     """Checkpoint picker: list plus Both/Chat only/Code only; dismisses (id, mode)."""
 
-    BINDINGS = [
-        Binding("escape", "cancel", show=False),
-        # priority: the focused OptionList consumes enter as select otherwise.
-        Binding("enter", "confirm", show=False, priority=True),
-    ]
+    # No priority enter binding: it would override the Cancel button's own
+    # enter→press, intercept RadioSet toggles, and race widget pumps on fast
+    # key batches. Enter confirms via native OptionList.OptionSelected instead.
+    # The escape binding is shadowed by the App's priority delegation (same
+    # dismiss(None) effect); kept for standalone use of this screen.
+    BINDINGS = [Binding("escape", "cancel", show=False)]
 
     def __init__(self, records: list[CheckpointRecord]) -> None:
         super().__init__()
@@ -81,6 +82,7 @@ class RewindModal(ModalScreen[tuple[str, str] | None]):
             yield OptionList(
                 *[Option(self._record_line(rec), id=rec.id) for rec in self._records],
                 id="rewind-list",
+                markup=False,
             )
             with RadioSet(id="rewind-mode"):
                 yield RadioButton("Both", value=True, id="rewind-both")
@@ -92,7 +94,7 @@ class RewindModal(ModalScreen[tuple[str, str] | None]):
 
     @staticmethod
     def _record_line(rec: CheckpointRecord) -> str:
-        scope = "code+chat" if rec.workspace_tree else "chat-only"
+        scope = "code+chat" if rec.workspace_tree is not None else "chat-only"
         marker = " [pre-rewind]" if rec.is_pre_rewind else ""
         return (
             f"{rec.id} · {rec.created_at} · {scope} · {rec.message_count} msgs · "
@@ -121,18 +123,32 @@ class RewindModal(ModalScreen[tuple[str, str] | None]):
     def on_option_list_option_highlighted(self, event: OptionList.OptionHighlighted) -> None:
         self._sync_code_radio()
 
+    def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
+        # Native enter-on-list semantics: select confirms that exact record,
+        # immune to the cross-pump ordering races of a screen-wide priority key.
+        self._confirm_index(event.option_index)
+
     def action_cancel(self) -> None:
         self.dismiss(None)
 
     def action_confirm(self) -> None:
-        rec = self._selected_record()
-        if rec is None:
+        highlighted = self.query_one(OptionList).highlighted
+        if highlighted is not None:
+            self._confirm_index(highlighted)
+
+    def _confirm_index(self, idx: int) -> None:
+        if not (0 <= idx < len(self._records)):
             return
+        rec = self._records[idx]
         mode = "both"
         if self.query_one("#rewind-chat", RadioButton).value:
             mode = "chat"
         elif self.query_one("#rewind-code", RadioButton).value:
-            mode = "code"
+            # Hard clamp: the radio fallback is an async Changed message, so a
+            # same-tick confirm may still see code.value=True on a chat-only
+            # record. Never submit code without a snapshot.
+            if rec.workspace_tree is not None:
+                mode = "code"
         self.dismiss((rec.id, mode))
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
@@ -145,10 +161,9 @@ class RewindModal(ModalScreen[tuple[str, str] | None]):
 class ForkModal(ModalScreen[tuple[int, str] | None]):
     """Safe-cut picker with optional target dir; dismisses (cut_index, target)."""
 
-    BINDINGS = [
-        Binding("escape", "cancel", show=False),
-        Binding("enter", "confirm", show=False, priority=True),
-    ]
+    # No priority enter binding (see RewindModal): enter confirms via native
+    # OptionList.OptionSelected / Input.Submitted; buttons press natively.
+    BINDINGS = [Binding("escape", "cancel", show=False)]
 
     def __init__(self, items: list[dict[str, Any]], boundaries: list[int]) -> None:
         super().__init__()
@@ -164,6 +179,7 @@ class ForkModal(ModalScreen[tuple[int, str] | None]):
                     for idx in self._boundaries
                 ],
                 id="fork-list",
+                markup=False,
             )
             yield Input(placeholder="target directory (optional)", id="fork-target")
             with Horizontal(id="fork-buttons"):
@@ -173,16 +189,27 @@ class ForkModal(ModalScreen[tuple[int, str] | None]):
     def on_mount(self) -> None:
         self.query_one(OptionList).focus()
 
+    def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
+        self._confirm_index(event.option_index)
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        highlighted = self.query_one(OptionList).highlighted
+        if highlighted is not None:
+            self._confirm_index(highlighted)
+
     def action_cancel(self) -> None:
         self.dismiss(None)
 
     def action_confirm(self) -> None:
         highlighted = self.query_one(OptionList).highlighted
-        if highlighted is None or not (0 <= highlighted < len(self._boundaries)):
+        if highlighted is not None:
+            self._confirm_index(highlighted)
+
+    def _confirm_index(self, idx: int) -> None:
+        if not (0 <= idx < len(self._boundaries)):
             return
-        cut = self._boundaries[highlighted]
         target = self.query_one("#fork-target", Input).value
-        self.dismiss((cut, target))
+        self.dismiss((self._boundaries[idx], target))
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
         if event.button.id == "fork-confirm":

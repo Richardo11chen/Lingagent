@@ -11,7 +11,7 @@ from typing import Any, Literal
 
 import httpx
 import pytest
-from textual.widgets import Input, OptionList, Static
+from textual.widgets import Button, Input, OptionList, RadioButton, RadioSet, Static
 
 from lingagent.core.types import ShellRunResult
 from lingagent.providers import OpenAIChatProvider, ProviderRegistry
@@ -3945,13 +3945,14 @@ def test_rewind_modal_confirm_modes_and_refresh(
                 texts = _system_texts(view)
                 assert any("Rewound to cp-0001 (chat=yes, code=yes" in t for t in texts)
                 assert any("Undo with: /rewind cp-0000" in t for t in texts)
-                # Chat-only mode via radio click on the second record.
+                # Chat-only mode via radio click on the second record; confirm
+                # via the button (enter on a focused RadioSet toggles natively).
                 await pilot.press("ctrl+r")
                 await pilot.pause()
                 await pilot.press("down")
                 await pilot.click("#rewind-chat")
                 await pilot.pause()
-                await pilot.press("enter")
+                await pilot.click("#rewind-confirm")
                 await pilot.pause()
                 assert calls[-1] == ("cp-0002", "chat")
                 texts = _system_texts(h.app.query_one("#transcript", TranscriptView))
@@ -3961,7 +3962,7 @@ def test_rewind_modal_confirm_modes_and_refresh(
                 await pilot.pause()
                 await pilot.click("#rewind-code")
                 await pilot.pause()
-                await pilot.press("enter")
+                await pilot.click("#rewind-confirm")
                 await pilot.pause()
                 assert calls[-1] == ("cp-0001", "code")
 
@@ -4086,5 +4087,461 @@ def test_fork_modal_cancel_and_esc(tmp_path: Path) -> None:
                     "Forked session" in t
                     for t in _system_texts(h.app.query_one("#transcript", TranscriptView))
                 )
+
+    asyncio.run(scenario())
+
+
+def test_rewind_modal_markup_labels_render(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from lingagent.context.checkpoint import CheckpointRecord
+
+    cfg, home, _work = _make_config(tmp_path)
+    records = [
+        CheckpointRecord(id="cp-0001", created_at="t", label="fix a[/]b", message_count=1),
+        CheckpointRecord(id="cp-0002", created_at="t", label="[red]raw[/]", message_count=2),
+    ]
+
+    async def scenario() -> None:
+        with _Harness(cfg, home, lambda req: _ok({"role": "assistant", "content": "ok"})) as h:
+            monkeypatch.setattr(h.runtime, "list_checkpoints", lambda: records)
+            async with h.app.run_test(size=(120, 40)) as pilot:
+                await pilot.pause()
+                await pilot.press("ctrl+r")
+                await pilot.pause()
+                # Rendering must not raise MarkupError on the stray close tag,
+                # nor swallow the [red] tag: prompts stay literal.
+                assert h.app.return_code is None
+                modal = h.app.screen
+                assert isinstance(modal, RewindModal)
+                prompts = [str(o.prompt) for o in modal.query_one(OptionList).options]
+                assert "fix a[/]b" in prompts[0]
+                assert "[red]raw[/]" in prompts[1]
+
+    asyncio.run(scenario())
+
+
+def test_fork_modal_markup_summary_renders(tmp_path: Path) -> None:
+    cfg, home, _work = _make_config(tmp_path)
+
+    async def scenario() -> None:
+        with _Harness(cfg, home, lambda req: _ok({"role": "assistant", "content": "ok"})) as h:
+            async with h.app.run_test(size=(120, 40)) as pilot:
+                await pilot.pause()
+                h.app.query_one(Composer).load_text("look [/] here [red]x[/]")
+                await pilot.press("enter")
+                await h.app.workers.wait_for_complete()
+                await pilot.pause()
+                h.app.query_one("#composer", Composer).load_text("/fork")
+                await pilot.press("enter")
+                await pilot.pause()
+                assert h.app.return_code is None
+                modal = h.app.screen
+                assert isinstance(modal, ForkModal)
+                prompts = [str(o.prompt) for o in modal.query_one(OptionList).options]
+                assert any("[/]" in p for p in prompts)
+
+    asyncio.run(scenario())
+
+
+def test_rewind_modal_enter_on_cancel_cancels(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg, home, _work = _make_config(tmp_path)
+    records = _fake_checkpoint_records()
+    calls: list[str] = []
+
+    async def scenario() -> None:
+        with _Harness(cfg, home, lambda req: _ok({"role": "assistant", "content": "ok"})) as h:
+            monkeypatch.setattr(h.runtime, "list_checkpoints", lambda: records)
+            monkeypatch.setattr(h.runtime, "rewind", lambda *a, **k: calls.append("x"))
+            async with h.app.run_test(size=(120, 40)) as pilot:
+                await pilot.pause()
+                await pilot.press("ctrl+r")
+                await pilot.pause()
+                modal = h.app.screen
+                assert isinstance(modal, RewindModal)
+                # Focus the Cancel button and press Enter: native Button.Pressed
+                # must cancel, not confirm (the old priority enter confirmed).
+                modal.query_one("#rewind-cancel", Button).focus()
+                await pilot.pause()
+                await pilot.press("enter")
+                await pilot.pause()
+                assert not isinstance(h.app.screen, RewindModal)
+                assert not calls
+
+    asyncio.run(scenario())
+
+
+def test_rewind_modal_radio_keyboard_then_confirm(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from lingagent.runtime import RewindResult
+
+    cfg, home, _work = _make_config(tmp_path)
+    records = _fake_checkpoint_records()
+    calls: list[tuple[str, str]] = []
+
+    def fake_rewind(cp_id: str, *, mode: Literal["both", "chat", "code"] = "both") -> RewindResult:
+        calls.append((cp_id, mode))
+        rec = next(r for r in records if r.id == cp_id)
+        return RewindResult(
+            checkpoint=rec,
+            mode=mode,
+            chat_reverted=True,
+            code_reverted=False,
+            pre_rewind_checkpoint=None,
+            restored_paths=(),
+            deleted_paths=(),
+            skipped_gitlinks=(),
+            note=None,
+        )
+
+    async def scenario() -> None:
+        with _Harness(cfg, home, lambda req: _ok({"role": "assistant", "content": "ok"})) as h:
+            monkeypatch.setattr(h.runtime, "list_checkpoints", lambda: records)
+            monkeypatch.setattr(h.runtime, "rewind", fake_rewind)
+            async with h.app.run_test(size=(120, 40)) as pilot:
+                await pilot.pause()
+                await pilot.press("ctrl+r")
+                await pilot.pause()
+                modal = h.app.screen
+                assert isinstance(modal, RewindModal)
+                # Keyboard: focus the RadioSet, arrow down to Chat only (native
+                # radio semantics press it), then confirm via the button.
+                modal.query_one(RadioSet).focus()
+                await pilot.pause()
+                await pilot.press("down")
+                await pilot.pause()
+                # down only moves the highlight; enter/space presses the radio
+                # natively (the removed priority enter used to intercept this).
+                await pilot.press("enter")
+                await pilot.pause()
+                assert modal.query_one("#rewind-chat", RadioButton).value is True
+                await pilot.click("#rewind-confirm")
+                await pilot.pause()
+                assert calls == [("cp-0001", "chat")]
+
+    asyncio.run(scenario())
+
+
+def test_rewind_modal_fast_down_enter_selects_correct(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from lingagent.runtime import RewindResult
+
+    cfg, home, _work = _make_config(tmp_path)
+    records = _fake_checkpoint_records()
+    calls: list[tuple[str, str]] = []
+
+    def fake_rewind(cp_id: str, *, mode: Literal["both", "chat", "code"] = "both") -> RewindResult:
+        calls.append((cp_id, mode))
+        rec = next(r for r in records if r.id == cp_id)
+        return RewindResult(
+            checkpoint=rec,
+            mode=mode,
+            chat_reverted=True,
+            code_reverted=False,
+            pre_rewind_checkpoint=None,
+            restored_paths=(),
+            deleted_paths=(),
+            skipped_gitlinks=(),
+            note=None,
+        )
+
+    async def scenario() -> None:
+        with _Harness(cfg, home, lambda req: _ok({"role": "assistant", "content": "ok"})) as h:
+            monkeypatch.setattr(h.runtime, "list_checkpoints", lambda: records)
+            monkeypatch.setattr(h.runtime, "rewind", fake_rewind)
+            async with h.app.run_test(size=(120, 40)) as pilot:
+                await pilot.pause()
+                await pilot.press("ctrl+r")
+                await pilot.pause()
+                # Same-batch down+enter: both keys go to the OptionList pump in
+                # order, so enter selects the SECOND record (no cross-pump race).
+                await pilot.press("down", "enter")
+                await pilot.pause()
+                assert calls == [("cp-0002", "both")]
+
+    asyncio.run(scenario())
+
+
+def test_fork_modal_fast_input_enter_keeps_target(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg, home, _work = _make_config(tmp_path)
+    captured: dict[str, Any] = {}
+
+    def fake_fork(session_dir: Path, target: Path, *, cut_index: int) -> Path:
+        captured["target"] = target
+        captured["cut"] = cut_index
+        return target
+
+    async def scenario() -> None:
+        with _Harness(cfg, home, lambda req: _ok({"role": "assistant", "content": "ok"})) as h:
+            monkeypatch.setattr("lingagent.tui.app.fork_session", fake_fork)
+            async with h.app.run_test(size=(120, 40)) as pilot:
+                await pilot.pause()
+                h.app.query_one(Composer).load_text("seed turn")
+                await pilot.press("enter")
+                await h.app.workers.wait_for_complete()
+                await pilot.pause()
+                h.app.query_one("#composer", Composer).load_text("/fork")
+                await pilot.press("enter")
+                await pilot.pause()
+                modal = h.app.screen
+                assert isinstance(modal, ForkModal)
+                modal.query_one("#fork-target", Input).focus()
+                await pilot.pause()
+                # Fast chars + enter in one batch: the Input pump processes them
+                # in order, so Submitted carries the full typed value.
+                await pilot.press("a", "b", "c", "enter")
+                await pilot.pause()
+                assert captured["target"].name == "abc"
+                assert captured["cut"] == 0
+
+    asyncio.run(scenario())
+
+
+def test_rewind_modal_code_clamp_same_tick(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from lingagent.runtime import RewindResult
+
+    cfg, home, _work = _make_config(tmp_path)
+    records = _fake_checkpoint_records()
+    calls: list[tuple[str, str]] = []
+
+    def fake_rewind(cp_id: str, *, mode: Literal["both", "chat", "code"] = "both") -> RewindResult:
+        calls.append((cp_id, mode))
+        rec = next(r for r in records if r.id == cp_id)
+        return RewindResult(
+            checkpoint=rec,
+            mode=mode,
+            chat_reverted=True,
+            code_reverted=False,
+            pre_rewind_checkpoint=None,
+            restored_paths=(),
+            deleted_paths=(),
+            skipped_gitlinks=(),
+            note=None,
+        )
+
+    async def scenario() -> None:
+        with _Harness(cfg, home, lambda req: _ok({"role": "assistant", "content": "ok"})) as h:
+            monkeypatch.setattr(h.runtime, "list_checkpoints", lambda: records)
+            monkeypatch.setattr(h.runtime, "rewind", fake_rewind)
+            async with h.app.run_test(size=(120, 40)) as pilot:
+                await pilot.pause()
+                await pilot.press("ctrl+r")
+                await pilot.pause()
+                modal = h.app.screen
+                assert isinstance(modal, RewindModal)
+                await pilot.click("#rewind-code")
+                await pilot.pause()
+                # Move the highlight WITHOUT draining the message queue: the
+                # OptionHighlighted handler (radio fallback) has not run yet, so
+                # code.value is still True. Confirm in the same tick — the clamp
+                # must force Both for a record without a snapshot.
+                modal.query_one(OptionList).highlighted = 1
+                modal.action_confirm()
+                await pilot.pause()
+                assert calls == [("cp-0002", "both")]
+
+    asyncio.run(scenario())
+
+
+def test_fork_target_whitespace_parity(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    cfg, home, _work = _make_config(tmp_path)
+    captured: list[Path] = []
+
+    def fake_fork(session_dir: Path, target: Path, *, cut_index: int) -> Path:
+        captured.append(target)
+        return target
+
+    async def scenario() -> None:
+        with _Harness(cfg, home, lambda req: _ok({"role": "assistant", "content": "ok"})) as h:
+            monkeypatch.setattr("lingagent.tui.app.fork_session", fake_fork)
+            async with h.app.run_test(size=(120, 40)) as pilot:
+                await pilot.pause()
+                h.app.query_one(Composer).load_text("seed turn")
+                await pilot.press("enter")
+                await h.app.workers.wait_for_complete()
+                await pilot.pause()
+                for raw, expect_name in (("   ", None), ("  spaced  ", "spaced")):
+                    h.app.query_one("#composer", Composer).load_text("/fork")
+                    await pilot.press("enter")
+                    await pilot.pause()
+                    modal = h.app.screen
+                    assert isinstance(modal, ForkModal)
+                    modal.query_one("#fork-target", Input).value = raw
+                    await pilot.click("#fork-confirm")
+                    await pilot.pause()
+                    if expect_name is None:
+                        # Pure whitespace == empty target: a fresh timestamped
+                        # session dir, never a directory named "   ".
+                        assert captured[-1].name.strip() != ""
+                        assert captured[-1].name != "   "
+                    else:
+                        assert captured[-1].name == expect_name
+
+    asyncio.run(scenario())
+
+
+def test_fork_empty_history_cli_parity(tmp_path: Path) -> None:
+    cfg, home, _work = _make_config(tmp_path)
+
+    async def scenario() -> None:
+        with _Harness(cfg, home, lambda req: _ok({"role": "assistant", "content": "ok"})) as h:
+            async with h.app.run_test(size=(120, 40)) as pilot:
+                await pilot.pause()
+                h.app.query_one(Composer).load_text("/fork")
+                await pilot.press("enter")
+                await pilot.pause()
+                assert not isinstance(h.app.screen, ForkModal)
+                assert any(
+                    "No conversation history available to fork." in t
+                    for t in _system_texts(h.app.query_one("#transcript", TranscriptView))
+                )
+
+    asyncio.run(scenario())
+
+
+def test_fork_command_corrupt_transcript(tmp_path: Path) -> None:
+    cfg, home, _work = _make_config(tmp_path)
+
+    async def scenario() -> None:
+        with _Harness(cfg, home, lambda req: _ok({"role": "assistant", "content": "ok"})) as h:
+            async with h.app.run_test(size=(120, 40)) as pilot:
+                await pilot.pause()
+                (h.runtime.session_dir / "transcript.json").write_bytes(b"{corrupt")
+                h.app.query_one(Composer).load_text("/fork 0")
+                await pilot.press("enter")
+                await pilot.pause()
+                assert any(
+                    "[fork error] transcript unreadable" in t
+                    for t in _system_texts(h.app.query_one("#transcript", TranscriptView))
+                )
+
+    asyncio.run(scenario())
+
+
+def test_modal_open_ctrl_r_and_ctrl_b_ignored(tmp_path: Path) -> None:
+    cfg, home, _work = _make_config(tmp_path)
+
+    async def scenario() -> None:
+        with _Harness(cfg, home, lambda req: _ok({"role": "assistant", "content": "ok"})) as h:
+            async with h.app.run_test(size=(120, 40)) as pilot:
+                await pilot.pause()
+                h.app.query_one(Composer).load_text("seed")
+                await pilot.press("enter")
+                await h.app.workers.wait_for_complete()
+                await pilot.pause()
+                await pilot.press("ctrl+r")
+                await pilot.pause()
+                modal = h.app.screen
+                assert isinstance(modal, RewindModal)
+                await pilot.press("ctrl+r")  # no second modal stacked
+                await pilot.pause()
+                assert h.app.screen is modal
+                await pilot.press("ctrl+b")  # no drawer behind the modal
+                await pilot.pause()
+                assert not h.app.query(BtwDrawer)
+                assert h.app.screen is modal
+
+    asyncio.run(scenario())
+
+
+def test_rewind_modal_confirm_button_and_footer_refresh(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from lingagent.runtime import RewindResult
+
+    cfg, home, _work = _make_config(tmp_path, context_window=1000)
+    records = _fake_checkpoint_records()
+    calls: list[tuple[str, str]] = []
+
+    def fake_rewind(cp_id: str, *, mode: Literal["both", "chat", "code"] = "both") -> RewindResult:
+        calls.append((cp_id, mode))
+        rec = next(r for r in records if r.id == cp_id)
+        return RewindResult(
+            checkpoint=rec,
+            mode=mode,
+            chat_reverted=True,
+            code_reverted=False,
+            pre_rewind_checkpoint=None,
+            restored_paths=(),
+            deleted_paths=(),
+            skipped_gitlinks=(),
+            note=None,
+        )
+
+    async def scenario() -> None:
+        with _Harness(
+            cfg,
+            home,
+            lambda req: _ok(
+                {"role": "assistant", "content": "ok"},
+                {"prompt_tokens": 200, "completion_tokens": 5, "total_tokens": 205},
+            ),
+        ) as h:
+            monkeypatch.setattr(h.runtime, "list_checkpoints", lambda: records)
+            monkeypatch.setattr(h.runtime, "rewind", fake_rewind)
+            async with h.app.run_test(size=(120, 40)) as pilot:
+                await pilot.pause()
+                h.app.query_one(Composer).load_text("seed")
+                await pilot.press("enter")
+                await h.app.workers.wait_for_complete()
+                await pilot.pause()
+                await pilot.press("ctrl+r")
+                await pilot.pause()
+                await pilot.click("#rewind-confirm")
+                await pilot.pause()
+                assert calls == [("cp-0001", "both")]
+                # §9.5: the status bar is refreshed from the agent snapshot.
+                footer = str(h.app.query_one(FooterStatus).content)
+                assert "200/1000 (20%)" in footer
+
+    asyncio.run(scenario())
+
+
+def test_rewind_execute_refused_while_busy(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    cfg, home, _work = _make_config(tmp_path)
+    calls: list[str] = []
+
+    async def scenario() -> None:
+        with _Harness(cfg, home, lambda req: _ok({"role": "assistant", "content": "ok"})) as h:
+            monkeypatch.setattr(h.runtime, "rewind", lambda *a, **k: calls.append("x"))
+            async with h.app.run_test(size=(120, 40)) as pilot:
+                await pilot.pause()
+                # White-box: even a direct execution call must refuse mid-run.
+                h.app._main_busy = True
+                await h.app._execute_rewind("cp-0001", "both")
+                await pilot.pause()
+                assert not calls
+                h.app._main_busy = False
+
+    asyncio.run(scenario())
+
+
+def test_rewind_modal_all_chat_only_initial_disable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from lingagent.context.checkpoint import CheckpointRecord
+
+    cfg, home, _work = _make_config(tmp_path)
+    records = [
+        CheckpointRecord(id="cp-0001", created_at="t", label="a", message_count=1),
+        CheckpointRecord(id="cp-0002", created_at="t", label="b", message_count=2),
+    ]
+
+    async def scenario() -> None:
+        with _Harness(cfg, home, lambda req: _ok({"role": "assistant", "content": "ok"})) as h:
+            monkeypatch.setattr(h.runtime, "list_checkpoints", lambda: records)
+            async with h.app.run_test(size=(120, 40)) as pilot:
+                await pilot.pause()
+                await pilot.press("ctrl+r")
+                await pilot.pause()
+                modal = h.app.screen
+                assert isinstance(modal, RewindModal)
+                # First record is chat-only: Code only disabled right at mount.
+                assert modal.query_one("#rewind-code", RadioButton).disabled is True
+                assert modal.query_one("#rewind-both", RadioButton).value is True
 
     asyncio.run(scenario())

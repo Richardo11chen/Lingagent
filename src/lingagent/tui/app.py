@@ -688,6 +688,8 @@ class LingAgentTUIApp(App):
 
     async def _execute_fork(self, cut_idx: int, target_arg: str) -> None:
         view = self._main_transcript()
+        # CLI parity: trim surrounding whitespace, keep internal runs of spaces.
+        target_arg = target_arg.strip()
         try:
             items = read_transcript_items(self.runtime.session_dir)
         except (LingAgentError, OSError, ValueError) as exc:
@@ -756,6 +758,11 @@ class LingAgentTUIApp(App):
 
     async def _execute_rewind(self, cp_id: str, mode: Literal["both", "chat", "code"]) -> None:
         view = self._main_transcript()
+        if self._main_busy or self._compact_busy:
+            # Defensive re-check: the modal callback runs after dismiss; a run
+            # must never be rolled back mid-flight even if the gate was bypassed.
+            self.notify("Main task running — rewind is blocked.", severity="warning", markup=False)
+            return
         try:
             result = self.runtime.rewind(cp_id, mode=mode)
         except (LingAgentError, ValueError, OSError) as exc:
@@ -794,11 +801,18 @@ class LingAgentTUIApp(App):
         if isinstance(self.screen, ModalScreen):
             return
         if self._main_busy or self._compact_busy:
-            self.notify(
-                "Main task running — rewind is blocked (Esc to interrupt).",
-                severity="warning",
-                markup=False,
-            )
+            if self._main_busy:
+                self.notify(
+                    "Main task running — rewind is blocked (Esc to interrupt).",
+                    severity="warning",
+                    markup=False,
+                )
+            else:
+                self.notify(
+                    "Compaction in progress — rewind is blocked.",
+                    severity="warning",
+                    markup=False,
+                )
             return
         self._open_rewind_modal()
 
@@ -827,10 +841,12 @@ class LingAgentTUIApp(App):
         except (LingAgentError, OSError, ValueError) as exc:
             view.add_system(f"[fork error] transcript unreadable: {exc}", error=True)
             return
-        boundaries = find_safe_turn_boundaries(items)
-        if not boundaries:
-            view.add_system("No safe fork points yet.")
+        if not items:
+            # CLI parity: an empty history has nothing to fork (boundaries always
+            # contain 0, so checking them would offer a meaningless empty fork).
+            view.add_system("No conversation history available to fork.")
             return
+        boundaries = find_safe_turn_boundaries(items)
         self.push_screen(ForkModal(items, boundaries), callback=self._on_fork_modal_result)
 
     async def _on_fork_modal_result(self, result: tuple[int, str] | None) -> None:
