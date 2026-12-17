@@ -5,7 +5,7 @@ from __future__ import annotations
 import argparse
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, fields
-from datetime import UTC, datetime
+import importlib
 import os
 from pathlib import Path
 import signal
@@ -13,7 +13,6 @@ import sys
 import threading
 import time
 from typing import Any, Literal, TextIO
-from uuid import uuid4
 
 from lingagent.context import (
     clone_session,
@@ -22,7 +21,6 @@ from lingagent.context import (
     read_transcript_items,
 )
 from lingagent.core.agent import AgentLoop
-from lingagent.core.io import paths_overlap, resolve_path
 from lingagent.core.protocols import ShellBackend
 from lingagent.core.types import (
     MIN_TOOL_OUTPUT_MAX_CHARS,
@@ -41,6 +39,8 @@ from lingagent.runtime import (
     RuntimeConfig,
     create_runtime,
     resolve_runtime_config,
+    resolve_session_target,
+    summarize_fork_boundary,
 )
 from lingagent.tools import create_shell_backend
 
@@ -55,6 +55,7 @@ class CLIConfig(RuntimeConfig):
 
     prompt: str | None = None
     show_thinking: bool = False
+    cli_mode: bool = False
 
 
 def _require_cli_nonempty_str(value: object, name: str) -> str:
@@ -72,6 +73,11 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         description="Minimal, cross-platform Python Agent Harness CLI.",
     )
     parser.add_argument("-p", "--prompt", default=None, help="Run a single prompt and exit.")
+    parser.add_argument(
+        "--cli",
+        action="store_true",
+        help="Use the plain-text terminal REPL instead of the Textual TUI.",
+    )
     parser.add_argument(
         "--profile",
         default=None,
@@ -244,6 +250,7 @@ def load_config(
         **{f.name: getattr(rt_cfg, f.name) for f in fields(RuntimeConfig)},
         prompt=prompt,
         show_thinking=bool(ns.show_thinking),
+        cli_mode=bool(ns.cli),
     )
 
 
@@ -425,55 +432,6 @@ def _print_run_result(
         err.flush()
 
 
-def _new_session_dir(home: Path) -> Path:
-    """Generate a unique timestamped session directory under ~/.lingagent/sessions."""
-    stamp = datetime.now(UTC).strftime("%Y%m%d-%H%M%S")
-    return home / ".lingagent" / "sessions" / f"{stamp}-{uuid4().hex[:8]}"
-
-
-def _resolve_session_target(
-    raw_target: str,
-    *,
-    home: Path,
-    workdir: Path,
-    trace_dir: Path | None,
-) -> Path:
-    """Resolve /clone or /fork target relative to ~/.lingagent/sessions and block overlaps."""
-    sessions_root = home / ".lingagent" / "sessions"
-    target_dir = resolve_path(raw_target, sessions_root) if raw_target else _new_session_dir(home)
-    if paths_overlap(target_dir, workdir):
-        raise ValueError(
-            f"Target session directory ({target_dir.as_posix()}) must not overlap "
-            f"workdir ({workdir.as_posix()})."
-        )
-    if trace_dir is not None and paths_overlap(target_dir, trace_dir):
-        raise ValueError(
-            f"Target session directory ({target_dir.as_posix()}) must not overlap "
-            f"trace_dir ({trace_dir.as_posix()})."
-        )
-    return target_dir
-
-
-def _summarize_fork_boundary(items: Sequence[dict[str, Any]], cut_idx: int) -> str:
-    """Format a concise one-line preview for a safe fork boundary index."""
-    if cut_idx == 0:
-        return "<empty session>"
-    prev = items[cut_idx - 1]
-    if not isinstance(prev, dict):
-        return f"after #{cut_idx - 1} (invalid entry)"
-    role = str(prev.get("role", "?"))
-    content = prev.get("content")
-    if isinstance(content, str) and content.strip():
-        snippet = " ".join(content.split())
-        if len(snippet) > 60:
-            snippet = snippet[:57] + "..."
-    elif isinstance(prev.get("tool_calls"), list) and prev["tool_calls"]:
-        snippet = f"[tool_calls x{len(prev['tool_calls'])}]"
-    else:
-        snippet = "(empty)"
-    return f"after #{cut_idx - 1} ({role}): {snippet}"
-
-
 def _run_btw_repl(
     *,
     runtime: AgentRuntime,
@@ -635,7 +593,7 @@ def _handle_slash_command(
             return False
         eff_home = Path.home() if home is None else home
         try:
-            target_dir = _resolve_session_target(
+            target_dir = resolve_session_target(
                 arg,
                 home=eff_home,
                 workdir=config.workdir,
@@ -672,7 +630,7 @@ def _handle_slash_command(
             boundaries = find_safe_turn_boundaries(items)
             out.write("Safe fork boundaries:\n")
             for idx in boundaries:
-                out.write(f"  {idx}: {_summarize_fork_boundary(items, idx)}\n")
+                out.write(f"  {idx}: {summarize_fork_boundary(items, idx)}\n")
             out.write("Usage: /fork <cut_index> [target_dir]\n")
             out.flush()
             return False
@@ -687,7 +645,7 @@ def _handle_slash_command(
             err.flush()
             return False
         try:
-            target_dir = _resolve_session_target(
+            target_dir = resolve_session_target(
                 target_str,
                 home=eff_home,
                 workdir=config.workdir,
@@ -894,8 +852,10 @@ def main(
     clock: Callable[[], float] = time.monotonic,
     provider_registry: ProviderRegistry | None = None,
     shell_backend_factory: Callable[[], ShellBackend] | None = None,
+    is_tty: Callable[[], bool] | None = None,
+    tui_runner: Callable[..., int] | None = None,
 ) -> int:
-    """CLI entrypoint: assemble runtime dependencies and run single-shot or REPL."""
+    """CLI entrypoint: route to single-shot, plain REPL (--cli), or the Textual TUI."""
     eff_env: Mapping[str, str] = os.environ if env is None else env
     eff_home = Path.home() if home is None else home
     eff_out = sys.stdout if out is None else out
@@ -907,6 +867,40 @@ def main(
 
     try:
         config = load_config(argv, env=eff_env, home=eff_home, cwd=Path.cwd())
+        if config.prompt is None and not config.cli_mode:
+            # TUI branch: both guards must run before create_runtime so pipes/CI
+            # or a missing [tui] extra never leave empty session/trace dirs behind.
+            try:
+                importlib.import_module("textual")
+            except ImportError:
+                eff_err.write(
+                    "Error: TUI requires optional dependencies. Install with: "
+                    'pip install "lingagent[tui]" (or pass --cli for plain terminal mode).\n'
+                )
+                eff_err.flush()
+                return 2
+            eff_is_tty = (
+                (lambda: sys.stdin.isatty() and sys.stdout.isatty()) if is_tty is None else is_tty
+            )
+            if not eff_is_tty():
+                eff_err.write(
+                    "Error: TUI requires an interactive terminal (TTY). "
+                    "Pass --cli for plain REPL or -p/--prompt for single-shot mode.\n"
+                )
+                eff_err.flush()
+                return 2
+            if tui_runner is None:
+                from lingagent.tui import run_tui as eff_tui_runner
+            else:
+                eff_tui_runner = tui_runner
+            return eff_tui_runner(
+                config,
+                show_thinking=config.show_thinking,
+                env=eff_env,
+                home=eff_home,
+                provider_registry=eff_registry,
+                shell_backend_factory=eff_shell_factory,
+            )
         renderer = _EventRenderer(eff_out, eff_err, show_thinking=config.show_thinking)
 
         def _on_trace_warning(message: str) -> None:

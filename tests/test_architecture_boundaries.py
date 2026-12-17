@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import ast
+import json
 from pathlib import Path
+import subprocess
 import sys
 
 SRC_ROOT = Path(__file__).resolve().parent.parent / "src" / "lingagent"
@@ -132,3 +134,130 @@ def test_public_facade_exports_importable() -> None:
     assert len(lingagent.__all__) > 0
     for symbol in lingagent.__all__:
         assert hasattr(lingagent, symbol), f"Missing exported symbol: {symbol}"
+
+
+def test_textual_imports_confined_to_tui_implementation() -> None:
+    # Zero-textual cold start: only tui/ implementation modules may import
+    # textual; tui/__init__.py itself must stay import-light (lazy run_tui).
+    tui_dir = SRC_ROOT / "tui"
+    for py_file in SRC_ROOT.rglob("*.py"):
+        if tui_dir.exists() and py_file.is_relative_to(tui_dir) and py_file.name != "__init__.py":
+            continue
+        for mod in _extract_imported_modules(py_file):
+            assert mod.split(".", 1)[0] != "textual", (
+                f"{py_file} must not import textual outside tui/ implementation modules (got {mod})"
+            )
+
+
+def test_tui_does_not_import_cli() -> None:
+    tui_dir = SRC_ROOT / "tui"
+    if not tui_dir.exists():
+        return
+    for py_file in tui_dir.rglob("*.py"):
+        for mod in _extract_imported_modules(py_file):
+            assert not _is_subpackage(mod, "lingagent.cli"), (
+                f"{py_file} must not reverse-import the CLI entry layer (got {mod})"
+            )
+
+
+_COLD_START_CODE = """
+import importlib.abc
+import io
+import json
+import sys
+from pathlib import Path
+
+
+class _Blocker(importlib.abc.MetaPathFinder):
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname == "textual" or fullname.startswith("textual."):
+            raise ImportError("blocked: " + fullname)
+        return None
+
+
+sys.meta_path.insert(0, _Blocker())
+
+import httpx
+import lingagent
+import lingagent.tui
+from lingagent.cli.main import main
+from lingagent.providers import OpenAIChatProvider, ProviderRegistry
+
+assert callable(lingagent.tui.run_tui)  # lazy entry imports fine without textual
+
+root = Path(sys.argv[1])
+work = root / "work"
+work.mkdir()
+
+
+def handler(req):
+    return httpx.Response(200, json={
+        "choices": [{"message": {"role": "assistant", "content": "ok"},
+                     "finish_reason": "stop"}],
+        "model": "gpt-test",
+        "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+    })
+
+
+transport = httpx.MockTransport(handler)
+registry = ProviderRegistry()
+registry.register("openai", lambda **kw: OpenAIChatProvider(transport=transport, **kw))
+
+
+class _StubBackend:
+    os_name = "posix"
+
+    def run(self, command, *, cwd, output_file, timeout_s, cancel=None,
+            redact_env_keys=None):
+        raise AssertionError("shell must not run in this probe")
+
+
+env = {"OPENAI_API_KEY": "sk-test"}
+factory = lambda: _StubBackend()
+results = {}
+
+home_cli = root / "home_cli"
+results["cli"] = main(
+    ["--cli", "--model", "gpt-test", "--workdir", str(work)], env=env, home=home_cli,
+    out=io.StringIO(), err=io.StringIO(), input_fn=lambda _: "/exit",
+    provider_registry=registry, shell_backend_factory=factory,
+)
+
+home_prompt = root / "home_prompt"
+results["prompt"] = main(
+    ["--model", "gpt-test", "--no-stream", "-p", "hi", "--workdir", str(work)],
+    env=env, home=home_prompt,
+    out=io.StringIO(), err=io.StringIO(),
+    provider_registry=registry, shell_backend_factory=factory,
+)
+
+home_guard = root / "home_guard"
+err = io.StringIO()
+results["default"] = main(
+    ["--model", "gpt-test", "--workdir", str(work)], env=env, home=home_guard,
+    out=io.StringIO(), err=err, is_tty=lambda: True,
+)
+results["hint"] = err.getvalue()
+results["residue"] = (home_guard / ".lingagent").exists()
+print(json.dumps(results))
+"""
+
+
+def test_clean_subprocess_without_textual_still_routes(tmp_path: Path) -> None:
+    # A meta_path blocker proves the whole package imports and both plain modes
+    # work with textual absent; default routing must fail fast with the install
+    # hint and leave zero session/trace residue behind.
+    proc = subprocess.run(
+        [sys.executable, "-c", _COLD_START_CODE, str(tmp_path)],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        cwd=tmp_path,
+    )
+    assert proc.returncode == 0, proc.stderr
+    results = json.loads(proc.stdout.strip().splitlines()[-1])
+    assert results["cli"] == 0
+    assert results["prompt"] == 0
+    assert results["default"] == 2
+    assert 'pip install "lingagent[tui]"' in results["hint"]
+    assert results["residue"] is False

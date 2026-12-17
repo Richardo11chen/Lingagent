@@ -1,0 +1,312 @@
+"""TUI widgets: header/footer chrome, transcript blocks, and the input composer."""
+
+from __future__ import annotations
+
+import json
+from typing import Any
+
+from textual.await_complete import AwaitComplete
+from textual.binding import Binding
+from textual.containers import VerticalScroll
+from textual.widgets import Markdown, Static, TextArea
+
+from lingagent.core.types import Usage
+from lingagent.tui.messages import Submitted
+
+_WORKDIR_DISPLAY_LIMIT = 40
+_ARGS_SUMMARY_LIMIT = 60
+
+
+class HeaderBar(Static):
+    """Single-line identity and state badge: profile · provider:model · workdir."""
+
+    def set_state(self, *, profile: str, provider_model: str, workdir: str, badge: str) -> None:
+        # Left-truncate long workdirs so the tail (the distinguishing part) survives.
+        shown = workdir if len(workdir) <= _WORKDIR_DISPLAY_LIMIT else "…" + workdir[-39:]
+        self.update(f"{profile} · {provider_model} · {shown}  [{badge}]")
+
+
+class FooterStatus(Static):
+    """Context watermark, cumulative token usage, and key hints."""
+
+    def set_usage(
+        self, *, last_prompt_tokens: int, context_window: int | None, usage: Usage
+    ) -> None:
+        if context_window:
+            pct = round(100 * last_prompt_tokens / context_window)
+            level = f"{last_prompt_tokens}/{context_window} ({pct}%)"
+            self.set_class(pct > 75, "warning")
+        else:
+            level = f"{last_prompt_tokens}/—"
+            self.set_class(False, "warning")
+        self.update(
+            f"{level} · in {usage.prompt_tokens} / out {usage.completion_tokens} / "
+            f"cached {usage.cached_tokens} · Enter send · Ctrl+J newline · "
+            "Esc interrupt · Ctrl+Q quit"
+        )
+
+
+class ThinkingBlock(Static):
+    """Collapsible thinking text; collapsed by default, Ctrl+T toggles the fleet."""
+
+    def __init__(self, *, expanded: bool = False) -> None:
+        super().__init__("", classes="thinking-block")
+        self._text = ""
+        self._expanded = expanded
+        self._redraw()
+
+    @property
+    def current_text(self) -> str:
+        return self._text
+
+    @property
+    def expanded(self) -> bool:
+        return self._expanded
+
+    def set_expanded(self, expanded: bool) -> None:
+        self._expanded = expanded
+        self._redraw()
+
+    def set_text(self, text: str) -> None:
+        self._text = text
+        self._redraw()
+
+    def _redraw(self) -> None:
+        if self._expanded:
+            self.update(f"💭 Thinking\n{self._text}")
+        else:
+            self.update(f"💭 Thinking ({len(self._text)} chars) — Ctrl+T to expand")
+
+
+class AssistantMarkdown(Markdown):
+    """Streaming assistant body; the app owns buffering and throttled updates."""
+
+    def __init__(self) -> None:
+        super().__init__("")
+        self._text = ""
+
+    @property
+    def current_text(self) -> str:
+        return self._text
+
+    def set_text(self, text: str) -> AwaitComplete:
+        self._text = text
+        return self.update(text)
+
+
+class ToolCard(Static):
+    """One tool call: summary title plus expandable args JSON and output path."""
+
+    def __init__(self, tool_id: str, name: str, args: object) -> None:
+        super().__init__("", classes="tool-card")
+        self.tool_id = tool_id
+        self._name = name
+        self._args_text = args if isinstance(args, str) else json.dumps(args, ensure_ascii=False)
+        self._expanded = False
+        self._status = "running"
+        self._detail = ""
+        self._meta = "running"
+        self._redraw()
+
+    def _args_summary(self) -> str:
+        compact = " ".join(self._args_text.split())
+        if len(compact) > _ARGS_SUMMARY_LIMIT:
+            return compact[: _ARGS_SUMMARY_LIMIT - 3] + "..."
+        return compact
+
+    def mark_done(
+        self,
+        *,
+        is_error: bool,
+        cancelled: bool,
+        elapsed_s: float,
+        content_len: int,
+        output_file: str | None,
+    ) -> None:
+        self._status = "cancelled" if cancelled else ("error" if is_error else "ok")
+        try:
+            pretty = json.dumps(json.loads(self._args_text), ensure_ascii=False, indent=2)
+        except ValueError:
+            pretty = self._args_text
+        self._detail = pretty
+        if output_file:
+            self._detail += f"\noutput_file: {output_file}"
+        self._meta = f"{self._status} · {elapsed_s:.1f}s · {content_len} chars"
+        self._redraw()
+
+    def mark_interrupted(self) -> None:
+        self._status = "interrupted"
+        self._meta = "interrupted (no tool result recorded)"
+        self._redraw()
+
+    def toggle(self) -> None:
+        self._expanded = not self._expanded
+        self._redraw()
+
+    def on_click(self) -> None:
+        self.toggle()
+
+    def _redraw(self) -> None:
+        title = f"⚙ {self._name}({self._args_summary()}) — {self._meta}"
+        if self._expanded and self._detail:
+            self.update(f"{title}\n{self._detail}")
+        else:
+            self.update(title)
+
+
+class Composer(TextArea):
+    """Multi-line input: Enter submits, Ctrl+J always inserts a newline,
+    Shift+Enter is a best-effort newline where the terminal reports it."""
+
+    BINDINGS = [
+        # priority=True: checked before TextArea._on_key consumes enter as a newline.
+        Binding("enter", "submit", "Send", show=False, priority=True),
+        Binding("ctrl+j", "newline", "Newline", show=False, priority=True),
+        Binding("shift+enter", "newline", "Newline", show=False, priority=True),
+        Binding("up", "history_prev", show=False),
+        Binding("down", "history_next", show=False),
+    ]
+
+    def __init__(self, **kwargs: Any) -> None:
+        super().__init__("", soft_wrap=True, **kwargs)
+        self._history: list[str] = []
+        self._hist_idx = 0
+
+    def action_submit(self) -> None:
+        text = self.text.strip()
+        if not text:
+            return
+        self._history.append(text)
+        self._hist_idx = len(self._history)
+        self.post_message(Submitted(text))
+        self.clear()
+
+    def action_newline(self) -> None:
+        self.insert("\n")
+
+    def action_history_prev(self) -> None:
+        if self.cursor_location[0] == 0 and self._history and self._hist_idx > 0:
+            self._hist_idx -= 1
+            self.load_text(self._history[self._hist_idx])
+        else:
+            self.action_cursor_up()
+
+    def action_history_next(self) -> None:
+        last_row = self.document.line_count - 1
+        if self.cursor_location[0] == last_row and self._hist_idx < len(self._history):
+            self._hist_idx += 1
+            if self._hist_idx < len(self._history):
+                self.load_text(self._history[self._hist_idx])
+            else:
+                self.clear()
+        else:
+            self.action_cursor_down()
+
+
+class TranscriptView(VerticalScroll):
+    """Scrolling conversation log with bottom-follow that pauses on scroll-up."""
+
+    def __init__(self, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self._follow = True
+        self._scroll_pending = False
+        self._scroll_mark = 0.0
+
+    def watch_scroll_y(self, old_value: float, new_value: float) -> None:
+        self._follow = new_value >= self.max_scroll_y - 1
+
+    def resume_follow(self) -> None:
+        self._follow = True
+        # Invalidate any pending follow scroll: its stale position mark would
+        # otherwise abort this fresh follow after the user had scrolled up.
+        self._scroll_pending = False
+        self._after_content()
+
+    def _after_content(self) -> None:
+        # Coalesce follow-scrolls into one per refresh: queued scroll_end
+        # animations would otherwise pile up and fire at unpredictable times.
+        if self._follow and not self._scroll_pending:
+            self._scroll_pending = True
+            self._scroll_mark = self.scroll_offset.y
+            self.call_after_refresh(self._do_follow_scroll)
+
+    def _do_follow_scroll(self) -> None:
+        self._scroll_pending = False
+        if not self._follow:
+            return
+        if self.scroll_offset.y < self._scroll_mark - 1:
+            # The user scrolled up while this scroll was pending; the reactive
+            # watch may not have processed yet, so honor the position directly.
+            self._follow = False
+            return
+        self.scroll_end(duration=0, immediate=True)
+
+    def add_user(self, text: str) -> Static:
+        line = Static(f"You: {text}", classes="user-line")
+        self.mount(line)
+        self._after_content()
+        return line
+
+    def add_system(self, text: str, *, error: bool = False) -> Static:
+        line = Static(text, classes="error-line" if error else "system-line")
+        self.mount(line)
+        self._after_content()
+        return line
+
+    def new_assistant(self) -> AssistantMarkdown:
+        block = AssistantMarkdown()
+        self.mount(block)
+        self._after_content()
+        return block
+
+    def new_thinking(self, *, expanded: bool) -> ThinkingBlock:
+        block = ThinkingBlock(expanded=expanded)
+        self.mount(block)
+        self._after_content()
+        return block
+
+    def new_toolcard(self, tool_id: str, name: str, args: object) -> ToolCard:
+        card = ToolCard(tool_id, name, args)
+        self.mount(card)
+        self._after_content()
+        return card
+
+    def render_history(self, items: list[dict[str, Any]], *, cap: int = 100) -> None:
+        """Replay persisted transcript items, pairing tool calls with results."""
+        omitted = max(0, len(items) - cap)
+        if omitted:
+            self.add_system(f"… {omitted} earlier messages omitted (showing last {cap})")
+        cards: dict[str, ToolCard] = {}
+        for item in items[-cap:] if cap else items:
+            role = item.get("role")
+            if role == "user":
+                self.add_user(str(item.get("content") or ""))
+            elif role == "assistant":
+                content = item.get("content")
+                if isinstance(content, str) and content.strip():
+                    self.new_assistant().set_text(content)
+                for tc in item.get("tool_calls") or []:
+                    if not isinstance(tc, dict):
+                        continue
+                    # The transcript validator tolerates a non-dict `function`
+                    # (ToolCall.from_dict treats it as {}), so guard the shape here
+                    # instead of assuming upstream strictness.
+                    fn = tc.get("function")
+                    if not isinstance(fn, dict):
+                        fn = {}
+                    name = fn.get("name") or tc.get("name") or "?"
+                    card = self.new_toolcard(str(tc.get("id")), str(name), fn.get("arguments", ""))
+                    cards[str(tc.get("id"))] = card
+            elif role == "tool":
+                card = cards.pop(str(item.get("tool_call_id")), None)
+                if card is not None:
+                    content = str(item.get("content") or "")
+                    card.mark_done(
+                        is_error=False,
+                        cancelled=False,
+                        elapsed_s=0.0,
+                        content_len=len(content),
+                        output_file=None,
+                    )
+        for card in cards.values():
+            card.mark_interrupted()
