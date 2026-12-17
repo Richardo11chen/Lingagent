@@ -2431,12 +2431,22 @@ def test_btw_zero_main_pollution(tmp_path: Path) -> None:
                 transcript = h.runtime.session_dir / "transcript.json"
                 before = transcript.read_bytes()
                 history_len = len(h.runtime.agent.store.load())
+                usage_before = h.runtime.agent.total_usage
+                trace_before = {
+                    p: p.read_bytes() for p in h.runtime.trace_dir.rglob("*") if p.is_file()
+                }
                 h.app.query_one("#composer", Composer).load_text("/btw BTW q")
                 await pilot.press("enter")
                 await h.app.workers.wait_for_complete()
                 await pilot.pause()
                 assert transcript.read_bytes() == before
                 assert len(h.runtime.agent.store.load()) == history_len
+                # Zero pollution extends to token accounting and trace files.
+                assert h.runtime.agent.total_usage == usage_before
+                trace_after = {
+                    p: p.read_bytes() for p in h.runtime.trace_dir.rglob("*") if p.is_file()
+                }
+                assert trace_after == trace_before
 
     asyncio.run(scenario())
 
@@ -2455,11 +2465,27 @@ def test_btw_flush_and_events_survive_drawer_pruning(tmp_path: Path) -> None:
                 await pilot.press("enter")
                 await _wait_btw_idle(pilot, h.app)
                 drawer = h.app.query_one(BtwDrawer)
-                # Simulate mid-removal pruning deterministically: the drawer is
-                # still in the DOM but its children are gone. The interval flush,
-                # queued events, and status refreshes must all survive it.
+                dview = drawer.query_one(TranscriptView)
+                md = dview.new_assistant()
+                think = dview.new_thinking(expanded=False)
+                await pilot.pause()
+                # Simulate mid-removal pruning: the drawer stays in the DOM but
+                # its children are gone. Prune detaches asynchronously (no sync
+                # flag flips at the await boundary), so wait for the detach
+                # FIRST, then arm dirty buffers — interval ticks in between see
+                # _btw_turn_md=None and no-op, keeping the test deterministic.
                 await drawer.remove_children()
-                await h.app._flush_buffers(force=True)  # must not raise NoMatches
+                deadline = time.monotonic() + 5
+                while md.parent is not None and time.monotonic() < deadline:
+                    await asyncio.sleep(0.01)
+                assert md.parent is None
+                h.app._btw_turn_md = md
+                h.app._btw_turn_text = "dirty body"
+                h.app._btw_turn_think = think
+                h.app._btw_think_text = "dirty think"
+                await h.app._flush_buffers(force=True)  # must not raise or update
+                assert md.current_text == ""  # detached widget was skipped
+                assert think.current_text == ""
                 h.app.post_message(
                     BtwEventMessage(AgentEvent(type="run_end", data={}), h.app._btw_generation)
                 )
@@ -2584,7 +2610,8 @@ def test_btw_reopen_while_ask_in_flight_isolates_generations(tmp_path: Path) -> 
                 await _wait_btw_busy(pilot, h.app)
                 session_b = h.app._btw_session
                 assert session_b is not None and session_b is not session_a
-                assert h.app._btw_generation == gen_a + 1
+                # Close invalidates A's generation; reopen bumps it again.
+                assert h.app._btw_generation > gen_a
                 cancel_b = h.app._btw_cancel
                 gates["A"].set()  # release the OLD ask; its messages arrive late
                 deadline = time.monotonic() + 10
@@ -3533,3 +3560,237 @@ def test_run_tui_app_fatal_path_closes_btw(tmp_path: Path, monkeypatch: pytest.M
     assert captured["session"].is_closed
     assert captured["provider"]._client.is_closed
     assert not captured["app"]._worker_events
+
+
+def test_btw_close_await_window_rejects_ghost_submit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from lingagent.tui.messages import BtwSubmitted
+
+    cfg, home, _work = _make_config(tmp_path)
+
+    async def scenario() -> None:
+        with _Harness(cfg, home, _btw_routing_handler()) as h:
+            async with h.app.run_test(size=(120, 40)) as pilot:
+                await pilot.pause()
+                composer = h.app.query_one("#composer", Composer)
+                composer.load_text("/btw")
+                await pilot.press("enter")
+                await _wait_btw_idle(pilot, h.app)
+                drawer = h.app.query_one(BtwDrawer)
+                session = h.app._btw_session
+                assert session is not None
+                gate = asyncio.Event()
+                entered = asyncio.Event()
+                orig_remove = BtwDrawer.remove
+
+                async def gated_remove(self: BtwDrawer) -> Any:
+                    entered.set()
+                    await gate.wait()  # hold _close_btw suspended at the await
+                    return await orig_remove(self)
+
+                monkeypatch.setattr(BtwDrawer, "remove", gated_remove)
+                composer.focus()
+                await pilot.pause()
+                composer.load_text("/back")
+                # press() waits for the whole event cascade (_wait_for_screen),
+                # which would block on the gated handler: drive it as a task.
+                press_task = asyncio.create_task(pilot.press("enter"))
+                try:
+                    # While the pump is suspended inside the close handler, only
+                    # asyncio.sleep polling is safe: pilot.pause/mount would wait
+                    # for the very pump that is blocked (PR1 hold-lock lesson).
+                    deadline = time.monotonic() + 10
+                    while not entered.is_set() and time.monotonic() < deadline:
+                        await asyncio.sleep(0.02)
+                    assert entered.is_set()
+                    # State was invalidated synchronously BEFORE the await.
+                    assert h.app._btw_session is None
+                    assert h.app._btw_closing is True
+                    # A submit queued behind the suspended close must not start a
+                    # ghost ask on the dying session once the pump drains.
+                    h.app.post_message(BtwSubmitted("BTW ghost", drawer))
+                finally:
+                    gate.set()  # never leave the pump blocked on a failed assert
+                await press_task
+                await h.app.workers.wait_for_complete()
+                await pilot.pause()
+                assert session.is_closed
+                assert session.question_count == 0
+                assert h.app._btw_pending_question is None
+                assert not h.app.query(BtwDrawer)
+
+    asyncio.run(scenario())
+
+
+def test_btw_stale_submit_not_consumed_by_reopen(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from lingagent.tui.messages import BtwSubmitted
+
+    cfg, home, _work = _make_config(tmp_path)
+
+    async def scenario() -> None:
+        with _Harness(cfg, home, _btw_routing_handler()) as h:
+            async with h.app.run_test(size=(120, 40)) as pilot:
+                await pilot.pause()
+                composer = h.app.query_one("#composer", Composer)
+                composer.load_text("/btw")
+                await pilot.press("enter")
+                await _wait_btw_idle(pilot, h.app)
+                drawer = h.app.query_one(BtwDrawer)
+                gate = asyncio.Event()
+                entered = asyncio.Event()
+                orig_remove = BtwDrawer.remove
+
+                async def gated_remove(self: BtwDrawer) -> Any:
+                    entered.set()
+                    await gate.wait()
+                    return await orig_remove(self)
+
+                monkeypatch.setattr(BtwDrawer, "remove", gated_remove)
+                composer.focus()
+                await pilot.pause()
+                composer.load_text("/back")
+                press_task = asyncio.create_task(pilot.press("enter"))
+                try:
+                    deadline = time.monotonic() + 10
+                    while not entered.is_set() and time.monotonic() < deadline:
+                        await asyncio.sleep(0.02)
+                    assert entered.is_set()
+                    # Queue a submit behind the suspended close; it drains after
+                    # the drawer is gone and must not poison the next open cycle.
+                    h.app.post_message(BtwSubmitted("BTW stale", drawer))
+                finally:
+                    gate.set()  # never leave the pump blocked on a failed assert
+                await press_task
+                await h.app.workers.wait_for_complete()
+                await pilot.pause()
+                assert h.app._btw_pending_question is None
+                composer.load_text("/btw")
+                await pilot.press("enter")
+                await _wait_btw_idle(pilot, h.app)
+                session = h.app._btw_session
+                assert session is not None
+                assert session.question_count == 0  # stale question not consumed
+                assert not list(h.app.query_one(BtwDrawer).query(AssistantMarkdown))
+
+    asyncio.run(scenario())
+
+
+def test_btw_submit_refused_while_closing(tmp_path: Path) -> None:
+    cfg, home, _work = _make_config(tmp_path)
+    btw_release = threading.Event()
+
+    async def scenario() -> None:
+        with _Harness(cfg, home, _btw_routing_handler(btw_release=btw_release)) as h:
+            async with h.app.run_test(size=(120, 40)) as pilot:
+                await pilot.pause()
+                h.app.query_one(Composer).load_text("/btw")
+                await pilot.press("enter")
+                await _wait_btw_idle(pilot, h.app)
+                # White-box: the closing flag must refuse new asks even when a
+                # session still exists (defense for direct-call paths). The
+                # handler blocks so a leaked ask would stay observably busy.
+                h.app._btw_closing = True
+                h.app._submit_btw_question("BTW late")
+                await pilot.pause()
+                assert h.app._btw_busy is False
+                assert h.app._btw_pending_question is None
+                view = h.app.query_one(BtwDrawer).query_one(TranscriptView)
+                assert not [c for c in view.children if "user-line" in c.classes]
+                h.app._btw_closing = False
+                btw_release.set()
+                await h.app.workers.wait_for_complete()
+
+    asyncio.run(scenario())
+
+
+def test_btw_event_rechecks_generation_after_await(tmp_path: Path) -> None:
+    from lingagent.core.types import AgentEvent
+    from lingagent.tui.messages import BtwEventMessage
+
+    cfg, home, _work = _make_config(tmp_path)
+
+    async def scenario() -> None:
+        with _Harness(cfg, home, _btw_routing_handler()) as h:
+            async with h.app.run_test(size=(120, 40)) as pilot:
+                await pilot.pause()
+                h.app.query_one(Composer).load_text("/btw")
+                await pilot.press("enter")
+                await _wait_btw_idle(pilot, h.app)
+                gen = h.app._btw_generation
+                # Hold the flush lock so the forced flush inside turn_start
+                # suspends; bump the generation mid-suspension (close/reopen).
+                await h.app._flush_lock.acquire()
+                task = asyncio.create_task(
+                    h.app.on_btw_event_message(
+                        BtwEventMessage(AgentEvent(type="turn_start", data={}, turn=7), gen)
+                    )
+                )
+                await asyncio.sleep(0.05)
+                assert not task.done()
+                h.app._btw_generation += 1
+                h.app._flush_lock.release()
+                await task
+                assert h.app._btw_turn != 7  # stale event dropped after the await
+
+    asyncio.run(scenario())
+
+
+def test_btw_open_post_failure_closes_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from lingagent.tui.messages import BtwOpened
+
+    cfg, home, _work = _make_config(tmp_path)
+    sessions: list[Any] = []
+
+    async def scenario() -> None:
+        with _Harness(cfg, home, _btw_routing_handler()) as h:
+            orig_open = h.runtime.open_btw
+
+            def spy(**kwargs: Any) -> Any:
+                session = orig_open(**kwargs)
+                sessions.append(session)
+                return session
+
+            monkeypatch.setattr(h.runtime, "open_btw", spy)
+            orig_post = h.app.post_message
+
+            def fake_post(message: Any) -> bool:
+                if isinstance(message, BtwOpened):
+                    return False  # pump gone: nobody will adopt the session
+                return orig_post(message)
+
+            monkeypatch.setattr(h.app, "post_message", fake_post)
+            async with h.app.run_test(size=(120, 40)) as pilot:
+                await pilot.pause()
+                h.app.query_one(Composer).load_text("/btw")
+                await pilot.press("enter")
+                await h.app.workers.wait_for_complete()
+                await pilot.pause()
+                assert len(sessions) == 1
+                assert sessions[0].is_closed  # released instead of leaked
+                assert h.app._btw_session is None
+
+    asyncio.run(scenario())
+
+
+def test_btw_double_ctrl_b_single_drawer(tmp_path: Path) -> None:
+    cfg, home, _work = _make_config(tmp_path)
+
+    async def scenario() -> None:
+        with _Harness(cfg, home, _btw_routing_handler()) as h:
+            async with h.app.run_test(size=(120, 40)) as pilot:
+                await pilot.pause()
+                # Two rapid presses: the second open must not mount a duplicate.
+                await pilot.press("ctrl+b")
+                await pilot.press("ctrl+b")
+                await pilot.pause()
+                await h.app.workers.wait_for_complete()
+                await pilot.pause()
+                assert len(h.app.query(BtwDrawer)) == 1
+                assert h.app.return_code is None  # no DuplicateIds crash
+
+    asyncio.run(scenario())

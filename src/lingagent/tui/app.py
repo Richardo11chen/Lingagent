@@ -157,6 +157,7 @@ class LingAgentTUIApp(App):
         self._btw_ask_done: threading.Event | None = None
         self._btw_pending_question: str | None = None
         self._btw_closing = False
+        self._btw_mounting = False
         # Open-cycle counter: every worker message carries the generation it was
         # scheduled with, so late messages from a closed/replaced session cannot
         # mutate the current drawer's state (busy flag, cancel event, transcript).
@@ -249,6 +250,11 @@ class LingAgentTUIApp(App):
             self._btw_session.close()
             self._btw_session = None
 
+    def _main_transcript(self) -> TranscriptView:
+        # Explicit id: with the drawer mounted there are two TranscriptViews;
+        # never rely on DOM order to pick the main one.
+        return self.query_one("#transcript", TranscriptView)
+
     def _refresh_header(self) -> None:
         self.query_one(HeaderBar).set_state(
             profile=self.config.profile,
@@ -293,7 +299,7 @@ class LingAgentTUIApp(App):
         self._main_cancel = threading.Event()
         self._badge = "THINKING"
         self._refresh_header()
-        view = self.query_one(TranscriptView)
+        view = self._main_transcript()
         view.resume_follow()
         view.add_user(text)
         # Register the completion event in the UI thread BEFORE scheduling, so a
@@ -322,7 +328,7 @@ class LingAgentTUIApp(App):
             return
         self._main_busy = False
         self._main_cancel = None
-        view = self.query_one(TranscriptView)
+        view = self._main_transcript()
         if message.error is not None:
             view.add_system(
                 f"[run error] {type(message.error).__name__}: {message.error}", error=True
@@ -346,7 +352,7 @@ class LingAgentTUIApp(App):
         event = message.event
         kind = event.type
         data = event.data
-        view = self.query_one(TranscriptView)
+        view = self._main_transcript()
         if kind == "run_start":
             self._badge = "THINKING"
             self._refresh_header()
@@ -414,7 +420,7 @@ class LingAgentTUIApp(App):
             self._refresh_footer()
 
     def _on_llm_delta(self, data: dict[str, Any]) -> None:
-        view = self.query_one(TranscriptView)
+        view = self._main_transcript()
         kind = data.get("kind")
         text = data.get("text") or ""
         if kind == "text" and text:
@@ -455,14 +461,20 @@ class LingAgentTUIApp(App):
                 self._turn_think.set_text(self._think_text)
             view._after_content()
             # The drawer's streaming buffers flush under the same lock, so the
-            # reentrancy guarantee covers both transcripts.
+            # reentrancy guarantee covers both transcripts. The parent check
+            # skips widgets already detached by pruning (is_mounted stays True
+            # forever and is_running lags until the pump closes — both verified
+            # against Textual 8.2.8). The residual mid-prune window is benign:
+            # update() on a closing pump is a no-op.
             if (
                 self._btw_turn_md is not None
+                and self._btw_turn_md.parent is not None
                 and self._btw_turn_text != self._btw_turn_md.current_text
             ):
                 await self._btw_turn_md.set_text(self._btw_turn_text)
             if (
                 self._btw_turn_think is not None
+                and self._btw_turn_think.parent is not None
                 and self._btw_think_text != self._btw_turn_think.current_text
             ):
                 self._btw_turn_think.set_text(self._btw_think_text)
@@ -530,7 +542,7 @@ class LingAgentTUIApp(App):
         parts = text.split(None, 1)
         cmd = parts[0]
         arg = parts[1] if len(parts) > 1 else ""
-        view = self.query_one(TranscriptView)
+        view = self._main_transcript()
         if cmd in ("/exit", "/quit"):
             await self.action_quit()
             return
@@ -623,7 +635,7 @@ class LingAgentTUIApp(App):
         self._compact_busy = False
         self._badge = "IDLE"
         self._refresh_header()
-        view = self.query_one(TranscriptView)
+        view = self._main_transcript()
         if message.error is not None:
             view.add_system(
                 f"[compact error] {type(message.error).__name__}: {message.error}", error=True
@@ -633,7 +645,7 @@ class LingAgentTUIApp(App):
         self._refresh_footer()
 
     def _cmd_clone(self, arg: str) -> None:
-        view = self.query_one(TranscriptView)
+        view = self._main_transcript()
         try:
             target = resolve_session_target(
                 arg,
@@ -651,7 +663,7 @@ class LingAgentTUIApp(App):
         )
 
     def _cmd_fork(self, arg: str) -> None:
-        view = self.query_one(TranscriptView)
+        view = self._main_transcript()
         try:
             items = read_transcript_items(self.runtime.session_dir)
         except (LingAgentError, OSError, ValueError) as exc:
@@ -692,7 +704,7 @@ class LingAgentTUIApp(App):
         )
 
     async def _cmd_rewind(self, arg: str) -> None:
-        view = self.query_one(TranscriptView)
+        view = self._main_transcript()
         if not arg:
             try:
                 records = self.runtime.list_checkpoints()
@@ -792,11 +804,23 @@ class LingAgentTUIApp(App):
             if question:
                 self._submit_btw_question(question)
             return
+        if self._btw_mounting:
+            # Defensive: the pump serializes opens and mount() inserts into the
+            # DOM before yielding (verified on 8.2.8), so this is unreachable
+            # today; kept as cheap insurance against reentrant direct calls.
+            return
+        self._btw_mounting = True
         self._btw_closing = False
         self._btw_generation += 1
         self._btw_pending_question = question
-        await self.mount(BtwDrawer(id="btw-drawer"))
-        self.query_one(BtwDrawer).focus_input()
+        try:
+            await self.mount(BtwDrawer(id="btw-drawer"))
+        finally:
+            self._btw_mounting = False
+        drawer = self._btw_drawer()
+        if drawer is None:
+            return  # removed while mounting (e.g. shutdown began)
+        drawer.focus_input()
         # open_btw reads the transcript from disk; keep it off the UI thread.
         done = threading.Event()
         with self._worker_lock:
@@ -804,6 +828,8 @@ class LingAgentTUIApp(App):
         self._open_btw_worker(done, self._btw_generation)
 
     def _submit_btw_question(self, question: str) -> None:
+        if self._btw_closing:
+            return  # a queued submit must not start an ask on the dying session
         if self._btw_session is None:
             # Still opening: queue the question; BtwOpened starts it.
             self._btw_pending_question = question
@@ -847,7 +873,10 @@ class LingAgentTUIApp(App):
 
         try:
             session = self.runtime.open_btw(on_event=on_event)
-            self.post_message(BtwOpened(session, generation))
+            # If the pump is gone (fatal shutdown), post_message returns False
+            # and nobody will ever adopt the session: release it here.
+            if self._shutting_down or not self.post_message(BtwOpened(session, generation)):
+                self._close_stale_session(session)
         except Exception as exc:
             self.post_message(BtwOpenFailed(exc, generation))
         finally:
@@ -946,7 +975,7 @@ class LingAgentTUIApp(App):
             return  # stale failure from a replaced open-cycle
         if self._shutting_down:
             return
-        self.query_one(TranscriptView).add_system(
+        self._main_transcript().add_system(
             f"[btw error] {type(message.error).__name__}: {message.error}", error=True
         )
         await self._remove_btw_drawer()
@@ -1038,24 +1067,35 @@ class LingAgentTUIApp(App):
         self._btw_closing = True
         if self._btw_cancel is not None:
             self._btw_cancel.set()
+        # Snapshot AND invalidate synchronously before the await: while
+        # drawer.remove() suspends, the pump may deliver a queued submit or a
+        # reopen. Clearing state only after the await let a ghost ask start on
+        # the dying session (closer would not wait for it) and let a fast reopen
+        # have its fresh state wiped by the resuming close.
         session = self._btw_session
         ask_done = self._btw_ask_done
-        await drawer.remove()
-        self._reset_btw_render_state()
-        if not self._shutting_down:
-            self.query_one("#composer", Composer).focus()
-        if session is None:
-            # open_btw still in flight: BtwOpened / BtwOpenFailed cleans up.
-            self._btw_closing = False
-            return
+        self._btw_generation += 1
+        gen = self._btw_generation
         self._btw_session = None
         self._btw_busy = False
         self._btw_cancel = None
         self._btw_ask_done = None
+        self._btw_pending_question = None
+        self._reset_btw_render_state()
+        await drawer.remove()
+        # Never overwrite runtime state after the await: a reopen may already
+        # own it. Only restore focus when no new drawer took over.
+        if not self._shutting_down and self._btw_drawer() is None:
+            self.query_one("#composer", Composer).focus()
+        if session is None:
+            # open_btw still in flight: its BtwOpened is now stale (generation
+            # bumped) and closes the session itself.
+            self._btw_closing = False
+            return
         done = threading.Event()
         with self._worker_lock:
             self._worker_events.add(done)
-        self._btw_close_worker(session, ask_done, done, self._btw_generation)
+        self._btw_close_worker(session, ask_done, done, gen)
 
     async def _remove_btw_drawer(self) -> None:
         drawer = self._btw_drawer()
@@ -1087,6 +1127,15 @@ class LingAgentTUIApp(App):
             busy=self._btw_busy,
         )
 
+    def _btw_event_stale(self, message: BtwEventMessage) -> bool:
+        # Re-check after every await: a forced flush or Markdown update can
+        # suspend while the drawer is closed/reopened, invalidating this event.
+        return (
+            message.generation != self._btw_generation
+            or self._shutting_down
+            or self._btw_drawer() is None
+        )
+
     async def on_btw_event_message(self, message: BtwEventMessage) -> None:
         if message.generation != self._btw_generation:
             return  # stale event from a closed/replaced session
@@ -1106,6 +1155,8 @@ class LingAgentTUIApp(App):
             self._refresh_btw_status()
         elif kind == "turn_start":
             await self._flush_buffers(force=True)
+            if self._btw_event_stale(message):
+                return
             self._btw_turn = event.turn if event.turn is not None else self._btw_turn + 1
             self._btw_turn_md = None
             self._btw_turn_think = None
@@ -1128,9 +1179,13 @@ class LingAgentTUIApp(App):
                 self._btw_turn_md = view.new_assistant()
                 self._btw_turn_text = content
                 await self._btw_turn_md.set_text(content)
+                if self._btw_event_stale(message):
+                    return
             self._refresh_btw_status()
         elif kind == "tool_start":
             await self._flush_buffers(force=True)
+            if self._btw_event_stale(message):
+                return
             key = (self._btw_turn, str(data.get("id")))
             self._btw_toolcards[key] = view.new_toolcard(
                 str(data.get("id")), str(data.get("name")), data.get("args")
@@ -1167,12 +1222,14 @@ class LingAgentTUIApp(App):
             view.add_system(f"[error] {data.get('error')}", error=True)
         elif kind == "run_end":
             await self._flush_buffers(force=True)
+            if self._btw_event_stale(message):
+                return
             self._refresh_btw_status()
 
     # --- resume replay & warnings ---
 
     def _replay_history(self) -> None:
-        view = self.query_one(TranscriptView)
+        view = self._main_transcript()
         try:
             items = read_transcript_items(self.runtime.session_dir)
         except (LingAgentError, OSError, ValueError) as exc:
@@ -1187,7 +1244,7 @@ class LingAgentTUIApp(App):
     def on_trace_warning_message(self, message: TraceWarningMessage) -> None:
         if self._shutting_down:
             return
-        self.query_one(TranscriptView).add_system(f"[trace] {message.text}")
+        self._main_transcript().add_system(f"[trace] {message.text}")
 
 
 def run_tui_app(
