@@ -2048,6 +2048,7 @@ def _btw_routing_handler(
     btw_release: threading.Event | None = None,
     *,
     btw_tool_call: bool = False,
+    reached: dict[str, Any] | None = None,
 ) -> Any:
     """Route by the last user message: BTW-prefixed prompts are side-session turns."""
 
@@ -2059,6 +2060,8 @@ def _btw_routing_handler(
                 last_user = m.get("content") or ""
                 break
         if isinstance(last_user, str) and last_user.startswith("BTW"):
+            if reached is not None:
+                reached["btw"] = True
             if btw_release is not None:
                 btw_release.wait(timeout=30)
             if btw_tool_call:
@@ -2254,11 +2257,14 @@ def test_btw_esc_cancels_only_btw_while_main_runs(tmp_path: Path) -> None:
                     await pilot.pause()
                     await asyncio.sleep(0.02)
                 assert h.app._btw_busy is True
+                btw_cancel = h.app._btw_cancel
+                main_cancel = h.app._main_cancel
+                assert btw_cancel is not None and main_cancel is not None
                 await pilot.press("escape")
                 await pilot.pause()
                 # Esc cancelled the side answer only; the main cancel is untouched.
-                assert h.app._btw_cancel is not None and h.app._btw_cancel.is_set()
-                assert h.app._main_cancel is not None and not h.app._main_cancel.is_set()
+                assert btw_cancel.is_set()
+                assert not main_cancel.is_set()
                 btw_release.set()
                 deadline = time.monotonic() + 10
                 drawer = h.app.query_one(BtwDrawer)
@@ -2339,17 +2345,24 @@ def test_btw_close_paths_back_esc_button(tmp_path: Path) -> None:
 def test_btw_close_waits_ask_worker_before_session_close(tmp_path: Path) -> None:
     cfg, home, _work = _make_config(tmp_path)
     btw_release = threading.Event()
+    reached: dict[str, Any] = {}
 
     async def scenario() -> None:
-        with _Harness(cfg, home, _btw_routing_handler(btw_release=btw_release)) as h:
+        with _Harness(
+            cfg, home, _btw_routing_handler(btw_release=btw_release, reached=reached)
+        ) as h:
             async with h.app.run_test(size=(120, 40)) as pilot:
                 await pilot.pause()
                 h.app.query_one(Composer).load_text("/btw BTW slow")
                 await pilot.press("enter")
+                # Wait for the handler to be reached: closing before the worker
+                # runs would let agent.run short-circuit pre-request and the
+                # session would close immediately (platform thread timing).
                 deadline = time.monotonic() + 10
-                while not h.app._btw_busy and time.monotonic() < deadline:
+                while not reached.get("btw") and time.monotonic() < deadline:
                     await pilot.pause()
                     await asyncio.sleep(0.02)
+                assert reached.get("btw")
                 session = h.app._btw_session
                 assert session is not None
                 main_composer = h.app.query_one("#composer", Composer)
@@ -2393,6 +2406,7 @@ def test_exit_closes_open_btw(tmp_path: Path) -> None:
         # Block until the app's btw cancel event is set: quit must signal it
         # before the executor shutdown, or this worker would hang the exit.
         # Read it live from the app: the event is created when the ask starts.
+        holder["reached"] = True
         app = holder.get("app")
         cancel = getattr(app, "_btw_cancel", None)
         if cancel is not None:
@@ -2408,10 +2422,15 @@ def test_exit_closes_open_btw(tmp_path: Path) -> None:
                 await pilot.pause()
                 h.app.query_one(Composer).load_text("/btw BTW slow")
                 await pilot.press("enter")
+                # Wait until the handler is actually reached: busy is set on the
+                # UI thread before the worker runs, and quitting too early lets
+                # agent.run short-circuit at the pre-request cancel check (the
+                # handler would never run — platform-dependent thread timing).
                 deadline = time.monotonic() + 10
-                while not h.app._btw_busy and time.monotonic() < deadline:
+                while not holder.get("reached") and time.monotonic() < deadline:
                     await pilot.pause()
                     await asyncio.sleep(0.02)
+                assert holder.get("reached")
                 session = h.app._btw_session
                 assert session is not None
                 await h.app.action_quit()
@@ -3095,11 +3114,16 @@ def test_btw_ctrl_c_cancels_side_answer(tmp_path: Path) -> None:
                 h.app.query_one(Composer).load_text("/btw BTW slow")
                 await pilot.press("enter")
                 await _wait_btw_busy(pilot, h.app)
+                # Capture the event object: if the worker short-circuits and
+                # finishes during the pause, the app field is reset to None,
+                # but the captured event still proves Ctrl+C signalled it.
+                cancel = h.app._btw_cancel
+                assert cancel is not None
                 # Focus is the drawer input with no selection: Ctrl+C mirrors the
                 # tri-state and cancels the side answer (not quit, not main).
                 await pilot.press("ctrl+c")
                 await pilot.pause()
-                assert h.app._btw_cancel is not None and h.app._btw_cancel.is_set()
+                assert cancel.is_set()
                 assert h.app.return_code is None
                 btw_release.set()
                 deadline = time.monotonic() + 10
