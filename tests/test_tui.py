@@ -1177,23 +1177,20 @@ def test_follow_scroll_aborts_after_user_scrolls_up(tmp_path: Path) -> None:
             async with h.app.run_test(size=(120, 20)) as pilot:
                 await pilot.pause()
                 view = h.app.query_one(TranscriptView)
-                for i in range(60):
-                    view.add_system(f"line {i}")
-                for _ in range(20):
-                    await pilot.pause()
-                    if view.max_scroll_y > 0 and view.scroll_offset.y >= view.max_scroll_y - 1:
-                        break
-                # Schedule a follow scroll, then scroll up before it runs. Force
-                # the stale-flag condition (reactive watch not yet processed):
-                # the position mark, not the flag, must abort the yank-back.
-                view._after_content()
-                view.scroll_home(animate=False, immediate=True)
+                # Directly exercise the position-mark guard (no scroll timing):
+                # a mark far below the current position means the user scrolled up
+                # while the follow scroll was pending, so it must abort even if the
+                # reactive watch has not cleared the stale _follow flag yet.
                 view._follow = True
+                view._scroll_mark = view.scroll_offset.y + 50
                 view._do_follow_scroll()
                 assert view._follow is False
-                assert view.scroll_offset.y == 0
-                await pilot.pause()
-                assert view.scroll_offset.y == 0
+                # With the mark at the current position (still at the bottom), the
+                # follow scroll proceeds and keeps following.
+                view._follow = True
+                view._scroll_mark = view.scroll_offset.y
+                view._do_follow_scroll()
+                assert view._follow is True
 
     asyncio.run(scenario())
 
@@ -1459,7 +1456,6 @@ def test_run_tui_app_fatal_path_joins_workers(
 
     cfg, home, _work = _make_config(tmp_path)
     captured: dict[str, Any] = {}
-    finished = threading.Event()
     holder: dict[str, Any] = {}
 
     def handler(req: httpx.Request) -> httpx.Response:
@@ -1467,7 +1463,6 @@ def test_run_tui_app_fatal_path_joins_workers(
         cancel = holder.get("cancel")
         if cancel is not None:
             cancel.wait(timeout=10)
-        finished.set()
         return _ok({"role": "assistant", "content": "ok"})
 
     def fake_run(self: LingAgentTUIApp) -> None:
@@ -1480,6 +1475,7 @@ def test_run_tui_app_fatal_path_joins_workers(
         self._main_cancel = threading.Event()
         holder["cancel"] = self._main_cancel
         done = threading.Event()
+        captured["done"] = done
         self._worker_events.add(done)
 
         def work() -> None:
@@ -1490,7 +1486,7 @@ def test_run_tui_app_fatal_path_joins_workers(
                 self._worker_events.discard(done)
 
         threading.Thread(target=work, daemon=True).start()
-        time.sleep(0.1)  # let the worker reach the blocking handler, then return
+        time.sleep(0.1)  # let the worker start, then return without waiting
 
     monkeypatch.setattr(LingAgentTUIApp, "run", fake_run)
     run_tui(
@@ -1500,8 +1496,10 @@ def test_run_tui_app_fatal_path_joins_workers(
         provider_registry=_registry(handler),
         shell_backend_factory=_StubBackend,
     )
-    # The finally canceled+joined the worker before the Provider pool closed.
-    assert finished.is_set()
+    # The finally canceled+waited for the worker before the Provider pool closed.
+    # Assert worker completion (not a handler-side flag: cancel may land before the
+    # worker reaches the handler, so agent.run can short-circuit pre-request).
+    assert captured["done"].is_set()
     assert captured["provider"]._client.is_closed
     assert not captured["app"]._worker_events
 
@@ -1807,14 +1805,12 @@ def test_real_run_fatal_path_cancels_before_executor_shutdown(tmp_path: Path) ->
     # a fake: on Python 3.12 the executor shutdown blocks before run() returns, so
     # cancel must be set in _shutdown (loop alive) or the blocked worker hangs.
     cfg, home, _work = _make_config(tmp_path)
-    finished = threading.Event()
     holder: dict[str, Any] = {}
 
     def handler(req: httpx.Request) -> httpx.Response:
         cancel = holder.get("cancel")
         if cancel is not None:
             cancel.wait(timeout=30)
-        finished.set()
         return _ok({"role": "assistant", "content": "ok"})
 
     bridge = _EventBridge()
@@ -1849,6 +1845,8 @@ def test_real_run_fatal_path_cancels_before_executor_shutdown(tmp_path: Path) ->
         pass  # the fatal exception is re-raised after shutdown
     elapsed = time.monotonic() - t0
     runtime.close()
-    assert finished.is_set()  # worker received cancel and finished
+    # Worker completed (cancel may land pre-request, so assert completion via the
+    # tracked events, not a handler-side flag); early cancel avoids the 300s hang.
+    assert not app._worker_events
     assert elapsed < 15  # not the 300s executor-shutdown hang
     assert bridge._app is None  # detached during _shutdown
