@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator
+from dataclasses import fields
 import io
 import json
 import os
@@ -31,7 +32,7 @@ from lingagent.core.io import PathAccessError, atomic_write_bytes
 from lingagent.core.types import AgentEvent, AgentRunResult, AuthError, ShellRunResult, Usage
 from lingagent.prompts import load_prompt
 from lingagent.providers import OpenAIChatProvider, ProviderRegistry
-from lingagent.runtime import create_runtime
+from lingagent.runtime import RuntimeConfig, create_runtime, resolve_runtime_config
 from lingagent.trace import reconstruct_request
 
 
@@ -259,6 +260,24 @@ def test_config_precedence_and_dual_user_toml(tmp_path: Path) -> None:
     assert cfg4.session_dir == (custom_cwd / "sess").resolve(strict=False)
     assert cfg4.model == "gpt-trimmed"
     assert cfg4.api_key_env == "CUSTOM_KEY"
+
+
+def test_load_config_forwards_all_runtime_fields(tmp_path: Path) -> None:
+    home, workdir = _make_home_and_work(tmp_path)
+    (workdir / "lingagent.toml").write_text(
+        'model = "gpt-test"\nredact_env_keys = ["MY_SECRET", "GH_TOKEN"]\n',
+        encoding="utf-8",
+    )
+    cfg = load_config(["--workdir", str(workdir)], env={}, home=home, cwd=workdir)
+    # Regression: the hand-written field copy used to silently reset
+    # redact_env_keys to (), disabling configured redaction on the CLI path.
+    assert cfg.redact_env_keys == ("MY_SECRET", "GH_TOKEN")
+
+    # Structural guard: every RuntimeConfig field must survive the CLI layer,
+    # so future additions cannot be silently dropped again.
+    rt_cfg = resolve_runtime_config(workdir=workdir, env={}, home=home, cwd=workdir)
+    for f in fields(RuntimeConfig):
+        assert getattr(cfg, f.name) == getattr(rt_cfg, f.name), f.name
 
 
 def test_help_text_and_empty_prompt_rejected(tmp_path: Path) -> None:
