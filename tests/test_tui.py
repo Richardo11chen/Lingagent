@@ -835,14 +835,28 @@ def test_delta_throttle_batching_and_reentrancy(tmp_path: Path) -> None:
                 await h.app._flush_buffers(force=True)
                 md = h.app.query_one(AssistantMarkdown)
                 assert md.current_text == "abcd"
-                # Reentrancy: a busy flush skips non-forced ticks, force still lands.
+                # Reentrancy: while a flush holds the lock, a non-forced tick is
+                # skipped (merged into the next round); once free it lands.
                 h.app._on_llm_delta({"kind": "text", "text": "e"})
-                h.app._flush_busy = True
-                await h.app._flush_buffers()
-                assert md.current_text == "abcd"
-                h.app._flush_busy = False
+                await h.app._flush_lock.acquire()
+                try:
+                    await h.app._flush_buffers()
+                    assert md.current_text == "abcd"
+                finally:
+                    h.app._flush_lock.release()
                 await h.app._flush_buffers()
                 assert md.current_text == "abcde"
+                # A forced flush serializes behind the lock (waits), unlike a
+                # non-forced tick which skips. Drive it as a task (not a message
+                # handler) so holding the lock does not deadlock pilot.pause.
+                h.app._on_llm_delta({"kind": "text", "text": "f"})
+                await h.app._flush_lock.acquire()
+                task = asyncio.create_task(h.app._flush_buffers(force=True))
+                await asyncio.sleep(0.05)
+                assert not task.done()  # force waits on the held lock
+                h.app._flush_lock.release()
+                await task
+                assert md.current_text == "abcdef"
 
     asyncio.run(scenario())
 
@@ -1577,12 +1591,10 @@ def test_force_flush_and_event_triggered_flush(tmp_path: Path) -> None:
             async with h.app.run_test(size=(120, 40)) as pilot:
                 await pilot.pause()
                 h.app._on_llm_delta({"kind": "text", "text": "buf"})
-                # force=True bypasses the reentrancy guard.
-                h.app._flush_busy = True
+                # A forced flush lands the buffered text immediately.
                 await h.app._flush_buffers(force=True)
                 md1 = h.app.query_one(AssistantMarkdown)
                 assert md1.current_text == "buf"
-                h.app._flush_busy = False
                 # turn_start force-flushes the pending buffer into the current
                 # turn's markdown, then resets for the next turn.
                 h.app._on_llm_delta({"kind": "text", "text": "X"})
@@ -1723,9 +1735,7 @@ def test_tool_start_forces_flush(tmp_path: Path) -> None:
             async with h.app.run_test(size=(120, 40)) as pilot:
                 await pilot.pause()
                 h.app._on_llm_delta({"kind": "text", "text": "pending body"})
-                # Busy guard blocks non-forced flushes: only tool_start's force
-                # flush can land the buffer now (a periodic tick would not).
-                h.app._flush_busy = True
+                # tool_start force-flushes the pending buffer and switches the badge.
                 h.bridge.on_event(
                     AgentEvent(
                         type="tool_start",
@@ -1734,7 +1744,6 @@ def test_tool_start_forces_flush(tmp_path: Path) -> None:
                     )
                 )
                 await pilot.pause()
-                h.app._flush_busy = False
                 assert h.app.query_one(AssistantMarkdown).current_text == "pending body"
                 assert "[TOOL: read_file]" in str(h.app.query_one(HeaderBar).content)
 
@@ -1850,3 +1859,173 @@ def test_real_run_fatal_path_cancels_before_executor_shutdown(tmp_path: Path) ->
     assert not app._worker_events
     assert elapsed < 15  # not the 300s executor-shutdown hang
     assert bridge._app is None  # detached during _shutdown
+
+
+def test_markup_disabled_no_crash_or_swallow(tmp_path: Path) -> None:
+    cfg, home, work = _make_config(tmp_path)
+    (work / "note.txt").write_text("body", encoding="utf-8")
+
+    async def scenario() -> None:
+        with _Harness(cfg, home, lambda req: _ok({"role": "assistant", "content": "ok"})) as h:
+            async with h.app.run_test(size=(120, 40)) as pilot:
+                await pilot.pause()
+                view = h.app.query_one(TranscriptView)
+                # Uncontrolled text with Rich markup syntax must render literally,
+                # neither swallowed ([red]) nor crashing on a stray close tag ([/]).
+                composer = h.app.query_one(Composer)
+                composer.load_text("hi [/] [red]raw[/] a[/b]")
+                await pilot.press("enter")
+                await pilot.pause()
+                assert h.app.return_code is None  # no MarkupError fatal exit
+                user_lines = [
+                    str(getattr(c, "content", ""))
+                    for c in view.children
+                    if "user-line" in c.classes
+                ]
+                assert any("[/]" in t and "[red]raw[/]" in t for t in user_lines)
+                # Thinking and tool args likewise render bracket text literally.
+                h.app._on_llm_delta({"kind": "thinking", "text": "ponder [/bold] [x]"})
+                await h.app._flush_buffers(force=True)
+                block = h.app.query_one(ThinkingBlock)
+                assert block.current_text == "ponder [/bold] [x]"
+                block.set_expanded(True)  # collapsed view shows only a summary
+                await pilot.pause()
+                assert "[/bold]" in str(block.content)
+                card = view.new_toolcard("c1", "bash", {"command": "echo [/] [red]x[/]"})
+                await pilot.pause()
+                assert "[/]" in str(card.content)
+                assert h.app.return_code is None
+
+    asyncio.run(scenario())
+
+
+def test_rewind_strict_flag_parsing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from lingagent.context.checkpoint import CheckpointRecord
+    from lingagent.runtime import RewindResult
+
+    cfg, home, _work = _make_config(tmp_path)
+    rec = CheckpointRecord(id="cp-0001", created_at="2026-12-17", label="seed", message_count=1)
+    result = RewindResult(
+        checkpoint=rec,
+        mode="chat",
+        chat_reverted=True,
+        code_reverted=False,
+        pre_rewind_checkpoint=None,
+        restored_paths=(),
+        deleted_paths=(),
+        skipped_gitlinks=(),
+        note=None,
+    )
+    calls: list[tuple[str, str]] = []
+
+    def fake_rewind(cp_id: str, *, mode: str = "both") -> RewindResult:
+        calls.append((cp_id, mode))
+        return result
+
+    async def scenario() -> None:
+        with _Harness(cfg, home, lambda req: _ok({"role": "assistant", "content": "ok"})) as h:
+            monkeypatch.setattr(h.runtime, "rewind", fake_rewind)
+            async with h.app.run_test(size=(120, 40)) as pilot:
+                await pilot.pause()
+                composer = h.app.query_one(Composer)
+                view = h.app.query_one(TranscriptView)
+
+                async def run_cmd(text: str) -> None:
+                    composer.load_text(text)
+                    await pilot.press("enter")
+                    await pilot.pause()
+
+                # Typo flag must NOT silently fall back to mode="both".
+                await run_cmd("/rewind cp-0001 --chat-only")
+                assert any("Unknown flag" in t for t in _system_texts(view))
+                assert calls == []
+                # Conflicting flags rejected.
+                await run_cmd("/rewind cp-0001 --chat --code")
+                assert any("at most one" in t for t in _system_texts(view))
+                assert calls == []
+                # Extra argument rejected.
+                await run_cmd("/rewind cp-0001 extra")
+                assert any("Unexpected extra argument" in t for t in _system_texts(view))
+                assert calls == []
+                # Missing id reports usage.
+                await run_cmd("/rewind --chat")
+                assert any("Missing checkpoint id" in t for t in _system_texts(view))
+                assert calls == []
+                # Arbitrary order accepted: flag before id.
+                await run_cmd("/rewind --chat cp-0001")
+                assert calls == [("cp-0001", "chat")]
+
+    asyncio.run(scenario())
+
+
+def test_max_turns_notice(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from lingagent.core.types import AgentRunResult
+
+    cfg, home, _work = _make_config(tmp_path)
+
+    async def scenario() -> None:
+        with _Harness(cfg, home, lambda req: _ok({"role": "assistant", "content": "ok"})) as h:
+            monkeypatch.setattr(
+                h.runtime.agent,
+                "run",
+                lambda *a, **k: AgentRunResult(status="max_turns", turns=5),
+            )
+            async with h.app.run_test(size=(120, 40)) as pilot:
+                await pilot.pause()
+                h.app.query_one(Composer).load_text("loop forever")
+                await pilot.press("enter")
+                await h.app.workers.wait_for_complete()
+                await pilot.pause()
+                texts = _system_texts(h.app.query_one(TranscriptView))
+                assert any("[stopped: reached max_turns (5)]" in t for t in texts)
+                assert "[IDLE]" in str(h.app.query_one(HeaderBar).content)
+
+    asyncio.run(scenario())
+
+
+def test_status_shows_trace_dir(tmp_path: Path) -> None:
+    cfg, home, _work = _make_config(tmp_path)
+
+    async def scenario() -> None:
+        with _Harness(cfg, home, lambda req: _ok({"role": "assistant", "content": "ok"})) as h:
+            async with h.app.run_test(size=(120, 40)) as pilot:
+                await pilot.pause()
+                h.app.query_one(Composer).load_text("/status")
+                await pilot.press("enter")
+                await pilot.pause()
+                texts = _system_texts(h.app.query_one(TranscriptView))
+                assert any("session:" in t for t in texts)
+                assert any("trace:" in t for t in texts)
+
+    asyncio.run(scenario())
+
+
+def test_render_history_duplicate_orphan_interrupted(tmp_path: Path) -> None:
+    cfg, home, _work = _make_config(tmp_path)
+    items = [
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [{"id": "dup", "function": {"name": "bash", "arguments": "{}"}}],
+        },
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [{"id": "dup", "function": {"name": "bash", "arguments": "{}"}}],
+        },
+        {"role": "tool", "tool_call_id": "dup", "content": "result"},
+    ]
+
+    async def scenario() -> None:
+        with _Harness(cfg, home, lambda req: _ok({"role": "assistant", "content": "ok"})) as h:
+            async with h.app.run_test(size=(120, 40)) as pilot:
+                await pilot.pause()
+                h.app.query_one(TranscriptView).render_history(items)
+                await pilot.pause()
+                cards = list(h.app.query(ToolCard))
+                assert len(cards) == 2
+                # The first (orphaned by the repeat) is retired, not left running.
+                assert "interrupted" in str(cards[0].content)
+                assert "ok" in str(cards[1].content)
+
+    asyncio.run(scenario())

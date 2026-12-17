@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Callable, Mapping
 from pathlib import Path
 import sys
 import threading
 import time
-from typing import Any
+from typing import Any, Literal
 
 from textual import work
 from textual.app import App, ComposeResult
@@ -118,7 +119,7 @@ class LingAgentTUIApp(App):
         self._think_text = ""
         self._toolcards: dict[tuple[int, str], ToolCard] = {}
         self._tool_started: dict[tuple[int, str], float] = {}
-        self._flush_busy = False
+        self._flush_lock = asyncio.Lock()
         self._thinking_expanded = show_thinking
         self._last_ctrl_c = 0.0
         # Per-worker completion events, tracked so run_tui_app can cancel and wait
@@ -127,6 +128,9 @@ class LingAgentTUIApp(App):
         # joins: @work(thread=True) runs on persistent executor threads that never
         # exit, so joining the thread would hang.
         self._worker_events: set[threading.Event] = set()
+        # Guards _worker_events across the UI thread (add), worker threads
+        # (discard), and the cleanup snapshot, which run concurrently.
+        self._worker_lock = threading.Lock()
 
     # --- layout & lifecycle ---
 
@@ -149,7 +153,10 @@ class LingAgentTUIApp(App):
         # the Provider pool is released by run_tui_app's context exit afterwards.
         if self._main_cancel is not None:
             self._main_cancel.set()
-        await self.workers.wait_for_complete()
+        try:
+            await self.workers.wait_for_complete()
+        except Exception:
+            pass  # a failed/cancelled worker must not block exit
         self.bridge.detach()
         self.exit()
 
@@ -179,7 +186,9 @@ class LingAgentTUIApp(App):
         """
         if self._main_cancel is not None:
             self._main_cancel.set()
-        for done in list(self._worker_events):
+        with self._worker_lock:
+            pending = list(self._worker_events)
+        for done in pending:
             if not done.wait(timeout):
                 # Bounded-wait invariant: a worker still running past the timeout
                 # (e.g. a compact call with no cancel path) is abandoned so exit
@@ -214,9 +223,13 @@ class LingAgentTUIApp(App):
             return
         if self._main_busy or self._compact_busy:
             if self._main_busy:
-                self.notify("Main task running — press Esc to interrupt.", severity="warning")
+                self.notify(
+                    "Main task running — press Esc to interrupt.", severity="warning", markup=False
+                )
             else:
-                self.notify("Compaction in progress — please wait.", severity="warning")
+                self.notify(
+                    "Compaction in progress — please wait.", severity="warning", markup=False
+                )
             return
         self._start_main(text)
 
@@ -224,7 +237,7 @@ class LingAgentTUIApp(App):
         try:
             self.runtime.create_checkpoint(label=text)
         except Exception as exc:
-            self.notify(f"Checkpoint skipped: {exc}", severity="warning")
+            self.notify(f"Checkpoint skipped: {exc}", severity="warning", markup=False)
         self._main_busy = True
         self._main_cancel = threading.Event()
         self._badge = "THINKING"
@@ -235,20 +248,23 @@ class LingAgentTUIApp(App):
         # Register the completion event in the UI thread BEFORE scheduling, so a
         # concurrent cleanup snapshot cannot miss a worker that has not yet run.
         done = threading.Event()
-        self._worker_events.add(done)
+        with self._worker_lock:
+            self._worker_events.add(done)
         self._run_main_worker(text, self._main_cancel, done)
 
     @work(thread=True)
     def _run_main_worker(self, text: str, cancel: threading.Event, done: threading.Event) -> None:
         try:
             result = self.runtime.agent.run(text, cancel=cancel)
+            # Post before done.set() releases cleanup, so the message is queued
+            # while the app is still alive rather than after it unloads.
+            self.post_message(RunFinished(result))
         except Exception as exc:
             self.post_message(RunFinished(None, exc))
-            return
         finally:
             done.set()
-            self._worker_events.discard(done)
-        self.post_message(RunFinished(result))
+            with self._worker_lock:
+                self._worker_events.discard(done)
 
     def on_run_finished(self, message: RunFinished) -> None:
         if self._shutting_down:
@@ -265,6 +281,8 @@ class LingAgentTUIApp(App):
             result = message.result
             if result is not None and result.status == "cancelled":
                 view.add_system("[cancelled]")
+            elif result is not None and result.status == "max_turns":
+                view.add_system(f"[stopped: reached max_turns ({result.turns})]")
             self._badge = "IDLE"
         self._refresh_header()
         self._refresh_footer()
@@ -299,7 +317,7 @@ class LingAgentTUIApp(App):
                 # Sync the streaming buffer too, or the periodic flush would
                 # overwrite the backfilled body with the empty delta buffer.
                 self._turn_text = content
-                self._turn_md.set_text(content)
+                await self._turn_md.set_text(content)
             self._refresh_footer()
         elif kind == "tool_start":
             await self._flush_buffers(force=True)
@@ -367,24 +385,24 @@ class LingAgentTUIApp(App):
         # always set _exit); bail out before touching the DOM.
         if self._shutting_down:
             return
-        # Reentrancy guard: a still-running update merges into the next tick.
-        if self._flush_busy and not force:
+        # A non-forced tick merges into the next round if a flush is in progress;
+        # a forced flush (turn_start/tool_start/run_end) serializes behind it.
+        if not force and self._flush_lock.locked():
             return
-        # Defensive: the timer may fire before compose finishes or after the
-        # screen was pruned; without the view there is nothing to flush.
-        views = self.query(TranscriptView)
-        if not views:
-            return
-        view = views.first()
-        if self._turn_md is not None and self._turn_text != self._turn_md.current_text:
-            self._flush_busy = True
-            try:
+        async with self._flush_lock:
+            # Re-check after acquiring: shutdown may have begun, or the screen
+            # been pruned, while this flush waited for the lock.
+            if self._shutting_down:
+                return
+            views = self.query(TranscriptView)
+            if not views:
+                return
+            view = views.first()
+            if self._turn_md is not None and self._turn_text != self._turn_md.current_text:
                 await self._turn_md.set_text(self._turn_text)
-            finally:
-                self._flush_busy = False
-        if self._turn_think is not None and self._think_text != self._turn_think.current_text:
-            self._turn_think.set_text(self._think_text)
-        view._after_content()
+            if self._turn_think is not None and self._think_text != self._turn_think.current_text:
+                self._turn_think.set_text(self._think_text)
+            view._after_content()
 
     # --- key bindings ---
 
@@ -407,7 +425,7 @@ class LingAgentTUIApp(App):
             self.call_later(self.action_quit)
         else:
             self._last_ctrl_c = now
-            self.notify("Press Ctrl+C again within 2s to quit.", severity="warning")
+            self.notify("Press Ctrl+C again within 2s to quit.", severity="warning", markup=False)
 
     def action_toggle_thinking(self) -> None:
         self._thinking_expanded = not self._thinking_expanded
@@ -437,11 +455,13 @@ class LingAgentTUIApp(App):
                 self.notify(
                     "Main task running — write commands are blocked (Esc to interrupt).",
                     severity="warning",
+                    markup=False,
                 )
             else:
                 self.notify(
                     "Compaction in progress — write commands are blocked.",
                     severity="warning",
+                    markup=False,
                 )
             return
         if cmd == "/compact":
@@ -449,7 +469,8 @@ class LingAgentTUIApp(App):
             self._badge = "COMPACTING"
             self._refresh_header()
             done = threading.Event()
-            self._worker_events.add(done)
+            with self._worker_lock:
+                self._worker_events.add(done)
             self._compact_worker(arg or None, done)
         elif cmd == "/clone":
             self._cmd_clone(arg)
@@ -462,32 +483,37 @@ class LingAgentTUIApp(App):
 
     def _status_line(self) -> str:
         usage = self.runtime.agent.total_usage
-        return (
-            f"session: {self.runtime.session_dir.as_posix()}\n"
+        lines = [
+            f"session: {self.runtime.session_dir.as_posix()}",
             f"profile: {self.config.profile} · provider: {self.config.provider} · "
-            f"model: {self.config.model}\n"
+            f"model: {self.config.model}",
+        ]
+        if self.runtime.trace_dir is not None:
+            lines.append(f"trace: {self.runtime.trace_dir.as_posix()}")
+        lines.append(
             f"tokens: in {usage.prompt_tokens} / out {usage.completion_tokens} / "
             f"cached {usage.cached_tokens} · last prompt {self.runtime.agent.last_prompt_tokens}"
         )
+        return "\n".join(lines)
 
     @work(thread=True)
     def _compact_worker(self, focus: str | None, done: threading.Event) -> None:
         try:
             result = self.runtime.agent.compact(focus=focus)
+            if result is None:
+                summary = "Compaction not available or not needed in the current profile."
+            else:
+                summary = (
+                    f"Compacted ({result.kind}): "
+                    f"{result.before_tokens} -> {result.after_tokens} tokens."
+                )
+            self.post_message(CompactFinished(summary))
         except Exception as exc:
             self.post_message(CompactFinished(None, exc))
-            return
         finally:
             done.set()
-            self._worker_events.discard(done)
-        if result is None:
-            summary = "Compaction not available or not needed in the current profile."
-        else:
-            summary = (
-                f"Compacted ({result.kind}): "
-                f"{result.before_tokens} -> {result.after_tokens} tokens."
-            )
-        self.post_message(CompactFinished(summary))
+            with self._worker_lock:
+                self._worker_events.discard(done)
 
     def on_compact_finished(self, message: CompactFinished) -> None:
         if self._shutting_down:
@@ -586,10 +612,43 @@ class LingAgentTUIApp(App):
                 "Checkpoints:\n" + "\n".join(lines) + "\nUsage: /rewind <id> [--chat|--code]"
             )
             return
-        parts = arg.split()
-        mode = "chat" if "--chat" in parts else ("code" if "--code" in parts else "both")
+        # Strict parsing mirroring cli/main.py: arbitrary order, mutually exclusive
+        # --chat/--code, reject unknown flags and extra args, require an id. A typo
+        # like --chat-only must NOT silently fall back to mode="both" (which would
+        # roll back the user's workspace code).
+        cp_id: str | None = None
+        selected_mode: Literal["chat", "code"] | None = None
+        for token in arg.split():
+            if token in ("--chat", "--code"):
+                if selected_mode is not None:
+                    view.add_system(
+                        "[rewind error] Specify at most one of --chat or --code.", error=True
+                    )
+                    return
+                selected_mode = "chat" if token == "--chat" else "code"
+            elif token.startswith("-"):
+                view.add_system(
+                    f"[rewind error] Unknown flag: {token!r}. Use --chat or --code.", error=True
+                )
+                return
+            elif cp_id is not None:
+                view.add_system(
+                    f"[rewind error] Unexpected extra argument {token!r}. "
+                    "Usage: /rewind <id> [--chat|--code]",
+                    error=True,
+                )
+                return
+            else:
+                cp_id = token
+        if cp_id is None:
+            view.add_system(
+                "[rewind error] Missing checkpoint id. Usage: /rewind <id> [--chat|--code]",
+                error=True,
+            )
+            return
+        mode: Literal["both", "chat", "code"] = selected_mode or "both"
         try:
-            result = self.runtime.rewind(parts[0], mode=mode)
+            result = self.runtime.rewind(cp_id, mode=mode)
         except (LingAgentError, ValueError, OSError) as exc:
             view.add_system(f"[rewind error] {type(exc).__name__}: {exc}", error=True)
             return

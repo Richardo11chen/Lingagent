@@ -20,6 +20,10 @@ _ARGS_SUMMARY_LIMIT = 60
 class HeaderBar(Static):
     """Single-line identity and state badge: profile · provider:model · workdir."""
 
+    def __init__(self, **kwargs: Any) -> None:
+        # markup=False: identity/workdir/badge are uncontrolled text, not Rich markup.
+        super().__init__("", markup=False, **kwargs)
+
     def set_state(self, *, profile: str, provider_model: str, workdir: str, badge: str) -> None:
         # Left-truncate long workdirs so the tail (the distinguishing part) survives.
         shown = workdir if len(workdir) <= _WORKDIR_DISPLAY_LIMIT else "…" + workdir[-39:]
@@ -28,6 +32,9 @@ class HeaderBar(Static):
 
 class FooterStatus(Static):
     """Context watermark, cumulative token usage, and key hints."""
+
+    def __init__(self, **kwargs: Any) -> None:
+        super().__init__("", markup=False, **kwargs)
 
     def set_usage(
         self, *, last_prompt_tokens: int, context_window: int | None, usage: Usage
@@ -50,7 +57,7 @@ class ThinkingBlock(Static):
     """Collapsible thinking text; collapsed by default, Ctrl+T toggles the fleet."""
 
     def __init__(self, *, expanded: bool = False) -> None:
-        super().__init__("", classes="thinking-block")
+        super().__init__("", classes="thinking-block", markup=False)
         self._text = ""
         self._expanded = expanded
         self._redraw()
@@ -98,7 +105,7 @@ class ToolCard(Static):
     """One tool call: summary title plus expandable args JSON and output path."""
 
     def __init__(self, tool_id: str, name: str, args: object) -> None:
-        super().__init__("", classes="tool-card")
+        super().__init__("", classes="tool-card", markup=False)
         self.tool_id = tool_id
         self._name = name
         self._args_text = args if isinstance(args, str) else json.dumps(args, ensure_ascii=False)
@@ -242,13 +249,13 @@ class TranscriptView(VerticalScroll):
         self.scroll_end(duration=0, immediate=True)
 
     def add_user(self, text: str) -> Static:
-        line = Static(f"You: {text}", classes="user-line")
+        line = Static(f"You: {text}", classes="user-line", markup=False)
         self.mount(line)
         self._after_content()
         return line
 
     def add_system(self, text: str, *, error: bool = False) -> Static:
-        line = Static(text, classes="error-line" if error else "system-line")
+        line = Static(text, classes="error-line" if error else "system-line", markup=False)
         self.mount(line)
         self._after_content()
         return line
@@ -295,8 +302,14 @@ class TranscriptView(VerticalScroll):
                     if not isinstance(fn, dict):
                         fn = {}
                     name = fn.get("name") or tc.get("name") or "?"
-                    card = self.new_toolcard(str(tc.get("id")), str(name), fn.get("arguments", ""))
-                    cards[str(tc.get("id"))] = card
+                    tc_id = str(tc.get("id"))
+                    # A repeated id with an earlier unpaired card: retire the old
+                    # one so it does not linger in the running state forever.
+                    previous = cards.get(tc_id)
+                    if previous is not None:
+                        previous.mark_interrupted()
+                    card = self.new_toolcard(tc_id, str(name), fn.get("arguments", ""))
+                    cards[tc_id] = card
             elif role == "tool":
                 card = cards.pop(str(item.get("tool_call_id")), None)
                 if card is not None:
