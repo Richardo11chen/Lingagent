@@ -614,8 +614,8 @@ def test_rewind_listing_and_chat_rewind(tmp_path: Path) -> None:
                 await pilot.pause()
                 texts = _system_texts(view)
                 assert any(f"Rewound to {cp_id} (chat=yes, code=no" in t for t in texts)
-                # One-shot runtime (#55): pre_rewind_checkpoint is always None, so
-                # the TUI prints no undo line even though its source is unchanged.
+                # One-shot runtime (#55): no undo checkpoint is produced, so the
+                # TUI prints no undo line.
                 assert not any("Undo with" in t for t in texts)
                 # Chat reverted to the pre-run snapshot: the seeded turn is gone.
                 assert not any("before rewind" in t for t in texts)
@@ -1380,15 +1380,11 @@ def test_rewind_note_and_one_shot_no_undo(tmp_path: Path, monkeypatch: pytest.Mo
 
     cfg, home, _work = _make_config(tmp_path)
     rec = CheckpointRecord(id="cp-0001", created_at="2026-12-17", label="seed", message_count=1)
-    pre = CheckpointRecord(id="cp-0002", created_at="2026-12-17", label="pre", message_count=2)
     result = RewindResult(
         checkpoint=rec,
         mode="both",
         chat_reverted=True,
         code_reverted=False,
-        # Deprecated compat field (#55): even if a caller sets it, the TUI must
-        # not surface an undo line — rewind is one-shot.
-        pre_rewind_checkpoint=pre,
         restored_paths=(),
         deleted_paths=(),
         skipped_gitlinks=(),
@@ -1406,7 +1402,7 @@ def test_rewind_note_and_one_shot_no_undo(tmp_path: Path, monkeypatch: pytest.Mo
                 texts = _system_texts(h.app.query_one(TranscriptView))
                 assert any("chat=yes, code=no" in t for t in texts)
                 assert any("Note: workspace is not a Git repo" in t for t in texts)
-                # One-shot (#55): no undo line even with the deprecated field set.
+                # One-shot (#55): rewind produces no undo checkpoint, so no undo line.
                 assert not any("Undo with" in t for t in texts)
 
     asyncio.run(scenario())
@@ -1783,7 +1779,6 @@ def test_rewind_no_pre_rewind_backup(tmp_path: Path, monkeypatch: pytest.MonkeyP
         mode="chat",
         chat_reverted=True,
         code_reverted=False,
-        pre_rewind_checkpoint=None,
         restored_paths=(),
         deleted_paths=(),
         skipped_gitlinks=(),
@@ -1932,7 +1927,6 @@ def test_rewind_strict_flag_parsing(tmp_path: Path, monkeypatch: pytest.MonkeyPa
         mode="chat",
         chat_reverted=True,
         code_reverted=False,
-        pre_rewind_checkpoint=None,
         restored_paths=(),
         deleted_paths=(),
         skipped_gitlinks=(),
@@ -3938,7 +3932,6 @@ def test_rewind_modal_list_fields_and_code_disabled(
 def test_rewind_modal_confirm_modes_and_refresh(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from lingagent.context.checkpoint import CheckpointRecord
     from lingagent.runtime import RewindResult
 
     cfg, home, _work = _make_config(tmp_path)
@@ -3953,9 +3946,6 @@ def test_rewind_modal_confirm_modes_and_refresh(
             mode=mode,
             chat_reverted=mode in ("both", "chat"),
             code_reverted=mode in ("both", "code"),
-            pre_rewind_checkpoint=CheckpointRecord(
-                id="cp-0000", created_at="2026-12-17T09:00:00", label="undo", message_count=6
-            ),
             restored_paths=(),
             deleted_paths=(),
             skipped_gitlinks=(),
@@ -3982,8 +3972,7 @@ def test_rewind_modal_confirm_modes_and_refresh(
                 view = h.app.query_one("#transcript", TranscriptView)
                 texts = _system_texts(view)
                 assert any("Rewound to cp-0001 (chat=yes, code=yes" in t for t in texts)
-                # One-shot (#55): no undo line even though fake_rewind sets the
-                # deprecated pre_rewind_checkpoint field.
+                # One-shot (#55): rewind produces no undo checkpoint, so no undo line.
                 assert not any("Undo with" in t for t in texts)
                 # Chat-only mode via radio click on the second record; confirm
                 # via the button (enter on a focused RadioSet toggles natively).
@@ -4229,7 +4218,6 @@ def test_rewind_modal_radio_keyboard_then_confirm(
             mode=mode,
             chat_reverted=True,
             code_reverted=False,
-            pre_rewind_checkpoint=None,
             restored_paths=(),
             deleted_paths=(),
             skipped_gitlinks=(),
@@ -4281,7 +4269,6 @@ def test_rewind_modal_fast_down_enter_selects_correct(
             mode=mode,
             chat_reverted=True,
             code_reverted=False,
-            pre_rewind_checkpoint=None,
             restored_paths=(),
             deleted_paths=(),
             skipped_gitlinks=(),
@@ -4357,7 +4344,6 @@ def test_rewind_modal_code_clamp_same_tick(tmp_path: Path, monkeypatch: pytest.M
             mode=mode,
             chat_reverted=True,
             code_reverted=False,
-            pre_rewind_checkpoint=None,
             restored_paths=(),
             deleted_paths=(),
             skipped_gitlinks=(),
@@ -4506,7 +4492,6 @@ def test_rewind_modal_confirm_button_and_footer_refresh(
             mode=mode,
             chat_reverted=True,
             code_reverted=False,
-            pre_rewind_checkpoint=None,
             restored_paths=(),
             deleted_paths=(),
             skipped_gitlinks=(),
@@ -5216,7 +5201,6 @@ def test_rewind_noarg_defaults_to_latest_usable(
             mode=mode,
             chat_reverted=True,
             code_reverted=False,
-            pre_rewind_checkpoint=None,
             restored_paths=(),
             deleted_paths=(),
             skipped_gitlinks=(),

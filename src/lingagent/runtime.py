@@ -258,10 +258,7 @@ class BtwSession:
 class RewindResult:
     """Outcome summary returned by AgentRuntime.rewind().
 
-    ``pre_rewind_checkpoint`` is deprecated (issue #55): rewind is one-shot and no
-    longer produces an addressable undo checkpoint, so it is always ``None``. The
-    field is retained solely for backward compatibility with existing接入层 (e.g.
-    the TUI, which still reads it) and will be removed by the TUI panels PR.
+    Rewind is one-shot (issue #55): no addressable undo checkpoint is produced.
     """
 
     checkpoint: CheckpointRecord
@@ -271,8 +268,6 @@ class RewindResult:
     restored_paths: tuple[str, ...]
     deleted_paths: tuple[str, ...]
     skipped_gitlinks: tuple[str, ...]
-    # Deprecated: always None under one-shot semantics; kept for TUI compat (#55).
-    pre_rewind_checkpoint: CheckpointRecord | None = None
     note: str | None = None
 
 
@@ -395,9 +390,6 @@ class AgentRuntime:
             mode=mode,
             chat_reverted=chat_reverted,
             code_reverted=do_code,
-            # One-shot: no undo checkpoint is ever produced (#55). Field kept None
-            # for backward compatibility with existing接入层 (e.g. the TUI).
-            pre_rewind_checkpoint=None,
             restored_paths=ws_res.restored_paths if ws_res is not None else (),
             deleted_paths=ws_res.deleted_paths if ws_res is not None else (),
             skipped_gitlinks=ws_res.skipped_gitlinks if ws_res is not None else (),

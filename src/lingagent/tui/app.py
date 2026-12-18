@@ -834,7 +834,7 @@ class LingAgentTUIApp(App):
         if result.note:
             summary += f"\nNote: {result.note}"
         # One-shot rewind (issue #55): no addressable undo point is produced, so
-        # there is no "Undo with" line (pre_rewind_checkpoint is always None).
+        # there is no "Undo with" line.
         # Re-render first: remove_children would wipe a confirmation line added earlier.
         await view.remove_children()
         self._replay_history()
