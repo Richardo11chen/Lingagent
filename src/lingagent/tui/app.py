@@ -238,9 +238,11 @@ class LingAgentTUIApp(App):
         except Exception:
             pass  # a failed/cancelled worker must not block shutdown
         # Close any still-open side session (idempotent; the closer worker may
-        # have done it already). Never touches the shared Provider.
+        # have done it already). Never touches the shared Provider. Wrapped like
+        # the other cleanup paths: a temp-dir failure (e.g. an abandoned worker
+        # still holding a file handle on Windows) must not abort shutdown.
         if self._btw_session is not None:
-            self._btw_session.close()
+            self._close_stale_session(self._btw_session)
             self._btw_session = None
         self.bridge.detach()
         await super()._shutdown()
@@ -269,7 +271,8 @@ class LingAgentTUIApp(App):
                     f"{timeout:.0f}s of shutdown; continuing exit.\n"
                 )
         if self._btw_session is not None:
-            self._btw_session.close()
+            # Wrapped: a temp-dir failure must not abort the exit guarantee.
+            self._close_stale_session(self._btw_session)
             self._btw_session = None
 
     def _main_transcript(self) -> TranscriptView:
@@ -799,7 +802,20 @@ class LingAgentTUIApp(App):
         if self._main_busy or self._compact_busy:
             # Defensive re-check: the modal callback runs after dismiss; a run
             # must never be rolled back mid-flight even if the gate was bypassed.
-            self.notify("Main task running — rewind is blocked.", severity="warning", markup=False)
+            # Distinguish the cause like action_rewind_modal (Esc only interrupts
+            # a main run, not compaction).
+            if self._main_busy:
+                self.notify(
+                    "Main task running — rewind is blocked (Esc to interrupt).",
+                    severity="warning",
+                    markup=False,
+                )
+            else:
+                self.notify(
+                    "Compaction in progress — rewind is blocked.",
+                    severity="warning",
+                    markup=False,
+                )
             return
         try:
             result = self.runtime.rewind(cp_id, mode=mode)
@@ -902,6 +918,18 @@ class LingAgentTUIApp(App):
         self._hide_main_completer()
         drawer = self._btw_drawer()
         if drawer is not None:
+            if self._btw_closing:
+                # The drawer is mid-removal: focusing its dying input and submitting
+                # would silently drop the question (_submit_btw_question guards on
+                # _btw_closing). Surface it instead of swallowing; reopening now
+                # would race the removal and duplicate the drawer id.
+                if question:
+                    self.notify(
+                        "The /btw drawer is closing — question not submitted. Retry /btw.",
+                        severity="warning",
+                        markup=False,
+                    )
+                return
             drawer.focus_input()
             if question:
                 self._submit_btw_question(question)
@@ -1201,8 +1229,14 @@ class LingAgentTUIApp(App):
 
     async def _remove_btw_drawer(self) -> None:
         drawer = self._btw_drawer()
-        if drawer is not None:
-            await drawer.remove()
+        if drawer is None:
+            return
+        gen = self._btw_generation
+        await drawer.remove()
+        # A queued reopen during the await may already own the fresh render state
+        # and a new drawer: do not clobber it (same post-await guard as _close_btw).
+        if self._btw_generation != gen or self._btw_drawer() is not None:
+            return
         self._reset_btw_render_state()
         self._btw_closing = False
         if not self._shutting_down:

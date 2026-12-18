@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Any
 
 from textual import events
 from textual.await_complete import AwaitComplete
-from textual.binding import Binding
+from textual.binding import Binding, NoBinding
 from textual.containers import VerticalScroll
 from textual.widgets import Markdown, Static, TextArea
 
@@ -234,14 +234,31 @@ class Composer(TextArea):
             else:
                 completer.move(-1 if event.key == "up" else 1)
             return
+        if completer is not None and completer.active:
+            # Delete/edit keys (backspace/delete/ctrl+w/...) are TextArea bindings
+            # that otherwise run in the App pump AFTER a same-batch Enter, so Enter
+            # would accept stale pre-delete candidates. Run the bound action here
+            # in the widget pump, ordered with Enter, and re-sync only on an actual
+            # text change (cursor-move bindings must not reset the highlight).
+            try:
+                bindings = self._bindings.get_bindings_for_key(event.key)
+            except NoBinding:
+                bindings = []
+            if bindings:
+                event.stop()
+                event.prevent_default()
+                before = self.text
+                await self.run_action(bindings[0].action)
+                if self.text != before:
+                    completer.sync(self.text)
+                return
         before = self.text
         await super()._on_key(event)
         if completer is not None and self.text != before:
             # Sync synchronously after an actual edit so a same-batch Enter sees
-            # the fresh candidates; skip non-edit keys (left/right/home/...) so
-            # they do not rebuild the list and reset the user's highlight. The
-            # async Changed handler covers the other edit paths (backspace,
-            # history load, clear).
+            # the fresh candidates; skip non-edit keys so they do not rebuild the
+            # list and reset the user's highlight. The async Changed handler covers
+            # the remaining edit paths (history load, clear).
             completer.sync(self.text)
 
     def on_text_area_changed(self, event: TextArea.Changed) -> None:

@@ -307,7 +307,10 @@ class SlashCompleter(OptionList):
         self._composer.focus()
 
     def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
-        # Guard against a late selection arriving after the popup was hidden:
-        # never complete from stale matches once inactive.
-        if self.active and 0 <= event.option_index < len(self._matches):
-            self._apply(self._matches[event.option_index])
+        # Resolve by the option's id (the command name), not its positional index:
+        # sync() may rebuild the list between the click enqueue and processing, so
+        # a stale index could map to a different command. Also guard against a late
+        # selection arriving after the popup was hidden.
+        name = event.option.id
+        if self.active and name is not None and name in self._matches:
+            self._apply(name)

@@ -5425,3 +5425,164 @@ def test_rewind_noarg_all_pre_rewind_reports_empty(
                 assert any("No checkpoints recorded yet." in t for t in _system_texts(view))
 
     asyncio.run(scenario())
+
+
+def test_completer_batch_backspace_enter_completes_fresh(tmp_path: Path) -> None:
+    cfg, home, _work = _make_config(tmp_path)
+
+    async def scenario() -> None:
+        with _Harness(cfg, home, lambda req: _ok({"role": "assistant", "content": "ok"})) as h:
+            async with h.app.run_test(size=(120, 40)) as pilot:
+                await pilot.pause()
+                comp = h.app.query_one(SlashCompleter)
+                composer = h.app.query_one("#composer", Composer)
+                # /cl narrows to /clone; a same-batch backspace+enter must complete
+                # from the post-delete text (/c -> /compact), not the stale /clone.
+                await _press_batch(pilot, h.app, "/", "c", "l")
+                assert comp._matches == ["/clone"]
+                await _press_batch(pilot, h.app, "backspace", "enter")
+                assert composer.text == "/compact "
+
+    asyncio.run(scenario())
+
+
+def test_completer_selection_resolves_by_id_not_index(tmp_path: Path) -> None:
+    from textual.widgets.option_list import Option
+
+    cfg, home, _work = _make_config(tmp_path)
+
+    async def scenario() -> None:
+        with _Harness(cfg, home, lambda req: _ok({"role": "assistant", "content": "ok"})) as h:
+            async with h.app.run_test(size=(120, 40)) as pilot:
+                await pilot.pause()
+                comp = h.app.query_one(SlashCompleter)
+                composer = h.app.query_one("#composer", Composer)
+                composer.load_text("/c")
+                await pilot.pause()
+                assert comp._matches == ["/compact", "/clone"]
+                # A selection carrying id=/compact but a stale index (1 -> /clone)
+                # must complete by id, not by positional index.
+                comp.on_option_list_option_selected(
+                    OptionList.OptionSelected(comp, Option("/compact", id="/compact"), 1)
+                )
+                assert composer.text == "/compact "
+
+    asyncio.run(scenario())
+
+
+def test_btw_question_during_close_not_swallowed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg, home, _work = _make_config(tmp_path)
+
+    async def scenario() -> None:
+        with _Harness(cfg, home, lambda req: _ok({"role": "assistant", "content": "ok"})) as h:
+            async with h.app.run_test(size=(120, 40)) as pilot:
+                await pilot.pause()
+                composer = h.app.query_one("#composer", Composer)
+                composer.load_text("/btw")
+                await pilot.press("enter")
+                await _wait_btw_idle(pilot, h.app)
+                submitted: list[str] = []
+                notices: list[str] = []
+                monkeypatch.setattr(h.app, "_submit_btw_question", lambda q: submitted.append(q))
+                monkeypatch.setattr(h.app, "notify", lambda msg, **k: notices.append(str(msg)))
+                # Drawer mid-removal: a question must not be silently dropped.
+                h.app._btw_closing = True
+                await h.app._open_btw("what about X?")
+                assert submitted == []
+                assert any("closing" in n for n in notices)
+
+    asyncio.run(scenario())
+
+
+def test_rewind_execute_compaction_only_wording(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg, home, _work = _make_config(tmp_path)
+
+    async def scenario() -> None:
+        with _Harness(cfg, home, lambda req: _ok({"role": "assistant", "content": "ok"})) as h:
+            async with h.app.run_test(size=(120, 40)) as pilot:
+                await pilot.pause()
+                notices: list[str] = []
+                monkeypatch.setattr(h.app, "notify", lambda msg, **k: notices.append(str(msg)))
+                # Only compaction busy: the notice must name compaction, not a main
+                # run (Esc cannot interrupt compaction).
+                h.app._compact_busy = True
+                await h.app._execute_rewind("cp-0001", "both")
+                assert any("Compaction in progress" in n for n in notices)
+                assert not any("Main task running" in n for n in notices)
+                h.app._compact_busy = False
+
+    asyncio.run(scenario())
+
+
+def test_shutdown_close_failure_does_not_abort_exit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg, home, _work = _make_config(tmp_path)
+
+    async def scenario() -> None:
+        with _Harness(cfg, home, lambda req: _ok({"role": "assistant", "content": "ok"})) as h:
+            async with h.app.run_test(size=(120, 40)) as pilot:
+                await pilot.pause()
+                composer = h.app.query_one("#composer", Composer)
+                composer.load_text("/btw")
+                await pilot.press("enter")
+                await _wait_btw_idle(pilot, h.app)
+                session = h.app._btw_session
+                assert session is not None
+
+                def boom() -> None:
+                    raise PermissionError("temp dir locked")
+
+                monkeypatch.setattr(session, "close", boom)
+                # A temp-dir cleanup failure on the exit path must be a warning,
+                # not an exception that aborts shutdown.
+                h.app._shutdown_workers_sync(timeout=1.0)
+                assert h.app._btw_session is None
+
+    asyncio.run(scenario())
+
+
+def test_btw_open_failed_reopen_during_remove_no_clobber(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg, home, _work = _make_config(tmp_path)
+
+    async def scenario() -> None:
+        with _Harness(cfg, home, _btw_routing_handler()) as h:
+            async with h.app.run_test(size=(120, 40)) as pilot:
+                await pilot.pause()
+                h.app.query_one(Composer).load_text("/btw")
+                await pilot.press("enter")
+                await _wait_btw_idle(pilot, h.app)
+                gate = asyncio.Event()
+                entered = asyncio.Event()
+                orig_remove = BtwDrawer.remove
+
+                async def gated_remove(self: BtwDrawer) -> Any:
+                    entered.set()
+                    await gate.wait()
+                    return await orig_remove(self)
+
+                monkeypatch.setattr(BtwDrawer, "remove", gated_remove)
+                h.app._btw_turn_text = "old cycle"
+                task = asyncio.create_task(h.app._remove_btw_drawer())
+                try:
+                    deadline = time.monotonic() + 10
+                    while not entered.is_set() and time.monotonic() < deadline:
+                        await asyncio.sleep(0.02)
+                    assert entered.is_set()
+                    # A reopen during the await owns fresh state + a bumped
+                    # generation; the resuming removal must not wipe it.
+                    h.app._btw_generation += 1
+                    h.app._btw_turn_text = "new cycle state"
+                finally:
+                    gate.set()
+                await task
+                await pilot.pause()
+                assert h.app._btw_turn_text == "new cycle state"
+
+    asyncio.run(scenario())
