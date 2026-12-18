@@ -734,7 +734,7 @@ def test_single_shot_e2e_mock_transport_and_exit_codes(tmp_path: Path) -> None:
     )
     assert code == 0
     assert out.getvalue().strip() == "Read hello.txt: world"
-    assert "[tool] read_file ..." in err.getvalue()
+    assert '[tool] read_file: {"path": "hello.txt"} ...' in err.getvalue()
     assert "[tool] read_file -> ok" in err.getvalue()
     assert len(created) == 1 and created[0]._client.is_closed
     assert "world" in seen_bodies[1]["messages"][-1]["content"]
@@ -2279,6 +2279,106 @@ def test_event_renderer_multiturn_dedup_and_newline_guards() -> None:
     r3(AgentEvent(type="run_end", data={"status": "completed"}, turn=1))
     assert out3.getvalue() == "Part 1\nPart 2\n"
     assert err3.getvalue() == "hmm\n"
+
+
+def test_event_renderer_tool_start_echoes_bash_command() -> None:
+    out, err = io.StringIO(), io.StringIO()
+    r = _EventRenderer(out, err)
+    args = json.dumps({"command": "git status", "timeout_s": 30})
+    r(AgentEvent(type="tool_start", data={"name": "bash", "args": args}, turn=1))
+    assert err.getvalue() == "[tool] bash: git status ...\n"
+
+
+def test_event_renderer_tool_start_flattens_multiline_command() -> None:
+    out, err = io.StringIO(), io.StringIO()
+    r = _EventRenderer(out, err)
+    args = json.dumps({"command": "echo a\necho b\t;  echo c"})
+    r(AgentEvent(type="tool_start", data={"name": "bash", "args": args}, turn=1))
+    assert err.getvalue() == "[tool] bash: echo a echo b ; echo c ...\n"
+
+
+def test_event_renderer_tool_start_truncates_long_command_to_one_line() -> None:
+    out, err = io.StringIO(), io.StringIO()
+    r = _EventRenderer(out, err)
+    command = "x" * 300
+    args = json.dumps({"command": command})
+    r(AgentEvent(type="tool_start", data={"name": "bash", "args": args}, turn=1))
+    line = err.getvalue()
+    assert line == "[tool] bash: " + "x" * 117 + "...\n"
+    assert line.count("\n") == 1
+    # No doubled ellipsis from the in-progress suffix.
+    assert "......" not in line
+
+
+def test_event_renderer_tool_start_degrades_on_invalid_or_missing_args() -> None:
+    cases: list[dict[str, Any]] = [
+        {"name": "bash"},  # args absent
+        {"name": "bash", "args": None},
+        {"name": "bash", "args": ""},
+        {"name": "bash", "args": "   "},
+        {"name": "bash", "args": "{not valid json"},
+        {"name": "bash", "args": json.dumps([1, 2])},  # non-object JSON
+        {"name": "bash", "args": json.dumps({"timeout_s": 30})},  # command missing
+        {"name": "bash", "args": json.dumps({"command": 42})},  # command not str
+        {"name": "bash", "args": json.dumps({"command": "  "})},  # command blank
+        {"name": "bash", "args": 123},  # unsupported payload type
+    ]
+    for data in cases:
+        out, err = io.StringIO(), io.StringIO()
+        r = _EventRenderer(out, err)
+        r(AgentEvent(type="tool_start", data=data, turn=1))
+        assert err.getvalue() == "[tool] bash ...\n", data
+
+
+def test_event_renderer_tool_start_summarizes_other_tools() -> None:
+    out, err = io.StringIO(), io.StringIO()
+    r = _EventRenderer(out, err)
+    args = json.dumps({"path": "src/app.py"})
+    r(AgentEvent(type="tool_start", data={"name": "read_file", "args": args}, turn=1))
+    assert err.getvalue() == '[tool] read_file: {"path": "src/app.py"} ...\n'
+
+    # Long generic args flatten and truncate at the 60-char TUI-parity limit.
+    out2, err2 = io.StringIO(), io.StringIO()
+    r2 = _EventRenderer(out2, err2)
+    args2 = json.dumps({"path": "p" * 100})
+    r2(AgentEvent(type="tool_start", data={"name": "read_file", "args": args2}, turn=1))
+    line = err2.getvalue()
+    assert line.startswith("[tool] read_file: ")
+    detail = line[len("[tool] read_file: ") :].rstrip("\n")
+    assert detail.endswith("...")
+    assert len(detail) == 60
+    assert "\n" not in detail
+
+    # dict payloads (defensive path) are serialized, not dropped.
+    out3, err3 = io.StringIO(), io.StringIO()
+    r3 = _EventRenderer(out3, err3)
+    r3(
+        AgentEvent(
+            type="tool_start",
+            data={"name": "bash", "args": {"command": "pwd"}},
+            turn=1,
+        )
+    )
+    assert err3.getvalue() == "[tool] bash: pwd ...\n"
+
+
+def test_event_renderer_tool_start_detail_preserves_newline_guards() -> None:
+    # Streamed body text without trailing newline must be flushed before the
+    # tool status line (existing symmetric-newline invariant, LESSONS.md).
+    out, err = io.StringIO(), io.StringIO()
+    r = _EventRenderer(out, err)
+    r(AgentEvent(type="run_start", data={}))
+    r(AgentEvent(type="turn_start", data={"turn": 1}, turn=1))
+    r(AgentEvent(type="llm_delta", data={"kind": "text", "text": "Checking"}, turn=1))
+    r(
+        AgentEvent(
+            type="tool_start",
+            data={"name": "bash", "args": json.dumps({"command": "ls"})},
+            turn=1,
+        )
+    )
+    assert out.getvalue() == "Checking\n"
+    assert err.getvalue() == "[tool] bash: ls ...\n"
 
 
 def test_stage4_wave1_openai_streaming_seam_and_midstream_cancel(tmp_path: Path) -> None:
