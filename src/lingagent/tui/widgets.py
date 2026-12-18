@@ -3,15 +3,19 @@
 from __future__ import annotations
 
 import json
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
+from textual import events
 from textual.await_complete import AwaitComplete
-from textual.binding import Binding
+from textual.binding import Binding, NoBinding
 from textual.containers import VerticalScroll
 from textual.widgets import Markdown, Static, TextArea
 
 from lingagent.core.types import Usage
 from lingagent.tui.messages import Submitted
+
+if TYPE_CHECKING:
+    from lingagent.tui.panels import SlashCompleter
 
 _WORKDIR_DISPLAY_LIMIT = 40
 _ARGS_SUMMARY_LIMIT = 60
@@ -166,18 +170,34 @@ class Composer(TextArea):
     Shift+Enter is a best-effort newline where the terminal reports it."""
 
     BINDINGS = [
-        # priority=True: checked before TextArea._on_key consumes enter as a newline.
-        Binding("enter", "submit", "Send", show=False, priority=True),
         Binding("ctrl+j", "newline", "Newline", show=False, priority=True),
         Binding("shift+enter", "newline", "Newline", show=False, priority=True),
         Binding("up", "history_prev", show=False),
         Binding("down", "history_next", show=False),
     ]
+    # Enter is handled in _on_key (the widget pump), not a priority binding: a
+    # priority Enter runs in the App pump ahead of the widget-pump inserts and
+    # navigation, so a same-terminal-batch down+enter or char+enter would
+    # complete against a stale highlight/text. Keeping Enter in _on_key orders
+    # it with those edits; handling it before super() also overrides TextArea's
+    # enter-as-newline without needing priority.
 
     def __init__(self, **kwargs: Any) -> None:
         super().__init__("", soft_wrap=True, **kwargs)
         self._history: list[str] = []
         self._hist_idx = 0
+        self._completer: SlashCompleter | None = None
+
+    def set_completer(self, completer: SlashCompleter | None) -> None:
+        self._completer = completer
+
+    @property
+    def completer_active(self) -> bool:
+        return self._completer is not None and self._completer.active
+
+    def hide_completer(self) -> None:
+        if self._completer is not None:
+            self._completer.hide()
 
     def action_submit(self) -> None:
         text = self.text.strip()
@@ -187,6 +207,71 @@ class Composer(TextArea):
         self._hist_idx = len(self._history)
         self.post_message(Submitted(text))
         self.clear()
+
+    async def _on_key(self, event: events.Key) -> None:
+        completer = self._completer
+        if event.key == "enter":
+            event.stop()
+            event.prevent_default()
+            if completer is not None and completer.active:
+                completer.accept_selected()
+            else:
+                self.action_submit()
+            return
+        if (
+            completer is not None
+            and completer.active
+            and event.key in ("up", "down", "tab", "escape")
+        ):
+            event.stop()
+            event.prevent_default()
+            if event.key == "tab":
+                completer.accept_selected()
+            elif event.key == "escape":
+                # Widget-pump dismissal: ordered with same-batch keystrokes, so
+                # a char+Esc batch closes the popup instead of racing it.
+                completer.dismiss()
+            else:
+                completer.move(-1 if event.key == "up" else 1)
+            return
+        if completer is not None and completer.active:
+            # Delete/edit keys (backspace/delete/ctrl+w/...) are TextArea bindings
+            # that otherwise run in the App pump AFTER a same-batch Enter, so Enter
+            # would accept stale pre-delete candidates. Run the bound action here
+            # in the widget pump, ordered with Enter, and re-sync only on an actual
+            # text change (cursor-move bindings must not reset the highlight).
+            try:
+                bindings = self._bindings.get_bindings_for_key(event.key)
+            except NoBinding:
+                bindings = []
+            if bindings:
+                event.stop()
+                event.prevent_default()
+                before = self.text
+                await self.run_action(bindings[0].action)
+                if self.text != before:
+                    completer.sync(self.text)
+                return
+        before = self.text
+        await super()._on_key(event)
+        if completer is not None and self.text != before:
+            # Sync synchronously after an actual edit so a same-batch Enter sees
+            # the fresh candidates; skip non-edit keys so they do not rebuild the
+            # list and reset the user's highlight. The async Changed handler covers
+            # the remaining edit paths (history load, clear).
+            completer.sync(self.text)
+
+    def on_text_area_changed(self, event: TextArea.Changed) -> None:
+        # Changed fires on every edit path (typing, deletes, load_text, clear),
+        # unlike the non-reactive text property — keeps the popup in sync for
+        # edits that do not pass through _on_key's insert branch.
+        if self._completer is not None:
+            self._completer.sync(self.text)
+
+    def _on_blur(self, event: events.Blur) -> None:
+        # Focus leaving the composer (e.g. to the /btw drawer) must not leave a
+        # stale popup floating over the drawer or stealing the drawer's Esc.
+        self.hide_completer()
 
     def action_newline(self) -> None:
         self.insert("\n")

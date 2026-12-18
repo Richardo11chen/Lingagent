@@ -454,9 +454,7 @@ def test_seam_runtime_rewind_modes_undo_split_brain_guard_and_corrupt_rescue(
         records_before = rt.list_checkpoints()
         rw = rt.rewind(cp1.id, mode="both")
         assert rw.code_reverted and rw.chat_reverted
-        # One-shot: the deprecated undo field is always None (issue #55), and no
-        # new addressable checkpoint is created.
-        assert rw.pre_rewind_checkpoint is None
+        # One-shot (issue #55): no new addressable undo checkpoint is created.
         assert rt.list_checkpoints() == records_before
         assert code_file.read_text(encoding="utf-8") == "VERSION = 1\n"
         assert [m["content"] for m in rt.agent.store.load()] == ["Check initial", "Ack v1"]

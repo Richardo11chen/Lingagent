@@ -335,8 +335,15 @@
 
 - **场景**：在自定义 `TextArea` 子类（Composer）上把 `Enter` 绑为提交、`Ctrl+J`/`Shift+Enter` 绑为换行，期望覆盖输入框默认的“Enter 插换行”行为。
 - **原因**：Textual 的非 priority 绑定只在按键事件冒泡到 `App._on_key` 后才查询，而聚焦的 `TextArea._on_key` 会先把 `enter` 当作换行插入并消费事件，自定义绑定永远不触发；`App` 默认的 `ctrl+c` 同理会被 `TextArea` 的 copy 绑定遮蔽。
-- **准则**：覆盖输入框默认按键的自定义绑定（提交、换行、以及 App 级的 Ctrl+C 三态接管）必须设 `priority=True`，使其在事件转发给聚焦 widget 之前查询；并配无头 `pilot.press` 测试断言按键确实触发了自定义动作而非默认行为。
+- **准则**：覆盖输入框默认按键的自定义绑定（提交、换行、以及 App 级的 Ctrl+C 三态接管）必须设 `priority=True`，使其在事件转发给聚焦 widget 之前查询；并配无头 `pilot.press` 测试断言按键确实触发了自定义动作而非默认行为。**作用域限定**：priority 只应放在拥有该键语义的 widget 上（如 Composer 的 enter）；整屏级 priority 键会越权，见下条。
 - **参考**：`src/lingagent/tui/widgets.py`、`src/lingagent/tui/app.py`、`tests/test_tui.py` / Stage 4 Wave 2 TUI PR 1
+
+### [Stage 4 · Wave 2 · tui/panels.py] 整屏级 priority enter 会越权覆盖子控件原生键语义并引发跨泵乱序，模态确认应走原生事件
+
+- **场景**：模态屏（ModalScreen）为防止聚焦的 OptionList 吞掉 enter，在屏级绑 `Binding("enter", "confirm", priority=True)`，期望"回车确认高亮项"。
+- **原因**：priority 绑定在 App 泵按「App→模态→焦点控件」抢先消费，作用域是整屏而非单个控件：①焦点在 Cancel 按钮上按 Enter 也执行确认（压过 Button 自己的 enter→press）；②RadioSet 的 enter/space 原生 toggle 被截胡，键盘高亮与实际提交值不一致；③同一终端读取批次的快速按键中，导航/字符键前转给 OptionList/Input 自己的泵后 App 不等待其处理，紧接着在 App 泵消费 priority Enter——down+enter 选中旧项、Input 刚输入的字符丢失。
+- **准则**：模态/复合界面不要用整屏级 priority 键表达"确认"；改走原生事件语义——`OptionList.OptionSelected`（列表回车=选中即确认）、`Input.Submitted`（输入框回车）、`Button.Pressed`（各按钮自己的 enter/点击），RadioSet 保留原生 enter/space toggle。此类事件天然在控件泵内按序处理，跨泵乱序随之消失。**浮层补全这类不能夺焦的场合**（焦点须常驻输入框，无法把回车交给原生 OptionList）同理：把 Enter/上下/Tab/Esc 全收进输入框自身的 `_on_key`（widget 泵，与字符插入同序），状态在插入后**同步**刷新而非只靠异步 `Changed` 消息（否则同批 Enter 读到过期候选/高亮），Esc 改非 priority 让输入框先在泵内 dismiss（配抑制位防在途 `Changed` 重开）。配测试：Tab/焦点到 Cancel 后 Enter 必须取消、键盘选 radio 后确认值一致、同批 down+enter 与快速字符+enter 的结果正确；补全另需**绕开 `pilot.press` 逐键 drain**、用 `app.post_message(events.Key)` 同批投递多键的回归。
+- **参考**：`src/lingagent/tui/panels.py`、`src/lingagent/tui/widgets.py`、`tests/test_tui.py` / Stage 4 Wave 2 TUI PR 2
 
 ### [Stage 4 · Wave 2 · tui/app.py] Textual thread worker 的退出清理须用完成事件而非 join 线程，且取消信号要在 `_shutdown` 内置位
 
@@ -352,12 +359,12 @@
 - **准则**：DOM 访问前检查 `_exit`/`_closing`/`_pruning` 三标志（统一为 `_shutting_down` 属性）提前返回；周期回调用防御性 `query`（空即跳过）而非 `query_one`；跟滚等延迟滚动合并为每刷新一次并以位置 mark 中止守卫，规避异步 reactive watch 的 stale 标志竞态。
 - **参考**：`src/lingagent/tui/app.py`、`src/lingagent/tui/widgets.py`、`tests/test_tui.py` / Stage 4 Wave 2 TUI PR 1
 
-### [Stage 4 · Wave 2 · tui/widgets.py & tui/app.py] Textual 展示不可控文本须关闭 Rich markup，否则吞字或致命崩溃
+### [Stage 4 · Wave 2 · tui/widgets.py & tui/app.py & tui/panels.py] Textual 展示不可控文本须关闭 Rich markup，否则吞字或致命崩溃
 
-- **场景**：TUI 用 `Static` 子类与 `notify()` 展示用户输入、模型 thinking、工具参数 JSON、文件路径、异常信息、检查点 label、workdir 等不可控文本。
-- **原因**：`Static.__init__` 与 `App.notify` 默认 `markup=True`。文本中出现的 `[red]`/`[bold]` 等会被当作 Rich 标记静默吞掉并错色；一旦出现不匹配的闭合方括号（如 `[/]`、`a[/b]`，在代码、正则、报错串中极常见）会触发 `MarkupError`，使整个 TUI 崩溃退出。
-- **准则**：凡展示原始文本的 `Static` 子类、`add_user`/`add_system` 工厂与 `notify()` 一律显式 `markup=False`；只有刻意渲染 Markdown 的 `Markdown` widget 保留解析。配含 `[/]` 与 `[red]raw[/]` 的 prompt/thinking/tool-args 回归测试，断言文本逐字保留且应用不退出。
-- **参考**：`src/lingagent/tui/widgets.py`、`src/lingagent/tui/app.py`、`tests/test_tui.py` / Stage 4 Wave 2 TUI PR 1
+- **场景**：TUI 用 `Static` 子类、`notify()` 与 `OptionList` 展示用户输入、模型 thinking、工具参数 JSON、文件路径、异常信息、检查点 label、workdir、转录摘要等不可控文本。
+- **原因**：`Static.__init__`、`App.notify` 与 `OptionList` 均默认 `markup=True`。文本中出现的 `[red]`/`[bold]` 等会被当作 Rich 标记静默吞掉并错色；一旦出现不匹配的闭合方括号（如 `[/]`、`a[/b]`，在代码、正则、报错串中极常见）会触发 `MarkupError`，使整个 TUI 崩溃退出（OptionList 在渲染取高时即崩，打开模态即致命）。
+- **准则**：凡展示原始文本的 `Static` 子类、`add_user`/`add_system` 工厂、`notify()` 与 `OptionList` 一律显式 `markup=False`；只有刻意渲染 Markdown 的 `Markdown` widget 保留解析。配含 `[/]` 与 `[red]raw[/]` 的 prompt/thinking/tool-args/检查点 label/转录摘要回归测试，**实际挂载渲染**（只比较 option.prompt 原始字符串测不出渲染崩溃），断言文本逐字保留且应用不退出。
+- **参考**：`src/lingagent/tui/widgets.py`、`src/lingagent/tui/app.py`、`src/lingagent/tui/panels.py`、`tests/test_tui.py` / Stage 4 Wave 2 TUI PR 1–2
 
 ### [Stage 4 · Wave 2 · runtime.py & tui/app.py] 跨接入层语义变更须 runtime 强制 + deprecated 字段过渡，UI 分歧立 issue 跟踪
 
@@ -365,3 +372,17 @@
 - **原因**：接入层（cli/tui）直接引用公共 dataclass 字段并以断言固化旧行为；语义变更若只落在单一接入层，两端行为分叉；删除公共字段对并行分支属破坏性变更。
 - **准则**：新语义在 runtime 层强制（对所有接入层等效生效，如 `truncate_after` 截断未来记录）；公共字段保留为 deprecated 恒 `None` 过渡，UI 源码零改动，UX 对齐留给对应面板 PR 并在 spec 注记；还原 UI 测试时区分「源码还原」与「断言过期」——走真实 runtime 的旧断言仍会因新语义失效，须最小修正并注释原因；残留 UX 分歧必须立 issue 提醒并行开发者（如 TUI 无参仍列表、`/rewind list` 误报 Unknown checkpoint），不能只留在口头汇报。
 - **参考**：`src/lingagent/runtime.py`、`src/lingagent/tui/app.py`、`tests/test_tui.py` / PR #64、issue #55、issue #65
+
+### [Stage 4 · Wave 2 · tui/app.py] Textual 消息处理器的每个 await 挂起点都可能交错其他消息，状态作废须在 await 前、代际复核须在 await 后
+
+- **场景**：TUI 抽屉关闭流程 `await drawer.remove()` 挂起期间，消息泵继续投递排队的提交/快捷键消息；事件处理器内 `await` 强制 flush（可能等锁）或 `await Markdown.set_text()` 期间，抽屉可能已被关闭并重开。
+- **原因**：Textual 消息泵"串行处理"仅指同一时刻只有一个处理器在运行，**不代表 await 挂起期间没有其他消息被处理**——把"串行"误读为"await 期间不可重入"会漏掉两类竞态：①关闭流程在 await 之后才清空会话状态，挂起窗口内排队的提交会在垂死会话上启动新 worker（清理者不等它就删临时目录），或快速重开的新代际状态被恢复执行的旧关闭流程覆写；②事件处理器仅在入口校验代际，await 恢复后直接改写新代际的渲染状态。
+- **准则**：关闭/替换共享资源的异步流程，把快照、代际递增（作废旧代）、状态清空全部放在第一个 await **之前**同步完成，await 之后不再覆写任何运行态；事件处理器在**每个** await 之后复核代际/关闭标志/目标 widget 仍存在；入口守卫（如 closing 标志）覆盖所有能启动 worker 的路径。审查此类代码时逐个 await 挂起点按"可交错"走查；回归测试用 asyncio.Event 门控被包装的 remove/flush，在挂起窗口内注入消息确定性地复现竞态。
+- **参考**：`src/lingagent/tui/app.py`、`tests/test_tui.py` / Stage 4 Wave 2 TUI PR 2
+
+### [Stage 4 · Wave 2 · tui/app.py] 守卫/不变量修复须枚举全部同语义入口，"修一处漏镜像"是反复出现的逃逸模式
+
+- **场景**：TUI 多轮审查里同类缺陷反复在"镜像位置"复发——`/btw` 命令路径加了 `_btw_closing` 守卫，Ctrl+B 快捷键入口 `action_btw` 漏修；退出路径 `_close_stale_session` 包了 try/except，`_shutdown`/`_shutdown_workers_sync` 裸调 `close()` 漏包；`_main_transcript()` 显式 id 选择推广到多数调用点，`_flush_buffers` 仍 `query(TranscriptView).first()` 依赖 DOM 顺序漏改。
+- **原因**：同一语义（关闭守卫、清理容错、主视图选择）往往有多个入口/调用点分散在不同方法；只修被审查指出的那一处，其余同语义入口在相同触发条件下照样缺陷。审查者按"模式"而非"单点"找问题，作者按"单点"修，于是每轮都在镜像位置再逃逸一次。
+- **准则**：修守卫/不变量类缺陷时，先全局枚举同语义入口再动手——grep 该标志的所有消费点（如 `_btw_closing`）、该资源的所有清理点（如 `session.close()`）、该不变量的所有违反点（如裸 `query(TranscriptView)`），逐一核对是否需同款修复；把"是否还有镜像位置"作为自审固定一问。防御一致性修复（如按 id 选主视图）若当前 DOM 顺序恰好正确而无击杀路径，补一个模拟违反条件（如倒置 query 返回顺序）的回归来固化不变量。
+- **参考**：`src/lingagent/tui/app.py`、`tests/test_tui.py` / Stage 4 Wave 2 TUI PR 2（朋友第二/三轮复审）

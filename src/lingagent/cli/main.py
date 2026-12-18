@@ -127,7 +127,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     mode_group.add_argument(
         "--tui",
         action="store_true",
-        help="Launch the experimental Textual TUI (source checkout only, not in the wheel).",
+        help="Launch the experimental Textual TUI (requires the optional [tui] extra).",
     )
     parser.add_argument(
         "--profile",
@@ -1068,15 +1068,15 @@ def main(
                 importlib.import_module("textual")
             except ImportError:
                 eff_err.write(
-                    "Error: TUI is not available in this build (CLI-only release). "
-                    "Run without --tui for the plain terminal REPL.\n"
+                    "Error: TUI requires optional dependencies. Install with: "
+                    'pip install "lingagent[tui]" (or pass --cli for plain terminal mode).\n'
                 )
                 eff_err.flush()
                 return 2
             if not eff_is_tty():
                 eff_err.write(
                     "Error: TUI requires an interactive terminal (TTY). "
-                    "Run without --tui for the plain REPL or -p/--prompt for single-shot mode.\n"
+                    "Pass --cli for plain REPL or -p/--prompt for single-shot mode.\n"
                 )
                 eff_err.flush()
                 return 2

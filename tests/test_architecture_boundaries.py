@@ -253,7 +253,7 @@ print(json.dumps(results))
 def test_clean_subprocess_without_textual_still_routes(tmp_path: Path) -> None:
     # A meta_path blocker proves the whole package imports and all plain modes
     # (including the default route) work with textual absent; --tui must fail
-    # fast with the CLI-only hint and leave zero session/trace residue behind.
+    # fast with the install hint and leave zero session/trace residue behind.
     proc = subprocess.run(
         [sys.executable, "-c", _COLD_START_CODE, str(tmp_path)],
         capture_output=True,
@@ -267,5 +267,5 @@ def test_clean_subprocess_without_textual_still_routes(tmp_path: Path) -> None:
     assert results["prompt"] == 0
     assert results["default"] == 0
     assert results["tui_guard"] == 2
-    assert "CLI-only release" in results["hint"]
+    assert "lingagent[tui]" in results["hint"]
     assert results["residue"] is False

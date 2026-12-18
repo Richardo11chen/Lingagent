@@ -96,31 +96,40 @@ wheels = [
 
 [[package]]
 name = "lingagent"
-version = "0.3.0"
+version = "0.4.0"
 source = { editable = "." }
 dependencies = [
     { name = "httpx" },
 ]
 
+[package.optional-dependencies]
+tui = [
+    { name = "textual" },
+]
+
 [package.dev-dependencies]
 dev = [
+    { name = "lingagent", extra = ["tui"] },
     { name = "pyright" },
     { name = "pytest" },
     { name = "ruff" },
     { name = "rumdl" },
-    { name = "textual" },
 ]
 
 [package.metadata]
-requires-dist = [{ name = "httpx", specifier = ">=0.28" }]
+requires-dist = [
+    { name = "httpx", specifier = ">=0.28" },
+    { name = "textual", marker = "extra == 'tui'", specifier = ">=8.0,<9.0" },
+]
+provides-extras = ["tui"]
 
 [package.metadata.requires-dev]
 dev = [
+    { name = "lingagent", extras = ["tui"] },
     { name = "pyright", specifier = ">=1.1" },
     { name = "pytest", specifier = ">=8.0" },
     { name = "ruff", specifier = ">=0.8" },
     { name = "rumdl", specifier = ">=0.4" },
-    { name = "textual", specifier = ">=8.0,<9.0" },
 ]
 
 [[package]]

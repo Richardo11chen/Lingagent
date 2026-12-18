@@ -223,7 +223,7 @@ Wave 1 聚焦“薄组装工厂 + 流式输出与毫秒级取消 + `ContextStrat
    - **私有 Ref 命名、子进程环境与降级**：ref 固定为 `refs/lingagent/checkpoints/<safe_name>-<hash8>`（`hash8 = sha256(resolved_session_dir)[:8]`，兼容 `--resume` 续链）；固定兜底 `GIT_AUTHOR_*`/`GIT_COMMITTER_*` 环境变量；Git 子进程设置超时（如 30s）；非 Git 目录优雅降级为纯对话检查点，`/rewind <id> --code` 遇无代码快照时给出清晰提示不抛未捕获异常。
 3. **回滚一致性与一次性语义（issue #55）**：
    - `mode="both"` 严格**先执行 `git_store.restore()`**，磁盘恢复成功后再执行 `agent.replace_history()` 与 `tool_ctx.clear_file_states()`，防止代码失败而对话已回滚的状态撕裂；
-   - 回滚为**一次性不可回退**：不再把 `pre-rewind` 快照登记为可寻址检查点；回滚成功后经 `CheckpointStore.truncate_after(target)` 失效目标之后的“未来”记录（保持 `next_seq` 单调、避免 id 复用），防止经回退到后续记录变相撤销回滚。`restore()` 内部仍拍 pre-rewind 影子 Git 快照作私有 ref 安全网，但不入检查点索引；`is_pre_rewind` 字段仅保留以兼容旧盘读取，CLI 无参 `/rewind` 默认回最近一次非 pre-rewind 检查点、`/rewind list` 列出全部（TUI 旧「无参 = 列表」行为待面板 PR 对齐）；`RewindResult.pre_rewind_checkpoint` 字段保留但恒 `None`（deprecated，供 TUI 等既有接入层兼容，待面板 PR 移除）；
+   - 回滚为**一次性不可回退**：不再把 `pre-rewind` 快照登记为可寻址检查点；回滚成功后经 `CheckpointStore.truncate_after(target)` 失效目标之后的“未来”记录（保持 `next_seq` 单调、避免 id 复用），防止经回退到后续记录变相撤销回滚。`restore()` 内部仍拍 pre-rewind 影子 Git 快照作私有 ref 安全网，但不入检查点索引；`is_pre_rewind` 字段仅保留以兼容旧盘读取，CLI 无参 `/rewind` 默认回最近一次非 pre-rewind 检查点、`/rewind list` 列出全部（TUI 已对齐：无参默认最近、`/rewind list` 打开选择器，见 §9.5）；`RewindResult.pre_rewind_checkpoint` deprecated 字段已随 TUI 面板 PR 删除（issue #55/#65，公共签名变更经所有者拍板）；
    - `AgentLoop.replace_history(new_items, *, reason="rewind", meta=None)` 先用 `Message.from_dict()` 逐条校验 `new_items` 并经 `_safe_load_for_trace()` 采样 `before`，再顺序执行 `apply_replacement()`、`commit_good()`、重置 `_last_prompt_tokens = 0` 并调用 `trace.on_edit(reason, before, after, meta)`（`RunSummaryCollector` 仅统计 `kind == "external_edit"`，不会污染 `transcript_edits`）；
    - CLI REPL 每轮用户输入前自动经 `read_transcript_items(session_dir)` 打点（不消费 `sync_external_edits()`），若当前磁盘损坏仅写 warning 并跳过自动打点，确保 `agent.run()` 自动回滚自愈链路不受阻。
 
@@ -266,14 +266,17 @@ Wave 1 聚焦“薄组装工厂 + 流式输出与毫秒级取消 + `ContextStrat
    - 将 `resolve_session_target()` 与 `summarize_fork_boundary()` 从 `cli/main.py` 下沉至 `src/lingagent/runtime.py`，导出在 `lingagent.runtime.__all__`，**不进入**顶层 `lingagent.__all__`（保持顶层门面仅面向 SDK）。`resolve_session_target()` 依赖时间戳目录名生成逻辑，因此 `_new_session_dir()` 作为私有 helper 一并搬入 `runtime.py`（不进 `__all__`，对外仍只导出前述两个函数）。
 
 3. **依赖与 CI 配置**：
-   - `pyproject.toml` 保持 `dependencies = ["httpx>=0.28"]` 不变，新增：
+   - `pyproject.toml` 保持 `dependencies = ["httpx>=0.28"]` 不变，新增可选 extra，并让 dev 组经自引用带入（textual 约束单一来源）：
 
      ```toml
      [project.optional-dependencies]
      tui = ["textual>=8.0,<9.0"]
+
+     [dependency-groups]
+     dev = ["pytest>=8.0", "pyright>=1.1", "ruff>=0.8", "rumdl>=0.4", "lingagent[tui]"]
      ```
 
-   - `.github/workflows/ci.yml` 更新为 `uv sync --frozen --extra tui --python ${{ matrix.python-version }}`，保障 `pyright` 与 `tests/test_tui.py` 在 Windows / Linux CI 全量通过；无头异步测试直接用标准库 `asyncio.run(...)` 驱动 `app.run_test()`，**不新增 `pytest-asyncio` 依赖**。
+   - `.github/workflows/ci.yml` 用 `uv sync --frozen --python ${{ matrix.python-version }}`（dev 组经 `lingagent[tui]` 带入 textual，无需 `--extra`），保障 `pyright` 与 `tests/test_tui.py` 在 Windows / Linux CI 全量通过；无头异步测试直接用标准库 `asyncio.run(...)` 驱动 `app.run_test()`，**不新增 `pytest-asyncio` 依赖**。（0.3.0 曾 CLI-only 发布把 textual 仅留 dev 组并 hatch exclude `tui/`；TUI 恢复后 `tui/` 重新入 wheel、textual 移回 `[tui]` extra。）
 
 4. **“零 `textual` 冷启动”双护栏**：
    - `tests/test_architecture_boundaries.py` 新增两项 AST 规则：① 除 `src/lingagent/tui/` 内部实现模块（**明确排除 `src/lingagent/tui/__init__.py` 顶层**）外，全仓禁止出现 `textual` 导入；② `src/lingagent/tui/` 严禁导入 `lingagent.cli`。
@@ -281,10 +284,10 @@ Wave 1 聚焦“薄组装工厂 + 流式输出与毫秒级取消 + `ContextStrat
 
 ### 9.3 启动路由、前置守卫与 `CLIConfig` 修复
 
-1. **启动路由矩阵（`cli/main.py`）**：`CLIConfig` 新增 CLI 专属标志 `cli_mode: bool = False`（对应 `--cli`，不进 `RuntimeConfig`）。
+1. **启动路由矩阵（`cli/main.py`）**：`CLIConfig` 新增 CLI 专属标志 `cli_mode: bool = False`（对应 `--cli`）与 `tui_mode: bool = False`（对应 `--tui`），均不进 `RuntimeConfig`。
    - `lingagent -p "..."`（无论是否传 `--cli`）：始终走单次纯文本模式。
-   - `lingagent --cli [...]`：走纯文本 CLI REPL。
-   - `lingagent [...]`（无 `-p` 且无 `--cli`）：默认启动 Textual TUI。
+   - `lingagent --cli [...]`：走纯文本 CLI REPL（`--cli` 保留为兼容旗标，与 `--tui` 互斥）。
+   - `lingagent [...]`（无 `-p` 且无 `--cli`/`--tui`）：默认走纯文本 REPL；`lingagent --tui` 显式启动 Textual TUI（自 0.3.0 CLI-only 发布起默认入口由 TUI 改为纯文本 REPL，TUI 转为 `--tui` opt-in）。
 2. **守卫必须严格早于 `create_runtime()`**：
    - 进入 TUI 分支后，必须按顺序执行 **① 缺 `textual` 依赖守卫 → ② 非 TTY 守卫**，全部通过后再调用 `run_tui()` 内部的 `create_runtime()`，防止管道/CI 或未安装 `[tui]` 时在 `~/.lingagent/sessions/` 与 `traces/` 下残留空目录和空 `transcript.json`。
    - 缺依赖报错（`stderr` + 退出码 `2`）：`Error: TUI requires optional dependencies. Install with: pip install "lingagent[tui]" (or pass --cli for plain terminal mode).`
@@ -341,8 +344,8 @@ Wave 1 聚焦“薄组装工厂 + 流式输出与毫秒级取消 + `ContextStrat
    - 打开时在后台线程调用 `runtime.open_btw(on_event=...)`，坏盘直接报错并关闭抽屉；
    - 抽屉内独立流式渲染、独立 `Esc` 仅取消当前旁路回答（不触发主任务取消）、展示 `questions` / `snapshot_length` / `usage`；
    - 关闭抽屉（`/back`、空闲态 `Esc` 或关闭按钮）或退出主 TUI 时，均先取消并等待旁路 worker 结束再调用 `btw.close()`，绝不关闭共享 `Provider`，主会话零污染。
-2. **交互式 `/rewind` 模态框（`RewindModal`，快捷键 `Ctrl+R`）**：注记（issue #55）——CLI 侧无参 `/rewind` 已改为直接回滚到最近一次检查点、查看列表用 `/rewind list`；但**当前 TUI 仍保留「无参 = 列表」的旧行为**，新语义（无参默认最近 + `list` 子命令）待 TUI 面板 PR 对齐，避免同事误解。
-   - 展示检查点列表（ID、时间、`code+chat` / `chat-only`、消息数、label）及 `Both` / `Chat only` / `Code only` 单选（无代码快照时禁用 `Code only`）；
+2. **交互式 `/rewind` 模态框（`RewindModal`，快捷键 `Ctrl+R` 或 `/rewind list`）**：与 CLI 的一次性语义对齐（issue #55、#65）——无参 `/rewind` 直接回滚到最近一次非 `pre-rewind` 检查点（无检查点时提示 `No checkpoints recorded yet.`），`/rewind list` 打开选择器（即旧「无参 = 列表」行为，不接受 `--chat/--code`），`/rewind <id> [--chat|--code]` 严格解析后回滚指定检查点。
+   - 展示检查点列表（ID、时间、`code+chat` / `chat-only`、消息数、label）及 `Both` / `Chat only` / `Code only` 单选（无代码快照时禁用 `Code only`）；`is_pre_rewind` 仅作旧盘只读兼容，不在列表中标记。
    - 主会话运行中禁止回滚并提示；回滚为一次性不可回退（issue #55），成功后刷新对话流与状态条，不展示撤销 ID。
 3. **交互式 `/fork` 模态框（`ForkModal`，无参 `/fork`）**：
    - 复用 `find_safe_turn_boundaries()` 与 `summarize_fork_boundary()` 展示安全切点列表 + 可选目标目录输入，确认后调用 `fork_session()` 并输出 `--resume` 命令。
@@ -352,10 +355,10 @@ Wave 1 聚焦“薄组装工厂 + 流式输出与毫秒级取消 + `ContextStrat
 
 ### TUI 验收测试清单
 
-- [ ] **PR 1 — 依赖、路由与防回归**：`pyproject.toml` 核心依赖仍仅 `httpx>=0.28`；AST 边界覆盖 `tui/` 零导入 `cli/` 与仓内零越界导入 `textual`；干净子进程阻断 `textual` 后 `import lingagent`、`--cli`、`-p` 正常且默认启动返回 `2`；非 TTY 守卫在 `create_runtime()` 之前拦截（零空会话/轨迹目录残留）；`importlib.resources.files("lingagent.tui").joinpath("app.tcss").is_file()` 通过；`CLIConfig` 透传 `redact_env_keys` 回归测试（PR #50 已合入）与全部存量 `tests/test_cli.py`（补 `--cli`）全绿。
-- [ ] **PR 1 — 无头核心流式与状态机**：`asyncio.run(app.run_test(size=(120, 40)))` + `OpenAIChatProvider(stream=True, transport=MockTransport)` 测通流式 Markdown（含节流防重入）、Thinking 折叠块、`ToolCard`（含跨轮同 `tool_call_id` 不覆写历史卡）、多轮不吞字不重复、`compaction_superseded` 与状态条快照同步、`_main_busy` 互斥拒绝并发提交、`Esc` 中断、`Ctrl+C` 选区复制 vs 无选区中断/双按退出、`--resume` 配对回放与超长裁剪及坏盘放行、基础命令与退出时安全等待 worker 后关闭 `Provider`。
-- [ ] **PR 2 — 并发 `/btw` 与交互面板**：无头测试测通主任务运行中并发打开 `/btw` 抽屉完成多轮问答、独立 `Esc` 取消不干扰主任务、关闭后主会话零污染与坏盘拒入；交互式 `/rewind`（`both`/`chat`/`code` + 一次性不可回退 + 运行中拦截）与 `/fork` 模态框；`/` 命令补全；`80x24` 窄屏渲染不崩溃；`ARCHITECTURE.md` / `README.md` / `docs/stage4-implementation-spec.md` 同步完成。
-- [ ] **全量门禁**：`uv run rumdl check .`、`uv run ruff format --check .`、`uv run ruff check .`、`uv run pyright`、`uv run pytest -v`，全部新增/修改文件保持 UTF-8（无 BOM）+ 纯 LF + 末尾换行。
+- [x] **PR 1 — 依赖、路由与防回归**：`pyproject.toml` 核心依赖仍仅 `httpx>=0.28`；AST 边界覆盖 `tui/` 零导入 `cli/` 与仓内零越界导入 `textual`；干净子进程阻断 `textual` 后 `import lingagent`、`--cli`、`-p` 正常且默认启动返回 `2`；非 TTY 守卫在 `create_runtime()` 之前拦截（零空会话/轨迹目录残留）；`importlib.resources.files("lingagent.tui").joinpath("app.tcss").is_file()` 通过；`CLIConfig` 透传 `redact_env_keys` 回归测试（PR #50 已合入）与全部存量 `tests/test_cli.py`（补 `--cli`）全绿。
+- [x] **PR 1 — 无头核心流式与状态机**：`asyncio.run(app.run_test(size=(120, 40)))` + `OpenAIChatProvider(stream=True, transport=MockTransport)` 测通流式 Markdown（含节流防重入）、Thinking 折叠块、`ToolCard`（含跨轮同 `tool_call_id` 不覆写历史卡）、多轮不吞字不重复、`compaction_superseded` 与状态条快照同步、`_main_busy` 互斥拒绝并发提交、`Esc` 中断、`Ctrl+C` 选区复制 vs 无选区中断/双按退出、`--resume` 配对回放与超长裁剪及坏盘放行、基础命令与退出时安全等待 worker 后关闭 `Provider`。
+- [x] **PR 2 — 并发 `/btw` 与交互面板**：无头测试测通主任务运行中并发打开 `/btw` 抽屉完成多轮问答、独立 `Esc` 取消不干扰主任务、关闭后主会话零污染与坏盘拒入；交互式 `/rewind`（`both`/`chat`/`code` + 一次性不可回退 + 运行中拦截）与 `/fork` 模态框；`/` 命令补全；`80x24` 窄屏渲染不崩溃；`ARCHITECTURE.md` / `README.md` / `docs/stage4-implementation-spec.md` 同步完成。
+- [x] **全量门禁**：`uv run rumdl check .`、`uv run ruff format --check .`、`uv run ruff check .`、`uv run pyright`、`uv run pytest -v`，全部新增/修改文件保持 UTF-8（无 BOM）+ 纯 LF + 末尾换行。
 
 ---
 
@@ -455,6 +458,12 @@ Wave 1 聚焦“薄组装工厂 + 流式输出与毫秒级取消 + `ContextStrat
 > 决策记录：发布 0.3.0 到 PyPI，定位为 **CLI-only 正式版**；TUI 源码保留在仓库
 > （同事在 `feat/s4-tui-panels` 开发中，#65/#68/#70 未对齐），但不进入发布产物。
 > 版本号沿用 0.3.0（从未发布过，PyPI 最新为 0.2.2），README 同步修正阶段标注。
+>
+> **后续取代注记**：0.3.0 发布完成后，`feat/s4-tui-panels` 已恢复 TUI 分发——
+> 本章「删除 `[tui]` extra / wheel exclude `tui/` / 缺依赖提示 CLI-only 文案」均已被
+> 取代：`[tui]` extra 恢复（dev 组经 `lingagent[tui]` 自引用）、wheel 重新包含 `tui/`、
+> 缺依赖提示对齐 §9.1 契约文案。默认入口仍为纯文本 REPL、`--tui` opt-in 与两道前置守卫
+> 保持不变。本章保留作 0.3.0 发布的历史契约记录。
 
 ### 12.1 打包与依赖
 
