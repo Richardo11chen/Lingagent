@@ -221,16 +221,16 @@ Wave 1 聚焦“薄组装工厂 + 流式输出与毫秒级取消 + `ContextStrat
    - **临时索引不预建空文件**：`GIT_INDEX_FILE` 必须指向 `TemporaryDirectory` 内**尚未存在**的路径，由 Git 自行创建（禁止 `NamedTemporaryFile` 0 字节预建）。
    - **安全检出与 `.gitignore` 保护**：使用 `git diff-tree -r --raw --no-renames -z <cur_tree> <target_tree> -- <rel_workdir>`：先删除目标树不存在（`D`）或类型变更（`T`）的旧路径并清理因此变空的子目录（绝不删 `workdir` 本身，绝不触碰未跟踪的 `.gitignore` 产物）；再用临时索引 `git read-tree <target_tree>` + `git checkout-index -f --stdin -z` 检出 `A`/`M`/`T` 路径（跳过 `160000` gitlink），保留权限位与符号链接，不修改未变文件 `mtime`。
    - **私有 Ref 命名、子进程环境与降级**：ref 固定为 `refs/lingagent/checkpoints/<safe_name>-<hash8>`（`hash8 = sha256(resolved_session_dir)[:8]`，兼容 `--resume` 续链）；固定兜底 `GIT_AUTHOR_*`/`GIT_COMMITTER_*` 环境变量；Git 子进程设置超时（如 30s）；非 Git 目录优雅降级为纯对话检查点，`/rewind <id> --code` 遇无代码快照时给出清晰提示不抛未捕获异常。
-3. **回滚一致性与撤销保护**：
+3. **回滚一致性与一次性语义（issue #55）**：
    - `mode="both"` 严格**先执行 `git_store.restore()`**，磁盘恢复成功后再执行 `agent.replace_history()` 与 `tool_ctx.clear_file_states()`，防止代码失败而对话已回滚的状态撕裂；
-   - `restore()` 产生的 `pre-rewind` 快照连同当前对话一并登记入 `CheckpointStore`（如 `pre-rewind (before cp-XXXX)`），支持一键撤销回滚；
+   - 回滚为**一次性不可回退**：不再把 `pre-rewind` 快照登记为可寻址检查点；回滚成功后经 `CheckpointStore.truncate_after(target)` 失效目标之后的“未来”记录（保持 `next_seq` 单调、避免 id 复用），防止经回退到后续记录变相撤销回滚。`restore()` 内部仍拍 pre-rewind 影子 Git 快照作私有 ref 安全网，但不入检查点索引；`is_pre_rewind` 字段仅保留以兼容旧盘读取，CLI 无参 `/rewind` 默认回最近一次非 pre-rewind 检查点、`/rewind list` 列出全部（TUI 旧「无参 = 列表」行为待面板 PR 对齐）；`RewindResult.pre_rewind_checkpoint` 字段保留但恒 `None`（deprecated，供 TUI 等既有接入层兼容，待面板 PR 移除）；
    - `AgentLoop.replace_history(new_items, *, reason="rewind", meta=None)` 先用 `Message.from_dict()` 逐条校验 `new_items` 并经 `_safe_load_for_trace()` 采样 `before`，再顺序执行 `apply_replacement()`、`commit_good()`、重置 `_last_prompt_tokens = 0` 并调用 `trace.on_edit(reason, before, after, meta)`（`RunSummaryCollector` 仅统计 `kind == "external_edit"`，不会污染 `transcript_edits`）；
    - CLI REPL 每轮用户输入前自动经 `read_transcript_items(session_dir)` 打点（不消费 `sync_external_edits()`），若当前磁盘损坏仅写 warning 并跳过自动打点，确保 `agent.run()` 自动回滚自愈链路不受阻。
 
 ### Wave 2 验收测试清单
 
 - [x] **PR 1（`/btw`）**：多轮 `BtwSession` 上下文连续、不污染主 `transcript.json` / `CallTrace` / `run_summary.json`、`read_transcript_items` 不消费 `sync_external_edits()`、损坏 `transcript.json` 直接拒入、`PathPolicy` 严格只读且放行 `main_output_dir` 与 `temp_output_dir`、`close()` 不关闭共享 `Provider`、`btw>` 子 REPL 的 `/back` / `Ctrl+D` / 空闲 `Ctrl+C` / 运行中取消及真实 `OpenAIChatProvider(stream=True)` 接缝测试全通过。
-- [x] **PR 2（`/rewind`）**：空仓 unborn HEAD、仓内子目录作用域隔离、权限/符号链接/文件目录类型切换还原、`.gitignore` 产物保留、非 Git 目录优雅降级、`mode="both|chat|code"` 顺序原子性与 `pre-rewind` 撤销回滚、坏盘下 `/rewind` 自救与自动打点放行、不污染 `RunSummary.transcript_edits` 等测试全通过。
+- [x] **PR 2（`/rewind`）**：空仓 unborn HEAD、仓内子目录作用域隔离、权限/符号链接/文件目录类型切换还原、`.gitignore` 产物保留、非 Git 目录优雅降级、`mode="both|chat|code"` 顺序原子性与一次性不可回退（目标后记录截断、`next_seq` 单调）、坏盘下 `/rewind` 自救与自动打点放行、不污染 `RunSummary.transcript_edits` 等测试全通过。
 
 ---
 
@@ -341,9 +341,9 @@ Wave 1 聚焦“薄组装工厂 + 流式输出与毫秒级取消 + `ContextStrat
    - 打开时在后台线程调用 `runtime.open_btw(on_event=...)`，坏盘直接报错并关闭抽屉；
    - 抽屉内独立流式渲染、独立 `Esc` 仅取消当前旁路回答（不触发主任务取消）、展示 `questions` / `snapshot_length` / `usage`；
    - 关闭抽屉（`/back`、空闲态 `Esc` 或关闭按钮）或退出主 TUI 时，均先取消并等待旁路 worker 结束再调用 `btw.close()`，绝不关闭共享 `Provider`，主会话零污染。
-2. **交互式 `/rewind` 模态框（`RewindModal`，快捷键 `Ctrl+R` 或无参 `/rewind`）**：
-   - 展示检查点列表（ID、时间、`code+chat` / `chat-only`、消息数、label、`pre-rewind` 标记）及 `Both` / `Chat only` / `Code only` 单选（无代码快照时禁用 `Code only`）；
-   - 主会话运行中禁止回滚并提示；回滚成功后刷新对话流与状态条，并展示 `pre-rewind` 撤销 ID。
+2. **交互式 `/rewind` 模态框（`RewindModal`，快捷键 `Ctrl+R`）**：注记（issue #55）——CLI 侧无参 `/rewind` 已改为直接回滚到最近一次检查点、查看列表用 `/rewind list`；但**当前 TUI 仍保留「无参 = 列表」的旧行为**，新语义（无参默认最近 + `list` 子命令）待 TUI 面板 PR 对齐，避免同事误解。
+   - 展示检查点列表（ID、时间、`code+chat` / `chat-only`、消息数、label）及 `Both` / `Chat only` / `Code only` 单选（无代码快照时禁用 `Code only`）；
+   - 主会话运行中禁止回滚并提示；回滚为一次性不可回退（issue #55），成功后刷新对话流与状态条，不展示撤销 ID。
 3. **交互式 `/fork` 模态框（`ForkModal`，无参 `/fork`）**：
    - 复用 `find_safe_turn_boundaries()` 与 `summarize_fork_boundary()` 展示安全切点列表 + 可选目标目录输入，确认后调用 `fork_session()` 并输出 `--resume` 命令。
 4. **`/` 命令补全与收尾**：
@@ -354,5 +354,5 @@ Wave 1 聚焦“薄组装工厂 + 流式输出与毫秒级取消 + `ContextStrat
 
 - [ ] **PR 1 — 依赖、路由与防回归**：`pyproject.toml` 核心依赖仍仅 `httpx>=0.28`；AST 边界覆盖 `tui/` 零导入 `cli/` 与仓内零越界导入 `textual`；干净子进程阻断 `textual` 后 `import lingagent`、`--cli`、`-p` 正常且默认启动返回 `2`；非 TTY 守卫在 `create_runtime()` 之前拦截（零空会话/轨迹目录残留）；`importlib.resources.files("lingagent.tui").joinpath("app.tcss").is_file()` 通过；`CLIConfig` 透传 `redact_env_keys` 回归测试（PR #50 已合入）与全部存量 `tests/test_cli.py`（补 `--cli`）全绿。
 - [ ] **PR 1 — 无头核心流式与状态机**：`asyncio.run(app.run_test(size=(120, 40)))` + `OpenAIChatProvider(stream=True, transport=MockTransport)` 测通流式 Markdown（含节流防重入）、Thinking 折叠块、`ToolCard`（含跨轮同 `tool_call_id` 不覆写历史卡）、多轮不吞字不重复、`compaction_superseded` 与状态条快照同步、`_main_busy` 互斥拒绝并发提交、`Esc` 中断、`Ctrl+C` 选区复制 vs 无选区中断/双按退出、`--resume` 配对回放与超长裁剪及坏盘放行、基础命令与退出时安全等待 worker 后关闭 `Provider`。
-- [ ] **PR 2 — 并发 `/btw` 与交互面板**：无头测试测通主任务运行中并发打开 `/btw` 抽屉完成多轮问答、独立 `Esc` 取消不干扰主任务、关闭后主会话零污染与坏盘拒入；交互式 `/rewind`（`both`/`chat`/`code` + `pre-rewind` 撤销 + 运行中拦截）与 `/fork` 模态框；`/` 命令补全；`80x24` 窄屏渲染不崩溃；`ARCHITECTURE.md` / `README.md` / `docs/stage4-implementation-spec.md` 同步完成。
+- [ ] **PR 2 — 并发 `/btw` 与交互面板**：无头测试测通主任务运行中并发打开 `/btw` 抽屉完成多轮问答、独立 `Esc` 取消不干扰主任务、关闭后主会话零污染与坏盘拒入；交互式 `/rewind`（`both`/`chat`/`code` + 一次性不可回退 + 运行中拦截）与 `/fork` 模态框；`/` 命令补全；`80x24` 窄屏渲染不崩溃；`ARCHITECTURE.md` / `README.md` / `docs/stage4-implementation-spec.md` 同步完成。
 - [ ] **全量门禁**：`uv run rumdl check .`、`uv run ruff format --check .`、`uv run ruff check .`、`uv run pyright`、`uv run pytest -v`，全部新增/修改文件保持 UTF-8（无 BOM）+ 纯 LF + 末尾换行。

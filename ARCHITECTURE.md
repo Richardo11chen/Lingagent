@@ -71,7 +71,7 @@ lingagent/
 │   │   ├── __init__.py             # [S4] ContextStrategyRegistry
 │   │   ├── store.py                # [S3] TranscriptStore（热编辑/tail/回滚/孤儿修补）
 │   │   ├── compaction.py           # [S3] PassThrough + BatchThreshold（3入口+StepA/B）
-│   │   └── checkpoint.py           # [S4] CheckpointStore（对话检查点索引与快照）
+│   │   └── checkpoint.py           # [S4] CheckpointStore（对话检查点索引与快照；rewind 一次性不可回退，truncate_after 失效目标后记录，见 issue #55）
 │   ├── trace/                      # 【扩展轴 4：可观测性】
 │   │   ├── calltrace.py            # [S3] 物理隔离字节级追踪（blobs + requests）
 │   │   └── summary.py              # [S3] run_summary.json 实验成绩单

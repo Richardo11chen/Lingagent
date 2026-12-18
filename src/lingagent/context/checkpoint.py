@@ -164,9 +164,13 @@ class CheckpointStore:
         label: str,
         workspace_tree: str | None = None,
         workspace_commit: str | None = None,
-        is_pre_rewind: bool = False,
     ) -> CheckpointRecord:
-        """Persist a validated message snapshot and append its metadata record."""
+        """Persist a validated message snapshot and append its metadata record.
+
+        New records are never marked ``is_pre_rewind``: rewind is one-shot and no
+        longer creates addressable undo checkpoints (issue #55). The field is kept
+        on :class:`CheckpointRecord` only so legacy indexes still parse.
+        """
         validated = _validate_items(items)
         next_seq, records = self._read_index()
         cp_id = f"cp-{next_seq:04d}"
@@ -177,7 +181,6 @@ class CheckpointStore:
             message_count=len(validated),
             workspace_tree=workspace_tree,
             workspace_commit=workspace_commit,
-            is_pre_rewind=is_pre_rewind,
         )
 
         # Write payload before index so an interrupted write never creates dangling metadata.
@@ -227,3 +230,42 @@ class CheckpointStore:
                 f"Checkpoint {record.id} must contain a list 'items' field."
             )
         return _validate_items(raw_items)
+
+    def truncate_after(self, checkpoint_id: str) -> int:
+        """Drop every record strictly after ``checkpoint_id`` and delete their payloads.
+
+        Rewind is one-shot (issue #55): once the timeline is reverted to a target,
+        the abandoned "future" checkpoints must not remain addressable, otherwise
+        rewinding to one of them would silently undo the rewind. ``next_seq`` is
+        preserved so ids are never reused. The index is rewritten first; payload
+        files are removed afterwards, so an interrupted cleanup leaves harmless
+        orphan payloads rather than dangling metadata. Returns the number of
+        records removed.
+        """
+        target = self.get_record(checkpoint_id)
+        next_seq, records = self._read_index()
+        keep: list[CheckpointRecord] = []
+        removed: list[CheckpointRecord] = []
+        seen_target = False
+        for record in records:
+            if seen_target:
+                removed.append(record)
+            else:
+                keep.append(record)
+                if record.id == target.id:
+                    seen_target = True
+        if not removed:
+            return 0
+        atomic_write_bytes(
+            self._index_path,
+            _serialize_json_bytes(
+                {
+                    "version": 1,
+                    "next_seq": next_seq,
+                    "records": [r.to_dict() for r in keep],
+                }
+            ),
+        )
+        for record in removed:
+            (self._dir / f"{record.id}.json").unlink(missing_ok=True)
+        return len(removed)

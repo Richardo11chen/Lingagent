@@ -2800,7 +2800,7 @@ def test_repl_btw_running_sigint_stays_in_btw_subrepl(tmp_path: Path) -> None:
 # --- Stage 4 Wave 2: REPL /rewind ---
 
 
-def test_repl_rewind_auto_checkpoint_modes_undo_and_corrupt_skip(tmp_path: Path) -> None:
+def test_repl_rewind_auto_checkpoint_modes_one_shot_and_corrupt_skip(tmp_path: Path) -> None:
     if shutil.which("git") is None:
         pytest.skip("git not installed")
 
@@ -2861,18 +2861,20 @@ def test_repl_rewind_auto_checkpoint_modes_undo_and_corrupt_skip(tmp_path: Path)
             return _ok_response({"role": "assistant", "content": "step2 wrote v2"})
         return _ok_response({"role": "assistant", "content": "ok"})
 
-    # 1. Auto-checkpoints before step1 and step2, /rewind listing, /rewind 2 (both),
-    #    undo via /rewind 3, --chat, --code, /help, and bad flag handling.
+    # 1. Auto-checkpoints before step1/step2/step3, /rewind list, one-shot rewind
+    #    truncating future records, no-arg default-to-latest, --chat, and bad flags.
     cmds = [
         "/help",
+        "/rewind list",
         "/rewind",
         "step1",
         "step2 edit",
-        "/rewind",
-        "/rewind cp-0002",
+        "step3",
+        "/rewind list",
+        "/rewind cp-0001",
         "/rewind cp-0003",
-        "/rewind 2 --chat",
-        "/rewind 3 --code",
+        "/rewind",
+        "/rewind 1 --chat",
         "/rewind 1 --chat --code",
         "/exit",
     ]
@@ -2903,18 +2905,19 @@ def test_repl_rewind_auto_checkpoint_modes_undo_and_corrupt_skip(tmp_path: Path)
     )
     assert code == 0
     out_text = out.getvalue()
-    assert "/rewind [id] [--chat|--code]" in out_text
+    err_text = err.getvalue()
+    assert "/rewind [id|list] [--chat|--code]" in out_text
     assert "No checkpoints recorded yet." in out_text
     assert "cp-0001" in out_text and "cp-0002" in out_text and "[code+chat]" in out_text
-    assert "Rewound to cp-0002 (chat=yes, code=yes;" in out_text
-    assert "Undo with: /rewind cp-0003" in out_text
-    assert "Rewound to cp-0003 (chat=yes, code=yes;" in out_text
-    assert "Rewound to cp-0002 (chat=yes, code=no;" in out_text
-    assert "Undo with: /rewind cp-0005 --chat" in out_text
-    assert "Rewound to cp-0003 (chat=no, code=yes;" in out_text
-    assert "Undo with: /rewind cp-0006 --code" in out_text
-    assert "Specify at most one of --chat or --code" in err.getvalue()
-    assert app_file.read_text(encoding="utf-8") == "STATE = 'v2'\n"
+    # One-shot rewind to cp-0001 truncates the future cp-0002/cp-0003 records.
+    assert "Rewound to cp-0001 (chat=yes, code=yes;" in out_text
+    assert "Unknown checkpoint" in err_text  # cp-0003 was truncated
+    # No-arg defaults to the latest surviving checkpoint (cp-0001); --chat works.
+    assert "Rewound to cp-0001 (chat=yes, code=no;" in out_text
+    assert "Specify at most one of --chat or --code" in err_text
+    # Rewind is one-shot: no undo hint is ever printed (issue #55).
+    assert "Undo with" not in out_text
+    assert app_file.read_text(encoding="utf-8") == "STATE = 'v0'\n"
 
     # 2. Corrupt disk transcript before next user prompt logs [checkpoint warning]
     #    without blocking agent.run() self-healing rollback.

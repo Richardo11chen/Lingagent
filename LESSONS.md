@@ -321,8 +321,8 @@
 
 - **场景**：`/rewind` 同时回退代码与对话时遇 Windows 文件锁或 Git 失败，或回退到早期节点后继续下一轮对话。
 - **原因**：先改对话再还原磁盘，一旦磁盘恢复失败会留下“对话已退、代码未退”的撕裂态；直接调 `store.apply_replacement()` 不刷新 `.state/transcript.last_good.json` 也不归零 `AgentLoop._last_prompt_tokens`，会导致下一轮误触发压缩或异常时回滚回旧 `last_good`。
-- **准则**：联合回滚严格执行「预检目标快照 → 先恢复磁盘工作区 → 保存 `pre-rewind` 撤销点 → 再清空 `ToolContext` 文件缓存并调用 `AgentLoop.replace_history()`」；`replace_history()` 逐条校验消息、经 `_safe_load_for_trace()` 采样兼容坏盘自救、执行 `apply_replacement()` + `commit_good()` 并归零 `_last_prompt_tokens`。
-- **参考**：`src/lingagent/runtime.py`、`src/lingagent/core/agent.py`、`tests/test_checkpoint.py` / PR #46
+- **准则**：联合回滚严格执行「预检目标快照 → 先恢复磁盘工作区 → 清空 `ToolContext` 文件缓存并调用 `AgentLoop.replace_history()` → 截断目标之后的检查点记录」；`replace_history()` 逐条校验消息、经 `_safe_load_for_trace()` 采样兼容坏盘自救、执行 `apply_replacement()` + `commit_good()` 并归零 `_last_prompt_tokens`。回滚为**一次性不可回退**（issue #55）：不再登记可寻址的 `pre-rewind` 撤销点，成功后经 `CheckpointStore.truncate_after()` 失效目标之后的“未来”记录（保持 `next_seq` 单调、避免 id 复用），防止经回退到后续记录变相撤销回滚；`GitShadowStore.restore()` 内部仍拍 pre-rewind 影子 Git 快照作私有 ref 安全网，但不入检查点索引。`is_pre_rewind` 字段仅保留以兼容旧盘读取，默认回滚目标跳过此类历史记录。
+- **参考**：`src/lingagent/runtime.py`、`src/lingagent/core/agent.py`、`src/lingagent/context/checkpoint.py`、`tests/test_checkpoint.py` / PR #46、issue #55
 
 ### [Stage 4 · Wave 2 · tui/widgets.py] Textual 自定义提交/换行键须用 priority 绑定，否则被输入框默认按键处理抢先消费
 
