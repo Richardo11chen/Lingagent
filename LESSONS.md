@@ -48,6 +48,13 @@
 - **准则**：平台分支逻辑通过显式参数（如 `is_windows: bool | None`）或条件跳过（`skipif`）验证，不改 `os.name`。
 - **参考**：`tests/test_io.py` / PR #16
 
+### [跨阶段通用 · 跨平台测试 · tests/] 完整装配期间全局伪装 `sys.platform` 在 Linux CI 必炸，平台分支须纯函数隔离测试
+
+- **场景**：退出提示测试 monkeypatch `sys.platform="win32"` 后跑完整 `main()` 装配，本地 Windows 全绿，CI ubuntu（py3.12/3.13）上 `shutil.which` 走 Windows 分支抛 `AttributeError: 'NoneType' object has no attribute 'NeedCurrentDirectoryForExePath'`。与上条 `os.name` 教训同族：全局平台伪装污染真实宿主上的平台敏感调用。
+- **原因**：装配链路含平台敏感调用（`GitShadowStore` 的 git 探测 `shutil.which`、路径风格等），伪装 `sys.platform` 使它们在真实宿主上走错分支；本地平台条件 skip 会掩盖「另一平台才执行」的测试面，本地全绿 ≠ CI 全绿。附带坑：`lingagent.cli` 再导出 `main` 函数遮蔽同名模块属性，monkeypatch 点号字符串目标 `"lingagent.cli.main._eof_key_hint"` 会解析到函数而报 AttributeError。
+- **准则**：平台分支收敛为纯函数（如 `_eof_key_hint()`）单独 parametrize 测试，伪装只发生在纯函数调用内；集成接线测试不伪装平台，改用哨兵串替换 helper 断言全部文案经其路由（任何一处硬编码都会漏哨兵而失败）；对模块目标 monkeypatch 用 `importlib.import_module` 显式取模块，勿用点号字符串；写跨平台测试时以「另一平台 CI 会怎么执行」为准设计。
+- **参考**：`tests/test_cli.py`、`src/lingagent/cli/main.py` / PR #61、issue #56
+
 ### [跨阶段通用 · 跨平台测试 · tests/] 等长覆写测试依赖系统时钟 tick 会偶发假失败
 
 - **场景**：微秒内连续写同长度文件测试 `(mtime_ns, size)` 过期读守卫，存在跨平台 flaky 风险。
