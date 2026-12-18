@@ -137,7 +137,7 @@ dev = ["pytest>=8.0", "pyright>=1.1", "ruff>=0.8", "rumdl>=0.4"]
         enabled_tools: list[str]  # ["read_file", "write_file", "edit_file", "bash"] 或 ["bash"]
         context_strategy: str = "pass_through"  # "pass_through" | "batch_threshold"
         expose_transcript_path: bool = False  # True 时注入路径并精准放行 transcript.json 单文件写权限
-        enable_status_line: bool = True
+        enable_status_line: bool = True  # 装配按 preset：freehand=True、assisted/btw=False
         max_turns: int = 100
         tool_output_max_chars: int = 40_000
         allow_outside_workdir: bool = False
@@ -314,6 +314,7 @@ class TraceSink(Protocol):
   - **只导入 `core/types.py` 与 `core/protocols.py`**，通过构造函数注入 `provider`、`tools`、`store`（Stage 2 可先用极简内存/直通实现，Stage 3 无缝换入完整 `TranscriptStore`）、`strategy`、`trace`、`on_event`；
   - 严禁判断 `profile.name`，只读正交能力字段；
   - 单 ReAct 循环：单点 `dict <-> Message` 转换 → 调 `provider.chat()`（含指数退避重试，仅捕获 5 种统一异常）→ token 统计与 `status_line` → 经 `tools.dispatch()` 逐个执行工具调用 → 全程发射 `on_event(event)`；
+  - **`status_line`（freehand-only，服务模型资源自检）**：开关由装配层 `_ProfilePreset.enable_status_line` 驱动（freehand=True、assisted=False、btw=False；`Profile` 默认值 True 不改，保持公共签名向后兼容）。字段：`turn=<本次 run 内 ReAct 步数>/<max_turns>`（每条 prompt 从 1 起、随工具往返递增，**不是会话累计轮数**）、`tokens=<last_prompt>/<window>`（活跃上下文，无 window 时仅报 last_prompt）、`cum=<in>/<out>/<cached>`（`_total_usage` 会话累计 token，含压缩开销，全零时省略）、`elapsed=<run 级耗时>s`（`time.monotonic` 测量）；**不含 cost 字段**（维持 issue #31 裁决）。wire-only：仅临时附加在请求视图末条 `user`/`tool` 克隆消息末尾，绝不拼入 `system`、不落盘；
   - 暴露 `agent.compact(focus: str | None = None)` 公共方法供 CLI / 未来 UI 触发手动压缩。
 - **`cli/main.py`**：唯一的 Composition Root，读取命令行与配置、按 `--profile` 组装具体插件注入 `AgentLoop`、打印人类可读事件流并支持 `/compact [focus]`。
 

@@ -269,7 +269,7 @@ class AgentLoop:
             return
         self._on_event(AgentEvent(type="llm_delta", data=delta.to_dict(), turn=turn))
 
-    def _build_status_line(self, turn: int) -> str:
+    def _build_status_line(self, turn: int, elapsed_s: float) -> str:
         parts = [f"turn={turn}/{self._profile.max_turns}"]
         if self._last_prompt_tokens > 0:
             if self._context_window is not None:
@@ -279,14 +279,24 @@ class AgentLoop:
                 )
             else:
                 parts.append(f"tokens={_format_tokens(self._last_prompt_tokens)}")
+        usage = self._total_usage
+        if usage.prompt_tokens > 0 or usage.completion_tokens > 0 or usage.cached_tokens > 0:
+            parts.append(
+                f"cum={_format_tokens(usage.prompt_tokens)} in/"
+                f"{_format_tokens(usage.completion_tokens)} out/"
+                f"{_format_tokens(usage.cached_tokens)} cached"
+            )
+        parts.append(f"elapsed={elapsed_s:.1f}s")
         return f"[status: {' | '.join(parts)}]"
 
-    def _attach_status_line(self, messages: list[Message], turn: int) -> list[Message]:
+    def _attach_status_line(
+        self, messages: list[Message], turn: int, elapsed_s: float
+    ) -> list[Message]:
         """Return a wire message view with a transient status line on the last user/tool msg."""
         if not self._profile.enable_status_line:
             return messages
         view = list(messages)
-        line = self._build_status_line(turn)
+        line = self._build_status_line(turn, elapsed_s)
         for idx in range(len(view) - 1, -1, -1):
             orig = view[idx]
             if orig.role in ("user", "tool"):
@@ -608,6 +618,7 @@ class AgentLoop:
         run_usage = Usage()
         completed_turns = 0
         current_turn: int | None = None
+        run_started = time.monotonic()
 
         def finish(
             status: RunStatus,
@@ -684,7 +695,9 @@ class AgentLoop:
                 while True:
                     try:
                         messages = self._load_messages_or_invalid()
-                        wire_messages = self._attach_status_line(messages, turn)
+                        wire_messages = self._attach_status_line(
+                            messages, turn, time.monotonic() - run_started
+                        )
                         response = self._call_provider_with_retry(
                             wire_messages, cancel=effective_cancel, turn=turn
                         )

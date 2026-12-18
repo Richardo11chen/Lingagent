@@ -76,6 +76,7 @@ class _ProfilePreset:
     context_strategy: str
     expose_transcript_path: bool
     default_bash_max_timeout_s: int | None
+    enable_status_line: bool
 
 
 _PROFILE_PRESETS: dict[str, _ProfilePreset] = {
@@ -85,6 +86,7 @@ _PROFILE_PRESETS: dict[str, _ProfilePreset] = {
         context_strategy="batch_threshold",
         expose_transcript_path=False,
         default_bash_max_timeout_s=600,
+        enable_status_line=False,
     ),
     "freehand": _ProfilePreset(
         prompt_name="freehand.md",
@@ -92,6 +94,7 @@ _PROFILE_PRESETS: dict[str, _ProfilePreset] = {
         context_strategy="pass_through",
         expose_transcript_path=True,
         default_bash_max_timeout_s=None,
+        enable_status_line=True,
     ),
 }
 _SUPPORTED_PROFILES: frozenset[str] = frozenset(_PROFILE_PRESETS)
@@ -915,7 +918,7 @@ def create_runtime(
             enabled_tools=list(preset.enabled_tools),
             context_strategy=strategy_name,
             expose_transcript_path=preset.expose_transcript_path,
-            enable_status_line=True,
+            enable_status_line=preset.enable_status_line,
             max_turns=config.max_turns,
             tool_output_max_chars=config.tool_output_max_chars,
             allow_outside_workdir=config.allow_outside_workdir,

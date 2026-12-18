@@ -81,6 +81,7 @@
 
 - **调用形态**：同一 `AgentLoop` 实例支持多次顺序调用 `agent.run(user_input) -> AgentRunResult`，并暴露 `agent.compact(focus: str | None = None)`；Stage 2 内置 `InMemoryTranscriptStore` 作为默认 `store`（不提前建 `context/`，且不进入顶层 `lingagent.__all__`），同进程多实例完全独立并发安全。
 - **`status_line` 注入位置**：仅在当轮发给 Provider 的请求视图末条 `user` / `tool` 克隆消息末尾临时附加，**绝不拼到 `system` prompt**，也不回写持久化历史，以保护 Prefix Cache。
+- **`status_line` 字段与门禁（issue #57 修订）**：`turn=<本次 run 内 ReAct 步数>/<max_turns>`（每条 prompt 从 1 起、随工具往返递增；语义是 run 内执行步数，**不是会话累计轮数**）、`tokens=<last_prompt>/<window>`（活跃上下文）、`cum=<in>/<out>/<cached>`（`_total_usage` 会话累计 token，含压缩开销，全零省略）、`elapsed=<run 级耗时>s`（`time.monotonic`）；不含 cost（维持 issue #31）。开关由装配层 `_ProfilePreset.enable_status_line` 驱动：**freehand-only**（freehand=True、assisted=False、btw=False），`Profile` 默认值 True 保持向后兼容不改。
 - **`ToolCall.parse_error` 短路自愈**：循环头部先检查取消状态；若未取消且 `parse_error is not None`，跳过 `tools.dispatch()`，直接生成带 `tool_call_id` 的 `role="tool"` 错误消息并配对发射 `tool_start`/`tool_end`。
 - **`commit_good()` 与热编辑同步落点**：纯文本回复在 `append([assistant])` 之后 `commit_good()`；含 `tool_calls` 轮次**仅在 `append([assistant])` 之前 `commit_good()`**，工具执行完后**先 `sync_external_edits()` 再 `append(tool_msgs)`**，且绝不在工具执行后提前 `commit_good()`。
 - **`tool_ctx.cancel` 同步与清理**：`run(..., cancel=...)` 临时把有效 `cancel` 同步进 `tool_ctx.cancel` 并在 `finally` 还原；入口在 `append(user_msg)` 前先调 `repair_orphans()` 并记录 `trace.on_edit`；工具循环中途取消先 `sync_external_edits()` 再为当前及剩余未执行 `tool_call` 补齐占位消息后 `append`，绝不留孤儿。

@@ -1007,7 +1007,7 @@ def test_status_line_wire_only_and_preserves_metadata(tmp_path: Path) -> None:
     assert provider.calls[0]["system"] == "IMMUTABLE_SYSTEM"
     wire_msgs = provider.calls[0]["messages"]
     assert wire_msgs[-1].role == "user"
-    assert "[status: turn=1/10]" in (wire_msgs[-1].content or "")
+    assert "[status: turn=1/10" in (wire_msgs[-1].content or "")
     assert all("[status:" not in str(item.get("content", "")) for item in store.load())
 
     # Second run has tokens; also test direct _attach_status_line on tool(None).
@@ -1045,7 +1045,7 @@ def test_status_line_wire_only_and_preserves_metadata(tmp_path: Path) -> None:
             }
         )
     ]
-    attached = agent._attach_status_line(tail_tool_msgs, turn=3)
+    attached = agent._attach_status_line(tail_tool_msgs, turn=3, elapsed_s=1.5)
     assert attached[0].tool_call_id == "c9"
     assert attached[0].raw_extra == {"_vendor": "fake", "custom_field": "keep-me"}
     assert attached[0].content is not None and attached[0].content.startswith(
@@ -1771,3 +1771,93 @@ def test_replace_history_validates_commits_last_good_and_resets_prompt_tokens(
     assert trace.edits[-1][1] == []
     assert trace.edits[-1][2] == [{"role": "user", "content": "clean"}]
     assert trace.edits[-1][3] == {"checkpoint_id": "cp-0001"}
+
+
+def _status_response(text: str, usage: Usage | None = None) -> LLMResponse:
+    return LLMResponse(
+        message=Message(role="assistant", content=text),
+        usage=usage if usage is not None else Usage(prompt_tokens=100, completion_tokens=10),
+    )
+
+
+def test_status_line_cumulative_usage_and_elapsed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Deterministic clock: every monotonic() call advances 1.5s, so run start and the
+    # request-time read are exactly 1.5s apart in each single-request run.
+    clock = [1000.0]
+
+    def fake_monotonic() -> float:
+        clock[0] += 1.5
+        return clock[0]
+
+    monkeypatch.setattr(agent_mod.time, "monotonic", fake_monotonic)
+    provider = FakeProvider(
+        [
+            _status_response(
+                "a1",
+                Usage(
+                    prompt_tokens=2_500,
+                    completion_tokens=50,
+                    total_tokens=2_550,
+                    cached_tokens=1_000,
+                ),
+            ),
+            _status_response("a2"),
+        ]
+    )
+    agent = AgentLoop(
+        provider=provider,
+        tools=FakeTools(),
+        tool_ctx=_make_ctx(tmp_path),
+        profile=_make_profile(enable_status_line=True, max_turns=10),
+        system_prompt="SYS",
+        context_window=10_000,
+    )
+    agent.run("q1")
+    # First request: no active-context tokens yet and no cumulative spend; elapsed present.
+    assert provider.calls[0]["messages"][-1].content == "q1\n[status: turn=1/10 | elapsed=1.5s]"
+
+    agent.run("q2")
+    # turn resets per run; tokens reflects last prompt; cum aggregates session usage.
+    assert provider.calls[1]["messages"][-1].content == (
+        "q2\n[status: turn=1/10 | tokens=2.5k/10.0k"
+        " | cum=2.5k in/50 out/1.0k cached | elapsed=1.5s]"
+    )
+    assert "cost=" not in (provider.calls[1]["messages"][-1].content or "")
+    # Wire-only invariant: nothing persisted into the store.
+    assert all("[status:" not in str(item.get("content", "")) for item in agent.store.load())
+
+
+def test_status_line_turn_and_elapsed_advance_within_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock = [0.0]
+
+    def fake_monotonic() -> float:
+        clock[0] += 2.0
+        return clock[0]
+
+    monkeypatch.setattr(agent_mod.time, "monotonic", fake_monotonic)
+    tc = ToolCall(id="c1", name="read_file", arguments={})
+    provider = FakeProvider(
+        [
+            LLMResponse(message=Message(role="assistant", content=None, tool_calls=[tc])),
+            _status_response("done"),
+        ]
+    )
+    agent = AgentLoop(
+        provider=provider,
+        tools=FakeTools(),
+        tool_ctx=_make_ctx(tmp_path),
+        profile=_make_profile(enable_status_line=True, max_turns=2),
+        system_prompt="SYS",
+    )
+    res = agent.run("go")
+    assert res.status == "completed"
+    assert res.turns == 2
+    assert provider.calls[0]["messages"][-1].content == "go\n[status: turn=1/2 | elapsed=2.0s]"
+    # Step 2 rides on the tool result; elapsed keeps growing within the same run.
+    assert (provider.calls[1]["messages"][-1].content or "").endswith(
+        "[status: turn=2/2 | elapsed=4.0s]"
+    )

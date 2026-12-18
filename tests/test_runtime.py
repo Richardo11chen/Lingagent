@@ -239,6 +239,28 @@ def test_create_runtime_wires_redact_env_keys_into_bash_tool(tmp_path: Path) -> 
         runtime.close()
 
 
+def test_create_runtime_status_line_is_freehand_only(tmp_path: Path) -> None:
+    home, workdir = _make_home_work(tmp_path)
+    for profile_name, expected in (("assisted", False), ("freehand", True)):
+        cfg = resolve_runtime_config(
+            workdir=workdir,
+            env={},
+            home=home,
+            cwd=workdir,
+            overrides={"model": "gpt-test", "profile": profile_name},
+        )
+        runtime = create_runtime(
+            cfg,
+            env={"OPENAI_API_KEY": "sk-test"},
+            home=home,
+            shell_backend_factory=lambda: _FakeShellBackend(),
+        )
+        try:
+            assert runtime.agent._profile.enable_status_line is expected
+        finally:
+            runtime.close()
+
+
 def test_create_runtime_context_manager_stream_hooks_and_custom_strategy(tmp_path: Path) -> None:
     home, workdir = _make_home_work(tmp_path)
     (workdir / "note.txt").write_text("hello", encoding="utf-8")
