@@ -294,12 +294,21 @@ def test_cli_mode_flag_and_routing_matrix(tmp_path: Path) -> None:
     env = {"OPENAI_API_KEY": "sk-test"}
     base = ["--workdir", str(workdir), "--model", "gpt-test"]
 
-    # --cli is a CLI-only flag: parsed into CLIConfig, absent from RuntimeConfig.
+    # --cli/--tui are CLI-only flags: parsed into CLIConfig, absent from RuntimeConfig.
     cfg = load_config(["--cli", *base], env=env, home=home, cwd=workdir)
     assert cfg.cli_mode is True
+    assert cfg.tui_mode is False
     assert "cli_mode" not in {f.name for f in fields(RuntimeConfig)}
+    assert "tui_mode" not in {f.name for f in fields(RuntimeConfig)}
     cfg_default = load_config(base, env=env, home=home, cwd=workdir)
     assert cfg_default.cli_mode is False
+    assert cfg_default.tui_mode is False
+    cfg_tui = load_config(["--tui", *base], env=env, home=home, cwd=workdir)
+    assert cfg_tui.tui_mode is True
+    # --cli and --tui are mutually exclusive (argparse exits 2).
+    with pytest.raises(SystemExit) as exc_info:
+        load_config(["--cli", "--tui", *base], env=env, home=home, cwd=workdir)
+    assert exc_info.value.code == 2
 
     calls: list[dict[str, Any]] = []
 
@@ -311,9 +320,25 @@ def test_cli_mode_flag_and_routing_matrix(tmp_path: Path) -> None:
         lambda req: _ok_response({"role": "assistant", "content": "reply ok"})
     )
 
-    # Default (no -p, no --cli) routes to the TUI runner with explicit scalars.
+    # Default (no -p, no flags) routes to the plain REPL; the TUI runner is untouched.
     code = main(
-        [*base, "--show-thinking"],
+        base,
+        env=env,
+        home=home,
+        out=io.StringIO(),
+        err=io.StringIO(),
+        input_fn=lambda _: "/exit",
+        provider_registry=registry,
+        shell_backend_factory=FakeShellBackend,
+        is_tty=lambda: True,
+        tui_runner=fake_runner,
+    )
+    assert code == 0
+    assert calls == []
+
+    # --tui opts into the TUI runner with explicit scalars.
+    code = main(
+        ["--tui", *base, "--show-thinking"],
         env=env,
         home=home,
         out=io.StringIO(),
@@ -328,7 +353,7 @@ def test_cli_mode_flag_and_routing_matrix(tmp_path: Path) -> None:
     assert calls[0]["home"] == home
     assert isinstance(calls[0]["config"], RuntimeConfig)
 
-    # --cli routes to the plain REPL; the TUI runner is never called.
+    # --cli still routes to the plain REPL (compat flag); the TUI runner is never called.
     code = main(
         ["--cli", *base],
         env=env,
@@ -344,9 +369,9 @@ def test_cli_mode_flag_and_routing_matrix(tmp_path: Path) -> None:
     assert code == 0
     assert len(calls) == 1
 
-    # -p wins over --cli: single-shot mode, still no TUI.
+    # -p wins over --tui: single-shot mode, still no TUI.
     code = main(
-        ["--cli", *base, "-p", "hi"],
+        ["--tui", *base, "-p", "hi"],
         env=env,
         home=home,
         out=io.StringIO(),
@@ -375,7 +400,7 @@ def test_tui_guards_fire_before_runtime_assembly(
     # Non-TTY: exact message, exit 2, zero session/trace residue under home.
     err = io.StringIO()
     code = main(
-        base,
+        ["--tui", *base],
         env=env,
         home=home,
         out=io.StringIO(),
@@ -386,7 +411,7 @@ def test_tui_guards_fire_before_runtime_assembly(
     assert code == 2
     assert err.getvalue() == (
         "Error: TUI requires an interactive terminal (TTY). "
-        "Pass --cli for plain REPL or -p/--prompt for single-shot mode.\n"
+        "Run without --tui for the plain REPL or -p/--prompt for single-shot mode.\n"
     )
     assert not (home / ".lingagent").exists()
     assert runner_calls == []
@@ -402,7 +427,7 @@ def test_tui_guards_fire_before_runtime_assembly(
     monkeypatch.setattr(importlib, "import_module", blocked_import)
     err2 = io.StringIO()
     code = main(
-        base,
+        ["--tui", *base],
         env=env,
         home=home,
         out=io.StringIO(),
@@ -412,8 +437,8 @@ def test_tui_guards_fire_before_runtime_assembly(
     )
     assert code == 2
     assert err2.getvalue() == (
-        "Error: TUI requires optional dependencies. Install with: "
-        'pip install "lingagent[tui]" (or pass --cli for plain terminal mode).\n'
+        "Error: TUI is not available in this build (CLI-only release). "
+        "Run without --tui for the plain terminal REPL.\n"
     )
     assert not (home / ".lingagent").exists()
     assert runner_calls == []
@@ -455,7 +480,7 @@ def test_runtime_session_helpers_exports_and_behavior(tmp_path: Path) -> None:
     )
 
 
-def test_default_tui_runner_imports_lazily(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_tui_runner_imports_lazily(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     import lingagent.tui as tui_pkg
 
     home, workdir = _make_home_and_work(tmp_path)
@@ -468,7 +493,7 @@ def test_default_tui_runner_imports_lazily(tmp_path: Path, monkeypatch: pytest.M
     # No tui_runner injection: main must take the real lazy-import branch.
     monkeypatch.setattr(tui_pkg, "run_tui", fake_run_tui)
     code = main(
-        ["--workdir", str(workdir), "--model", "gpt-test"],
+        ["--tui", "--workdir", str(workdir), "--model", "gpt-test"],
         env={"OPENAI_API_KEY": "sk-test"},
         home=home,
         out=io.StringIO(),
