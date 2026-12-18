@@ -35,6 +35,7 @@ from lingagent.core import (
     Message,
     PathAccessError,
     PathPolicy,
+    PermissionMode,
     Profile,
     Provider,
     ProviderError,
@@ -82,6 +83,7 @@ from lingagent.runtime import (
     resolve_runtime_config,
 )
 from lingagent.tools import (
+    ApprovalHook,
     BashTool,
     EditFileTool,
     GitBashShellBackend,
@@ -115,6 +117,7 @@ __all__ = [
     "AgentRunResult",
     "AgentRuntime",
     "AnthropicProvider",
+    "ApprovalHook",
     "AuthError",
     "BashTool",
     "BatchThresholdStrategy",
@@ -143,6 +146,7 @@ __all__ = [
     "PassThroughStrategy",
     "PathAccessError",
     "PathPolicy",
+    "PermissionMode",
     "PosixShellBackend",
     "Profile",
     "Provider",

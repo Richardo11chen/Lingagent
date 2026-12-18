@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from lingagent.tools.approval import Approval, ApprovalHook, ConfirmFn
 from lingagent.tools.bash import BashTool
 from lingagent.tools.checkpoint import (
     GitCheckpointError,
@@ -19,7 +20,10 @@ from lingagent.tools.shell import (
 )
 
 __all__ = [
+    "Approval",
+    "ApprovalHook",
     "BashTool",
+    "ConfirmFn",
     "EditFileTool",
     "GitBashShellBackend",
     "GitCheckpointError",

@@ -402,3 +402,48 @@ Wave 1 聚焦“薄组装工厂 + 流式输出与毫秒级取消 + `ContextStrat
 - [ ] **配置链**：TOML/env/CLI 优先级、非法值 `ConfigError`、默认 off 时现有请求体不变。
 - [ ] **CLI**：`/effort` 查询、显式设定、非法值报错不变更状态、横幅与 `/status` 显示、`/help` 同步。
 - [ ] **全量门禁**：pytest 全离线、pyright 零报错、ruff check/format、rumdl 全绿；diff 范围断言 `tui/` 零改动。
+
+## 11. Issue #60 契约：工具权限门禁模式（`permission_mode`）
+
+> 决策记录（2026-12-18 与用户拍板）：三档 `request-review` / `auto` / `turbo`，**默认 auto**；auto 下只读工具放行、**所有写/编辑/shell 一律询问**（不做启发式危险命令清单）；CLI 审批为**单键交互**（Enter 批准、Esc 拒绝、`a` 本会话放行该工具）；headless 遇需审批调用**拒绝并回模型**；本轮 CLI 先行，TUI 审批弹框与线程回传通道另立 issue 留给 `feat/s4-tui-panels`。
+
+### 11.1 中立枚举与配置链
+
+1. **中立枚举**：`core/types.py` 新增 `PermissionMode = Literal["request-review", "auto", "turbo"]`（纯类型新增，core 行为零改动），经 `core/__init__.py` 与 `lingagent/__init__.py` 导出。
+2. **配置链**：TOML 白名单加 `permission_mode` 键（字符串键校验同 `thinking_effort` 先例）；环境变量 `LINGAGENT_PERMISSION_MODE`；CLI 参数 `--mode`；优先级 CLI > env > TOML > 默认 auto；非法值 resolve 阶段抛 `ConfigError`。`RuntimeConfig` 新增字段 `permission_mode: str = "auto"`。
+3. **runtime 装配零 I/O 不破**：`create_runtime` 不构造审批 Hook（终端交互属接入层）；`tool_hooks` 注入口现成（`runtime.py:872`），CLI 组装根构造 Hook 后传入。未传 hooks 的第三方嵌入方行为不变。
+
+### 11.2 `ApprovalHook`（`tools/approval.py` 新文件，扩展轴）
+
+1. 实现 `ToolHook` 协议；构造参数 `mode: str = "auto"`（非法值 `ValueError`）与 `confirm: ConfirmFn | None = None`；只读 `mode` property + `set_mode()` 先校验后赋值（GIL 原子，线程契约 docstring 同 effort 先例）。
+2. **中立回调类型**定义在本模块：`Approval = Literal["approve", "deny", "always"]`，`ConfirmFn = Callable[[str, dict[str, Any]], Approval]`。终端 I/O 不在 Hook 内——CLI/TUI 各自注入 confirm 回调，Hook 可离线单测。
+3. **决策矩阵**：turbo→全部 allow；auto→只读名单 `{"read_file"}` allow，其余（含未知工具，fail-safe 视为高危）走 confirm；request-review→全部走 confirm。会话放行集合按工具名记忆（`always` 应答写入），两种询问模式均生效，仅内存态、重启失效。
+4. **拒绝与取消**：`deny`→`HookDecision(allow=False, reason=...)`，经 dispatch 现有链路以错误文本回模型（`registry.py:159-167`）；`confirm is None`（headless）→拒绝，reason 注明无交互终端、可用 `--mode turbo`；confirm 回调抛 `CancelledError`（Ctrl+C）→自然向上传播取消整个 run（hooks 在 dispatch 的 try 块之外，无需改 registry）。
+5. `after_tool` 空实现；不使用 `modified_args`。静态底线护栏（参数校验、env 剔除、读写白名单、截断）都在 Hook 之外，任何模式不绕过；dispatch 先校验参数后过 Hook，非法参数不会触发询问。`/btw` 只读旁路 registry 维持无 Hook 现状。
+
+### 11.3 CLI 单键审批（`cli/approval.py` 新文件）
+
+1. **按键读取器**：Windows `msvcrt.getwch()`、POSIX `termios` cbreak（均标准库，无新依赖）；Enter（`\r`/`\n`）→approve、Esc（`\x1b`）→deny、`a`/`A`→always、`\x03`→抛 `CancelledError`，其余键忽略继续读。try/finally 恢复终端态。Windows 双字节前缀（`\x00`/`\xe0`）吞掉后续扫描码防误判；POSIX `\x1b` 后用 select 短超时 drain 转义序列余字节，防方向键误判为 Esc。
+2. **提示渲染到 stderr**（与流式 stdout 互不污染）：`[approval] <tool>: <摘要> (Enter=approve Esc=deny a=always)`；摘要 bash→命令文本、write/edit→路径，超长截断。
+3. **非 TTY 回退**：`is_tty()` 为假（headless `-p`、管道输入）→confirm=None，走 11.2 第 4 条拒绝路径。`main()` 新增可注入 `key_reader` 参数供离线测试（同 `input_fn`/`is_tty` 先例）；测试注入假读取器，**严禁全局伪装 sys.platform**（LESSONS 教训）。
+4. CLI 组装根构造 `ApprovalHook(mode=config.permission_mode, confirm=...)` 经 `create_runtime(tool_hooks=[hook])` 注入；CLI 自持 Hook 引用供 `/mode` 切换，`AgentRuntime` 无需新增委托面。
+
+### 11.4 CLI 模式交互（仅查询 + 显式设定）
+
+1. `/mode` 无参：显示当前模式 + 可选值；`/mode <request-review|auto|turbo>`：经 Hook setter 显式设定并回显；非法值报错不变更状态。
+2. 横幅与 `/status` 显示 `mode=X`；`/help` 同步。裸 `input()` REPL 不做按键循环切换（同 #54 约束），循环/快捷键仅 TUI。
+
+### 11.5 范围与协作
+
+1. 本 PR（分支 `feat/issue-60-permission-gating`）只改 `core/types.py`（+枚举）、两级 `__init__.py` 导出、`tools/approval.py`（新）、`tools/__init__.py`、`runtime.py`（配置链）、`cli/main.py`、`cli/approval.py`（新）与对应测试；`tui/`、`core/agent.py`、`core/protocols.py`、`tools/registry.py` **零改动**；无新依赖。
+2. TUI 侧（审批弹框、worker 线程决策回传通道——现有 `_EventBridge` 单向不够、Enter/Esc/a 键绑定、模式显示与 `/mode` 对齐）另立 issue 留给 `feat/s4-tui-panels`（模式同 #65/#68）；本节即该 issue 的行为契约。
+3. `ARCHITECTURE.md` 同步：§2.2 补 `permission_mode` 与 ApprovalHook 契约（注明 core/registry 零改动、静态护栏不绕过）；§2.3 CLI 命令列表补 `/mode`；配置键描述一并同步。
+
+### Issue #60 验收测试清单
+
+- [ ] **决策矩阵（离线，注入假 confirm）**：三模式 × 只读/写/shell/未知工具 × approve/deny/always 全组合；会话放行记忆与重启失效（新实例）；deny 的 reason 经 dispatch 成为回模型错误文本。
+- [ ] **headless**：confirm=None 时高危调用拒绝且 reason 提示 `--mode turbo`；只读调用在 auto 下仍放行。
+- [ ] **取消**：confirm 抛 `CancelledError` 时 run 以 cancelled 结束（exit 130），不被吞成错误文本。
+- [ ] **配置链**：TOML/env/`--mode` 优先级、非法值 `ConfigError`、默认 auto。
+- [ ] **CLI**：`/mode` 查询/设定/非法值不变更、横幅与 `/status` 显示、`/help` 同步；注入假 key_reader 的审批全流程（Enter/Esc/a/Ctrl+C）；非 TTY 回退。
+- [ ] **全量门禁**：pytest 全离线、pyright 零报错、ruff check/format、rumdl 全绿；diff 范围断言 `tui/`、`core/agent.py`、`core/protocols.py`、`tools/registry.py` 零改动。
