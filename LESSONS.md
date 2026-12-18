@@ -379,3 +379,10 @@
 - **原因**：Textual 消息泵"串行处理"仅指同一时刻只有一个处理器在运行，**不代表 await 挂起期间没有其他消息被处理**——把"串行"误读为"await 期间不可重入"会漏掉两类竞态：①关闭流程在 await 之后才清空会话状态，挂起窗口内排队的提交会在垂死会话上启动新 worker（清理者不等它就删临时目录），或快速重开的新代际状态被恢复执行的旧关闭流程覆写；②事件处理器仅在入口校验代际，await 恢复后直接改写新代际的渲染状态。
 - **准则**：关闭/替换共享资源的异步流程，把快照、代际递增（作废旧代）、状态清空全部放在第一个 await **之前**同步完成，await 之后不再覆写任何运行态；事件处理器在**每个** await 之后复核代际/关闭标志/目标 widget 仍存在；入口守卫（如 closing 标志）覆盖所有能启动 worker 的路径。审查此类代码时逐个 await 挂起点按"可交错"走查；回归测试用 asyncio.Event 门控被包装的 remove/flush，在挂起窗口内注入消息确定性地复现竞态。
 - **参考**：`src/lingagent/tui/app.py`、`tests/test_tui.py` / Stage 4 Wave 2 TUI PR 2
+
+### [Stage 4 · Wave 2 · tui/app.py] 守卫/不变量修复须枚举全部同语义入口，"修一处漏镜像"是反复出现的逃逸模式
+
+- **场景**：TUI 多轮审查里同类缺陷反复在"镜像位置"复发——`/btw` 命令路径加了 `_btw_closing` 守卫，Ctrl+B 快捷键入口 `action_btw` 漏修；退出路径 `_close_stale_session` 包了 try/except，`_shutdown`/`_shutdown_workers_sync` 裸调 `close()` 漏包；`_main_transcript()` 显式 id 选择推广到多数调用点，`_flush_buffers` 仍 `query(TranscriptView).first()` 依赖 DOM 顺序漏改。
+- **原因**：同一语义（关闭守卫、清理容错、主视图选择）往往有多个入口/调用点分散在不同方法；只修被审查指出的那一处，其余同语义入口在相同触发条件下照样缺陷。审查者按"模式"而非"单点"找问题，作者按"单点"修，于是每轮都在镜像位置再逃逸一次。
+- **准则**：修守卫/不变量类缺陷时，先全局枚举同语义入口再动手——grep 该标志的所有消费点（如 `_btw_closing`）、该资源的所有清理点（如 `session.close()`）、该不变量的所有违反点（如裸 `query(TranscriptView)`），逐一核对是否需同款修复；把"是否还有镜像位置"作为自审固定一问。防御一致性修复（如按 id 选主视图）若当前 DOM 顺序恰好正确而无击杀路径，补一个模拟违反条件（如倒置 query 返回顺序）的回归来固化不变量。
+- **参考**：`src/lingagent/tui/app.py`、`tests/test_tui.py` / Stage 4 Wave 2 TUI PR 2（朋友第二/三轮复审）
