@@ -483,10 +483,12 @@ class LingAgentTUIApp(App):
             # been pruned, while this flush waited for the lock.
             if self._shutting_down:
                 return
-            views = self.query(TranscriptView)
+            # Explicit #transcript (not DOM order): with the drawer mounted there
+            # are two TranscriptViews; defensive query survives the pruning window.
+            views = [w for w in self.query("#transcript") if isinstance(w, TranscriptView)]
             if not views:
                 return
-            view = views.first()
+            view = views[0]
             if self._turn_md is not None and self._turn_text != self._turn_md.current_text:
                 await self._turn_md.set_text(self._turn_text)
             if self._turn_think is not None and self._think_text != self._turn_think.current_text:
@@ -846,6 +848,15 @@ class LingAgentTUIApp(App):
             return  # a modal owns the interaction; no drawer behind it
         drawer = self._btw_drawer()
         if drawer is not None:
+            if self._btw_closing:
+                # Mirror _open_btw's guard: focusing the dying input mid-removal
+                # would let a typed question be swallowed without feedback.
+                self.notify(
+                    "The /btw drawer is closing — retry Ctrl+B.",
+                    severity="warning",
+                    markup=False,
+                )
+                return
             self._hide_main_completer()
             drawer.focus_input()
             return

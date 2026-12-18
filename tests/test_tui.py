@@ -3975,7 +3975,7 @@ def test_rewind_modal_confirm_modes_and_refresh(
                 # Default mode Both on the first (with-code) record.
                 await pilot.press("ctrl+r")
                 await pilot.pause()
-                await pilot.press("enter")  # priority confirm on the modal
+                await pilot.press("enter")  # native OptionSelected confirms the highlighted record
                 await pilot.pause()
                 assert calls == [("cp-0001", "both")]
                 assert not isinstance(h.app.screen, RewindModal)
@@ -5492,6 +5492,63 @@ def test_btw_question_during_close_not_swallowed(
                 await h.app._open_btw("what about X?")
                 assert submitted == []
                 assert any("closing" in n for n in notices)
+
+    asyncio.run(scenario())
+
+
+def test_btw_ctrl_b_during_close_notifies(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    cfg, home, _work = _make_config(tmp_path)
+
+    async def scenario() -> None:
+        with _Harness(cfg, home, lambda req: _ok({"role": "assistant", "content": "ok"})) as h:
+            async with h.app.run_test(size=(120, 40)) as pilot:
+                await pilot.pause()
+                composer = h.app.query_one("#composer", Composer)
+                composer.load_text("/btw")
+                await pilot.press("enter")
+                await _wait_btw_idle(pilot, h.app)
+                notices: list[str] = []
+                monkeypatch.setattr(h.app, "notify", lambda msg, **k: notices.append(str(msg)))
+                # Ctrl+B mid-removal must not focus the dying input silently; it
+                # mirrors _open_btw's closing guard with a retry notice.
+                h.app._btw_closing = True
+                h.app.action_btw()
+                assert any("closing" in n for n in notices)
+
+    asyncio.run(scenario())
+
+
+def test_flush_buffers_routes_main_by_id_not_dom_order(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg, home, _work = _make_config(tmp_path)
+
+    async def scenario() -> None:
+        with _Harness(cfg, home, lambda req: _ok({"role": "assistant", "content": "ok"})) as h:
+            async with h.app.run_test(size=(120, 40)) as pilot:
+                await pilot.pause()
+                composer = h.app.query_one("#composer", Composer)
+                composer.load_text("/btw")
+                await pilot.press("enter")
+                await _wait_btw_idle(pilot, h.app)
+                main_view = h.app.query_one("#transcript", TranscriptView)
+                drawer_view = h.app.query_one("#btw-transcript", TranscriptView)
+                called: list[str] = []
+                monkeypatch.setattr(main_view, "_after_content", lambda: called.append("main"))
+                monkeypatch.setattr(drawer_view, "_after_content", lambda: called.append("drawer"))
+                # Simulate a future layout where the drawer view precedes the main
+                # view in a type-based query: the main flush must still route by
+                # #transcript id, not DOM order.
+                orig_query = h.app.query
+
+                def fake_query(selector: Any, *a: Any, **k: Any) -> Any:
+                    if selector is TranscriptView:
+                        return [drawer_view, main_view]
+                    return orig_query(selector, *a, **k)
+
+                monkeypatch.setattr(h.app, "query", fake_query)
+                await h.app._flush_buffers(force=True)
+                assert called and called[0] == "main"
 
     asyncio.run(scenario())
 
