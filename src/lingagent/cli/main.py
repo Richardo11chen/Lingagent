@@ -1068,8 +1068,8 @@ def main(
                 importlib.import_module("textual")
             except ImportError:
                 eff_err.write(
-                    "Error: TUI requires the 'textual' package. "
-                    "Install it with: pip install lingagent[tui]\n"
+                    "Error: TUI requires optional dependencies. Install with: "
+                    'pip install "lingagent[tui]" (or pass --cli for plain terminal mode).\n'
                 )
                 eff_err.flush()
                 return 2

@@ -437,7 +437,8 @@ def test_tui_guards_fire_before_runtime_assembly(
     )
     assert code == 2
     assert err2.getvalue() == (
-        "Error: TUI requires the 'textual' package. Install it with: pip install lingagent[tui]\n"
+        "Error: TUI requires optional dependencies. Install with: "
+        'pip install "lingagent[tui]" (or pass --cli for plain terminal mode).\n'
     )
     assert not (home / ".lingagent").exists()
     assert runner_calls == []
