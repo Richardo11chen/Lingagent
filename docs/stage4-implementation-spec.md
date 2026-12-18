@@ -356,3 +356,49 @@ Wave 1 聚焦“薄组装工厂 + 流式输出与毫秒级取消 + `ContextStrat
 - [ ] **PR 1 — 无头核心流式与状态机**：`asyncio.run(app.run_test(size=(120, 40)))` + `OpenAIChatProvider(stream=True, transport=MockTransport)` 测通流式 Markdown（含节流防重入）、Thinking 折叠块、`ToolCard`（含跨轮同 `tool_call_id` 不覆写历史卡）、多轮不吞字不重复、`compaction_superseded` 与状态条快照同步、`_main_busy` 互斥拒绝并发提交、`Esc` 中断、`Ctrl+C` 选区复制 vs 无选区中断/双按退出、`--resume` 配对回放与超长裁剪及坏盘放行、基础命令与退出时安全等待 worker 后关闭 `Provider`。
 - [ ] **PR 2 — 并发 `/btw` 与交互面板**：无头测试测通主任务运行中并发打开 `/btw` 抽屉完成多轮问答、独立 `Esc` 取消不干扰主任务、关闭后主会话零污染与坏盘拒入；交互式 `/rewind`（`both`/`chat`/`code` + 一次性不可回退 + 运行中拦截）与 `/fork` 模态框；`/` 命令补全；`80x24` 窄屏渲染不崩溃；`ARCHITECTURE.md` / `README.md` / `docs/stage4-implementation-spec.md` 同步完成。
 - [ ] **全量门禁**：`uv run rumdl check .`、`uv run ruff format --check .`、`uv run ruff check .`、`uv run pyright`、`uv run pytest -v`，全部新增/修改文件保持 UTF-8（无 BOM）+ 纯 LF + 末尾换行。
+
+---
+
+## 10. Issue #54 契约：思考强度档位（`thinking_effort`）
+
+> 决策记录（2026-12-18 与用户拍板）：默认 `off`；CLI 交互为「仅查询 + 显式设定」，不做无参循环；本轮 CLI 先行，TUI 显示与 Shift+Tab 切换另立 issue 留给 `feat/s4-tui-panels`。
+
+### 10.1 中立档位与配置链
+
+1. **中立枚举**：`core/types.py` 新增 `ThinkingEffort = Literal["off", "low", "medium", "high"]`（纯类型新增，core 行为零改动）。
+2. **默认 off**：不发送任何思考相关参数，现有请求体逐字节不变；用户显式开启才生效，对不支持思考的模型/兼容端点最安全。
+3. **配置链**：TOML 白名单 `_ALLOWED_TOP_LEVEL_KEYS` 加 `thinking_effort` 键；环境变量 `LINGAGENT_THINKING_EFFORT`；CLI 参数 `--effort`；优先级遵循现有 resolve 链路（CLI > env > TOML > 默认 off）；非法值在 resolve 阶段抛 `ConfigError`。
+4. **`RuntimeConfig`** 新增字段 `thinking_effort: str = "off"`（frozen 语义不变）。
+
+### 10.2 Provider 级状态传递（core/agent.py 与 chat 协议零改动）
+
+1. `OpenAIChatProvider` 与 `AnthropicProvider` 构造参数各加 `thinking_effort: str = "off"`（非法值构造期 `ValueError`），并暴露 `set_thinking_effort(effort: str) -> None` setter（同样校验）；`Provider.chat` 协议与 `core/agent.py` **零改动**。
+2. setter 下一次请求生效；简单属性赋值在 GIL 下原子，UI 线程写 / worker 线程读，无需加锁，docstring 注明该线程契约。
+3. runtime 装配经 `provider_kwargs` 透传 `thinking_effort=config.thinking_effort`。
+4. `AgentRuntime` 新增委托方法 `set_thinking_effort(effort)`：内部访问 `_provider`，为 `None` 时抛 `RuntimeError`（同 `/btw` 模式）；经 `getattr` 校验 provider 实现该 setter，第三方注册 provider 未实现时给出明确错误而非 `AttributeError`。`/btw` 共享同一 provider 实例，切换同步生效。
+
+### 10.3 厂商映射（`_vendor` 隔离铁律，各自 Provider 内部实现）
+
+1. **OpenAI**：off→省略；low/medium/high→`body["reasoning_effort"] = effort`。不支持的模型/兼容端点返回 400 时走现有 `ProviderRequestError` 链路明确报错，不做静默重试、不自动摘参数。
+2. **Anthropic**：off→省略 `thinking`；low/medium/high→`body["thinking"] = {"type": "enabled", "budget_tokens": N}`，映射 low=4096、medium=10240、high=24576；provider 内部保证 `max_tokens > budget_tokens`（取 `max(配置值, budget_tokens + 4096)`），抬升逻辑留在 provider 内不外泄。
+3. **thinking_blocks 回传已有机制覆盖**：响应侧存 `raw_extra["thinking_blocks"]` 并打 `_vendor` 标记（`providers/anthropic.py`），序列化侧 `Message.to_dict(vendor=...)` 仅解包匹配厂商字段（`core/types.py`），开启 thinking 无需新增回传工作；回归测试须覆盖「thinking + tool_calls 多轮回传」。
+
+### 10.4 CLI 交互（仅查询 + 显式设定）
+
+1. `/effort` 无参：显示当前档位 + 可选值列表；`/effort <off|low|medium|high>`：经 runtime 委托方法显式设定并回显新档位；非法值报错提示且不改变当前状态。
+2. 横幅与 `/status` 显示当前档位；`/help` 文本同步。
+3. 裸 `input()` REPL 收不到 Shift+Tab（终端行输入不上报该键），按键循环切换仅在 TUI 实现；本 PR 不引入 prompt_toolkit、不改输入层。
+
+### 10.5 范围与协作
+
+1. 本 PR（分支 `feat/issue-54-thinking-effort`）只改 `core/types.py`、`providers/openai_chat.py`、`providers/anthropic.py`、`runtime.py`、`cli/main.py` 与对应测试；`tui/` 零改动。
+2. TUI 侧（HeaderBar/FooterStatus 档位显示 + Shift+Tab 循环切换 + Composer 焦点优先级与终端 backtab 上报能力）另立 issue 跟踪，留给 `feat/s4-tui-panels` 对齐（模式同 #65）；本节即该 issue 的行为契约。
+3. `ARCHITECTURE.md` 同步：§2.2 补一句 `thinking_effort` 构造参数/setter 契约（注明 chat 协议不变）；其余涉及描述（配置键、CLI 命令列表）一并同步。
+
+### Issue #54 验收测试清单
+
+- [ ] **请求体断言（MockTransport 离线）**：off 时两家厂商均不带任何思考参数；OpenAI 各档位正确映射 `reasoning_effort`；Anthropic 各档位正确映射 `thinking.budget_tokens` 且 `max_tokens > budget_tokens`；`set_thinking_effort` 后下一次请求立即反映新档位。
+- [ ] **thinking + tool_calls 多轮回传**：含 thinking_blocks 的 assistant 消息在下一请求按 vendor 匹配原样解包。
+- [ ] **配置链**：TOML/env/CLI 优先级、非法值 `ConfigError`、默认 off 时现有请求体不变。
+- [ ] **CLI**：`/effort` 查询、显式设定、非法值报错不变更状态、横幅与 `/status` 显示、`/help` 同步。
+- [ ] **全量门禁**：pytest 全离线、pyright 零报错、ruff check/format、rumdl 全绿；diff 范围断言 `tui/` 零改动。
