@@ -23,6 +23,7 @@ import lingagent
 from lingagent.cli.main import (
     ConfigError,
     _build_arg_parser,
+    _eof_key_hint,
     _EventRenderer,
     _print_run_result,
     _run_with_sigint_cancel,
@@ -984,13 +985,35 @@ def test_repl_commands_compact_and_ctrl_c_d_exit(tmp_path: Path) -> None:
     assert code4 == 0
 
 
-@pytest.mark.parametrize("platform", ["win32", "linux"])
-def test_repl_exit_hints_are_platform_aware(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, platform: str
+@pytest.mark.parametrize(
+    ("platform", "expected"),
+    [("win32", "Ctrl+Z then Enter"), ("linux", "Ctrl+D"), ("darwin", "Ctrl+D")],
+)
+def test_eof_key_hint_platform_branches(
+    monkeypatch: pytest.MonkeyPatch, platform: str, expected: str
 ) -> None:
-    """Issue #56: Windows native consoles signal EOF with Ctrl+Z+Enter, not Ctrl+D."""
+    """Issue #56: pure-function platform branch test (no runtime assembly).
+
+    Faking sys.platform during a full main() run is unsafe cross-platform:
+    assembly calls shutil.which (e.g. GitShadowStore git probe), which takes
+    the Windows branch on a fake-win32 Linux host and crashes. Keep platform
+    faking confined to this pure helper.
+    """
     monkeypatch.setattr(sys, "platform", platform)
-    hint = "Ctrl+Z then Enter" if platform == "win32" else "Ctrl+D"
+    assert _eof_key_hint() == expected
+
+
+def test_repl_exit_hints_use_eof_key_hint(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Issue #56: all six exit-hint sites must route through _eof_key_hint().
+
+    Replace the helper with a sentinel instead of faking sys.platform, so the
+    full main() assembly runs on the real platform (CI-linux safe).
+    """
+    hint = "EOF-KEY-SENTINEL"
+    # lingagent.cli re-exports the main() function, shadowing the module attr;
+    # resolve the module explicitly instead of via a dotted string target.
+    cli_main_mod = importlib.import_module("lingagent.cli.main")
+    monkeypatch.setattr(cli_main_mod, "_eof_key_hint", lambda: hint)
     home, workdir = _make_home_and_work(tmp_path)
 
     # Banner + /help exit line + idle Ctrl+C hint (warn once, then EOF exits).
