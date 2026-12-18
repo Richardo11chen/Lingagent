@@ -10,7 +10,7 @@ Minimal, cross-platform Python 3.12+ Agent Harness with a stable core and orthog
 带权限门禁、思考强度档位、会话回退与完整调用追踪。唯一运行依赖 `httpx>=0.28`。
 
 > **TUI 为可选功能**：0.3.0 曾以 CLI-only 发布；Textual TUI 现已恢复为可选 `[tui]` extra，
-> 随后续版本分发（`pip install lingagent[tui]`，见下文「TUI 状态」）。核心运行依赖仍仅 `httpx`。
+> 随 0.4.0 分发（`pip install lingagent[tui]`，见下文「TUI 状态」）。核心运行依赖仍仅 `httpx`。
 
 ## 安装
 

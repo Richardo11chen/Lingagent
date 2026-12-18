@@ -106,7 +106,7 @@ lingagent/
 ```toml
 [project]
 name = "lingagent"
-version = "0.3.0"
+version = "0.4.0"
 license = "MIT"
 requires-python = ">=3.12"
 dependencies = [
