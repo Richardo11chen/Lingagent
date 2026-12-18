@@ -3877,7 +3877,8 @@ def test_ctrl_r_opens_rewind_modal_and_esc_dismisses(tmp_path: Path) -> None:
                 assert isinstance(modal, RewindModal)
                 options = list(modal.query_one(OptionList).options)
                 assert options  # the auto checkpoint from the seeded run is listed
-                # Esc is delegated by the App priority binding: dismiss, not interrupt.
+                # Esc is handled by the modal's own escape binding (App escape is
+                # non-priority): dismiss, not interrupt.
                 await pilot.press("escape")
                 await pilot.pause()
                 assert not isinstance(h.app.screen, RewindModal)
@@ -5097,6 +5098,7 @@ def test_completer_blur_hides_and_drawer_own_esc(tmp_path: Path) -> None:
                 # Main popup open, then focus moves to the drawer input: blur must
                 # hide the popup so it neither overlays the drawer nor steals Esc.
                 composer.focus()
+                await pilot.pause()
                 composer.load_text("/")
                 await pilot.pause()
                 assert comp.active is True
@@ -5273,5 +5275,153 @@ def test_rewind_list_opens_modal_and_rejects_flags(
                 assert any(
                     "'list' does not accept --chat/--code." in t for t in _system_texts(view)
                 )
+
+    asyncio.run(scenario())
+
+
+def test_completer_esc_dismiss_survives_blur_roundtrip(tmp_path: Path) -> None:
+    cfg, home, _work = _make_config(tmp_path)
+
+    async def scenario() -> None:
+        with _Harness(cfg, home, lambda req: _ok({"role": "assistant", "content": "ok"})) as h:
+            async with h.app.run_test(size=(120, 40)) as pilot:
+                await pilot.pause()
+                comp = h.app.query_one(SlashCompleter)
+                composer = h.app.query_one("#composer", Composer)
+                composer.load_text("/r")
+                composer.move_cursor((0, 2))
+                await pilot.pause()
+                await pilot.press("escape")
+                await pilot.pause()
+                assert comp.display is False
+                # Open the drawer (Ctrl+B keeps the composer text), move focus away
+                # and back: the Esc dismissal must survive the blur round-trip.
+                await pilot.press("ctrl+b")
+                await _wait_btw_idle(pilot, h.app)
+                h.app.query_one("#btw-composer", BtwComposer).focus()
+                await pilot.pause()
+                composer.focus()
+                await pilot.pause()
+                await pilot.press("e")  # /r -> /re, same slash word
+                await pilot.pause()
+                assert composer.text == "/re"
+                assert comp.display is False
+                # Removing the slash lifts the suppression.
+                composer.load_text("")
+                await pilot.pause()
+                composer.load_text("/")
+                composer.move_cursor((0, 1))
+                await pilot.pause()
+                assert comp.display is True
+
+    asyncio.run(scenario())
+
+
+def test_completer_hide_not_reopened_by_inflight_changed(tmp_path: Path) -> None:
+    cfg, home, _work = _make_config(tmp_path)
+
+    async def scenario() -> None:
+        with _Harness(cfg, home, lambda req: _ok({"role": "assistant", "content": "ok"})) as h:
+            async with h.app.run_test(size=(120, 40)) as pilot:
+                await pilot.pause()
+                comp = h.app.query_one(SlashCompleter)
+                composer = h.app.query_one("#composer", Composer)
+                composer.load_text("/btw")
+                await pilot.press("enter")
+                await _wait_btw_idle(pilot, h.app)
+                # Focus the drawer input so the main composer is unfocused, then
+                # queue a Changed on the main composer: the popup must not show
+                # while its composer lacks focus (in-flight Changed cannot reopen).
+                h.app.query_one("#btw-composer", BtwComposer).focus()
+                await pilot.pause()
+                composer.load_text("/")
+                await pilot.pause()
+                assert comp.display is False
+
+    asyncio.run(scenario())
+
+
+def test_completer_non_edit_key_preserves_highlight(tmp_path: Path) -> None:
+    cfg, home, _work = _make_config(tmp_path)
+
+    async def scenario() -> None:
+        with _Harness(cfg, home, lambda req: _ok({"role": "assistant", "content": "ok"})) as h:
+            async with h.app.run_test(size=(120, 40)) as pilot:
+                await pilot.pause()
+                comp = h.app.query_one(SlashCompleter)
+                composer = h.app.query_one("#composer", Composer)
+                composer.load_text("/")
+                await pilot.pause()
+                await pilot.press("down")
+                await pilot.pause()
+                assert comp.highlighted == 1
+                # Non-edit keys must not rebuild the list and reset the highlight.
+                await pilot.press("left", "right", "home", "end")
+                await pilot.pause()
+                assert comp.highlighted == 1
+                assert comp.display is True
+
+    asyncio.run(scenario())
+
+
+def test_rewind_list_empty_and_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    cfg, home, _work = _make_config(tmp_path)
+
+    async def scenario() -> None:
+        with _Harness(cfg, home, lambda req: _ok({"role": "assistant", "content": "ok"})) as h:
+            async with h.app.run_test(size=(120, 40)) as pilot:
+                await pilot.pause()
+                composer = h.app.query_one("#composer", Composer)
+                view = h.app.query_one("#transcript", TranscriptView)
+                # /rewind list with no checkpoints: empty message, no modal.
+                monkeypatch.setattr(h.runtime, "list_checkpoints", lambda: [])
+                composer.load_text("/rewind list")
+                await pilot.press("enter")
+                await pilot.pause()
+                assert not isinstance(h.app.screen, RewindModal)
+                assert any("No checkpoints recorded yet." in t for t in _system_texts(view))
+
+                # list_checkpoints raising: error line, app stays usable.
+                def boom() -> list[Any]:
+                    raise OSError("disk gone")
+
+                monkeypatch.setattr(h.runtime, "list_checkpoints", boom)
+                composer.load_text("/rewind list")
+                await pilot.press("enter")
+                await pilot.pause()
+                assert not isinstance(h.app.screen, RewindModal)
+                assert any("[rewind error]" in t for t in _system_texts(view))
+                assert h.app._main_busy is False
+
+    asyncio.run(scenario())
+
+
+def test_rewind_noarg_all_pre_rewind_reports_empty(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from lingagent.context.checkpoint import CheckpointRecord
+
+    cfg, home, _work = _make_config(tmp_path)
+    # Every record is a legacy pre-rewind point: no usable default target.
+    records = [
+        CheckpointRecord(
+            id="cp-0001", created_at="t", label="legacy", message_count=1, is_pre_rewind=True
+        )
+    ]
+    calls: list[str] = []
+
+    async def scenario() -> None:
+        with _Harness(cfg, home, lambda req: _ok({"role": "assistant", "content": "ok"})) as h:
+            monkeypatch.setattr(h.runtime, "list_checkpoints", lambda: records)
+            monkeypatch.setattr(h.runtime, "rewind", lambda *a, **k: calls.append("x"))
+            async with h.app.run_test(size=(120, 40)) as pilot:
+                await pilot.pause()
+                composer = h.app.query_one("#composer", Composer)
+                view = h.app.query_one("#transcript", TranscriptView)
+                composer.load_text("/rewind")
+                await pilot.press("enter")
+                await pilot.pause()
+                assert not calls
+                assert any("No checkpoints recorded yet." in t for t in _system_texts(view))
 
     asyncio.run(scenario())

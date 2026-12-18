@@ -234,11 +234,14 @@ class Composer(TextArea):
             else:
                 completer.move(-1 if event.key == "up" else 1)
             return
+        before = self.text
         await super()._on_key(event)
-        if completer is not None:
-            # Sync synchronously after the insert so a same-batch Enter sees the
-            # fresh candidates; the async Changed handler covers the other edit
-            # paths (backspace, history load, clear).
+        if completer is not None and self.text != before:
+            # Sync synchronously after an actual edit so a same-batch Enter sees
+            # the fresh candidates; skip non-edit keys (left/right/home/...) so
+            # they do not rebuild the list and reset the user's highlight. The
+            # async Changed handler covers the other edit paths (backspace,
+            # history load, clear).
             completer.sync(self.text)
 
     def on_text_area_changed(self, event: TextArea.Changed) -> None:

@@ -518,14 +518,12 @@ class LingAgentTUIApp(App):
     # --- key bindings ---
 
     def action_interrupt(self) -> None:
-        if isinstance(self.screen, ModalScreen):
-            # Backup delegation: a pushed modal's own Esc binding normally
-            # dismisses it first; if Esc bubbles here, still dismiss the modal.
-            self.screen.dismiss(None)
-            return
-        # Esc is context-routed: an open drawer owns it (cancel the side answer
-        # when busy, close when idle) and never touches the main task's cancel.
-        # (Completion-popup Esc is handled in Composer._on_key, widget pump.)
+        # Esc is non-priority: a pushed ModalScreen's own escape binding dismisses
+        # it (Textual's modal binding chain stops at the modal, so this App action
+        # is not reached while a modal is open). Completion-popup Esc is handled
+        # in Composer._on_key (widget pump). Here Esc is context-routed: an open
+        # drawer owns it (cancel the side answer when busy, close when idle) and
+        # never touches the main task's cancel.
         if self._btw_drawer() is not None:
             if self._btw_busy and self._btw_cancel is not None:
                 self._btw_cancel.set()

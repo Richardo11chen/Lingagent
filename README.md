@@ -146,7 +146,7 @@ harness 把它们原样落盘并打上 `vendor` 标签，发包时只解包同�
 - **跨平台 IO 契约**：纯 `pathlib` + UTF-8/LF/BOM 保留 + 原子写；
   Windows 走真 Git Bash，POSIX 走 `/bin/bash`，行为一致。
 - **全注入式、完全离线可测**：transport / shell / 键读取器皆可注入，
-  551 项测试零网络、Windows 与 Linux CI 全绿。
+  655 项测试零网络、Windows 与 Linux CI 全绿。
 
 ## REPL 指令
 

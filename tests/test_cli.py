@@ -411,7 +411,7 @@ def test_tui_guards_fire_before_runtime_assembly(
     assert code == 2
     assert err.getvalue() == (
         "Error: TUI requires an interactive terminal (TTY). "
-        "Run without --tui for the plain REPL or -p/--prompt for single-shot mode.\n"
+        "Pass --cli for plain REPL or -p/--prompt for single-shot mode.\n"
     )
     assert not (home / ".lingagent").exists()
     assert runner_calls == []

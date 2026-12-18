@@ -70,8 +70,8 @@ class RewindModal(ModalScreen[tuple[str, str] | None]):
     # No priority enter binding: it would override the Cancel button's own
     # enter→press, intercept RadioSet toggles, and race widget pumps on fast
     # key batches. Enter confirms via native OptionList.OptionSelected instead.
-    # The escape binding is shadowed by the App's priority delegation (same
-    # dismiss(None) effect); kept for standalone use of this screen.
+    # Esc is handled by this binding: the App's escape binding is non-priority,
+    # and Textual's modal binding chain stops at the modal, so this fires first.
     BINDINGS = [Binding("escape", "cancel", show=False)]
 
     def __init__(self, records: list[CheckpointRecord]) -> None:
@@ -252,8 +252,11 @@ class SlashCompleter(OptionList):
         self._matches = [n for n, _ in matches]
         # An explicit Esc dismisses completion for the current slash word; an
         # in-flight Changed from a same-batch keystroke must not reopen it. The
-        # suppression lifts once the leading slash is removed.
-        if not matches or self._esc_dismissed:
+        # suppression lifts once the leading slash is removed. The popup also
+        # belongs to the focused main composer: never show it while focus is
+        # elsewhere (drawer/modal), so a blur/drawer hide cannot be undone by a
+        # queued Changed.
+        if not matches or self._esc_dismissed or not self._composer.has_focus:
             self.display = False
             return
         self.clear_options()
@@ -280,8 +283,9 @@ class SlashCompleter(OptionList):
         self._apply(self._matches[idx])
 
     def hide(self) -> None:
-        # Plain hide (blur / drawer open): a later sync may reopen the popup.
-        self._esc_dismissed = False
+        # Plain hide (blur / drawer open): keep the Esc suppression intact so a
+        # dismissed slash word stays dismissed across a focus round-trip; sync
+        # reopens only when focused, not dismissed, and the slash is retyped.
         self.display = False
 
     def dismiss(self) -> None:

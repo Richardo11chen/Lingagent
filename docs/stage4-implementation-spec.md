@@ -223,7 +223,7 @@ Wave 1 聚焦“薄组装工厂 + 流式输出与毫秒级取消 + `ContextStrat
    - **私有 Ref 命名、子进程环境与降级**：ref 固定为 `refs/lingagent/checkpoints/<safe_name>-<hash8>`（`hash8 = sha256(resolved_session_dir)[:8]`，兼容 `--resume` 续链）；固定兜底 `GIT_AUTHOR_*`/`GIT_COMMITTER_*` 环境变量；Git 子进程设置超时（如 30s）；非 Git 目录优雅降级为纯对话检查点，`/rewind <id> --code` 遇无代码快照时给出清晰提示不抛未捕获异常。
 3. **回滚一致性与一次性语义（issue #55）**：
    - `mode="both"` 严格**先执行 `git_store.restore()`**，磁盘恢复成功后再执行 `agent.replace_history()` 与 `tool_ctx.clear_file_states()`，防止代码失败而对话已回滚的状态撕裂；
-   - 回滚为**一次性不可回退**：不再把 `pre-rewind` 快照登记为可寻址检查点；回滚成功后经 `CheckpointStore.truncate_after(target)` 失效目标之后的“未来”记录（保持 `next_seq` 单调、避免 id 复用），防止经回退到后续记录变相撤销回滚。`restore()` 内部仍拍 pre-rewind 影子 Git 快照作私有 ref 安全网，但不入检查点索引；`is_pre_rewind` 字段仅保留以兼容旧盘读取，CLI 无参 `/rewind` 默认回最近一次非 pre-rewind 检查点、`/rewind list` 列出全部（TUI 旧「无参 = 列表」行为待面板 PR 对齐）；`RewindResult.pre_rewind_checkpoint` 字段保留但恒 `None`（deprecated，供 TUI 等既有接入层兼容，待面板 PR 移除）；
+   - 回滚为**一次性不可回退**：不再把 `pre-rewind` 快照登记为可寻址检查点；回滚成功后经 `CheckpointStore.truncate_after(target)` 失效目标之后的“未来”记录（保持 `next_seq` 单调、避免 id 复用），防止经回退到后续记录变相撤销回滚。`restore()` 内部仍拍 pre-rewind 影子 Git 快照作私有 ref 安全网，但不入检查点索引；`is_pre_rewind` 字段仅保留以兼容旧盘读取，CLI 无参 `/rewind` 默认回最近一次非 pre-rewind 检查点、`/rewind list` 列出全部（TUI 已对齐：无参默认最近、`/rewind list` 打开选择器，见 §9.5）；`RewindResult.pre_rewind_checkpoint` 字段保留但恒 `None`（deprecated，TUI 已不再引用，仅留作旧接入层兼容）；
    - `AgentLoop.replace_history(new_items, *, reason="rewind", meta=None)` 先用 `Message.from_dict()` 逐条校验 `new_items` 并经 `_safe_load_for_trace()` 采样 `before`，再顺序执行 `apply_replacement()`、`commit_good()`、重置 `_last_prompt_tokens = 0` 并调用 `trace.on_edit(reason, before, after, meta)`（`RunSummaryCollector` 仅统计 `kind == "external_edit"`，不会污染 `transcript_edits`）；
    - CLI REPL 每轮用户输入前自动经 `read_transcript_items(session_dir)` 打点（不消费 `sync_external_edits()`），若当前磁盘损坏仅写 warning 并跳过自动打点，确保 `agent.run()` 自动回滚自愈链路不受阻。
 
@@ -284,10 +284,10 @@ Wave 1 聚焦“薄组装工厂 + 流式输出与毫秒级取消 + `ContextStrat
 
 ### 9.3 启动路由、前置守卫与 `CLIConfig` 修复
 
-1. **启动路由矩阵（`cli/main.py`）**：`CLIConfig` 新增 CLI 专属标志 `cli_mode: bool = False`（对应 `--cli`，不进 `RuntimeConfig`）。
+1. **启动路由矩阵（`cli/main.py`）**：`CLIConfig` 新增 CLI 专属标志 `cli_mode: bool = False`（对应 `--cli`）与 `tui_mode: bool = False`（对应 `--tui`），均不进 `RuntimeConfig`。
    - `lingagent -p "..."`（无论是否传 `--cli`）：始终走单次纯文本模式。
-   - `lingagent --cli [...]`：走纯文本 CLI REPL。
-   - `lingagent [...]`（无 `-p` 且无 `--cli`）：默认启动 Textual TUI。
+   - `lingagent --cli [...]`：走纯文本 CLI REPL（`--cli` 保留为兼容旗标，与 `--tui` 互斥）。
+   - `lingagent [...]`（无 `-p` 且无 `--cli`/`--tui`）：默认走纯文本 REPL；`lingagent --tui` 显式启动 Textual TUI（自 0.3.0 CLI-only 发布起默认入口由 TUI 改为纯文本 REPL，TUI 转为 `--tui` opt-in）。
 2. **守卫必须严格早于 `create_runtime()`**：
    - 进入 TUI 分支后，必须按顺序执行 **① 缺 `textual` 依赖守卫 → ② 非 TTY 守卫**，全部通过后再调用 `run_tui()` 内部的 `create_runtime()`，防止管道/CI 或未安装 `[tui]` 时在 `~/.lingagent/sessions/` 与 `traces/` 下残留空目录和空 `transcript.json`。
    - 缺依赖报错（`stderr` + 退出码 `2`）：`Error: TUI requires optional dependencies. Install with: pip install "lingagent[tui]" (or pass --cli for plain terminal mode).`
@@ -458,6 +458,12 @@ Wave 1 聚焦“薄组装工厂 + 流式输出与毫秒级取消 + `ContextStrat
 > 决策记录：发布 0.3.0 到 PyPI，定位为 **CLI-only 正式版**；TUI 源码保留在仓库
 > （同事在 `feat/s4-tui-panels` 开发中，#65/#68/#70 未对齐），但不进入发布产物。
 > 版本号沿用 0.3.0（从未发布过，PyPI 最新为 0.2.2），README 同步修正阶段标注。
+>
+> **后续取代注记**：0.3.0 发布完成后，`feat/s4-tui-panels` 已恢复 TUI 分发——
+> 本章「删除 `[tui]` extra / wheel exclude `tui/` / 缺依赖提示 CLI-only 文案」均已被
+> 取代：`[tui]` extra 恢复（dev 组经 `lingagent[tui]` 自引用）、wheel 重新包含 `tui/`、
+> 缺依赖提示对齐 §9.1 契约文案。默认入口仍为纯文本 REPL、`--tui` opt-in 与两道前置守卫
+> 保持不变。本章保留作 0.3.0 发布的历史契约记录。
 
 ### 12.1 打包与依赖
 
