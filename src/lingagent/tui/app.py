@@ -63,7 +63,7 @@ _BTW_CLOSE_TIMEOUT_PAD_S = 5.0
 
 _HELP_TEXT = (
     "Commands: /status /compact [focus] /clone [target_dir] /fork [idx] [target_dir] "
-    "/rewind [id] [--chat|--code] /btw [question] /back /help /exit /quit\n"
+    "/rewind [id|list] [--chat|--code] (no id = latest) /btw [question] /back /help /exit /quit\n"
     "Keys: Enter send · Ctrl+J newline · Esc interrupt · Ctrl+B btw · Ctrl+T thinking · Ctrl+Q quit"
 )
 
@@ -73,7 +73,7 @@ _SLASH_COMMANDS: tuple[tuple[str, str], ...] = (
     ("/compact", "compact the context [focus]"),
     ("/clone", "clone this session [target_dir]"),
     ("/fork", "fork at a safe cut point [idx] [target_dir]"),
-    ("/rewind", "rewind to a checkpoint [id] [--chat|--code]"),
+    ("/rewind", "rewind to a checkpoint [id|list] [--chat|--code]"),
     ("/btw", "open the side-question drawer [question]"),
     ("/back", "close the /btw drawer"),
     ("/help", "list commands and keys"),
@@ -745,12 +745,9 @@ class LingAgentTUIApp(App):
 
     async def _cmd_rewind(self, arg: str) -> None:
         view = self._main_transcript()
-        if not arg:
-            self._open_rewind_modal()
-            return
         # Strict parsing mirroring cli/main.py: arbitrary order, mutually exclusive
-        # --chat/--code, reject unknown flags and extra args, require an id. A typo
-        # like --chat-only must NOT silently fall back to mode="both" (which would
+        # --chat/--code, reject unknown flags and extra args. A typo like
+        # --chat-only must NOT silently fall back to mode="both" (which would
         # roll back the user's workspace code).
         cp_id: str | None = None
         selected_mode: Literal["chat", "code"] | None = None
@@ -770,18 +767,32 @@ class LingAgentTUIApp(App):
             elif cp_id is not None:
                 view.add_system(
                     f"[rewind error] Unexpected extra argument {token!r}. "
-                    "Usage: /rewind <id> [--chat|--code]",
+                    "Usage: /rewind [id|list] [--chat|--code]",
                     error=True,
                 )
                 return
             else:
                 cp_id = token
-        if cp_id is None:
-            view.add_system(
-                "[rewind error] Missing checkpoint id. Usage: /rewind <id> [--chat|--code]",
-                error=True,
-            )
+        # `/rewind list` opens the picker (the old no-arg behavior, issue #55).
+        if cp_id == "list":
+            if selected_mode is not None:
+                view.add_system("[rewind error] 'list' does not accept --chat/--code.", error=True)
+                return
+            self._open_rewind_modal()
             return
+        # No id defaults to the most recent usable checkpoint (issue #55); legacy
+        # pre-rewind records from old sessions are skipped for the default target.
+        if cp_id is None:
+            try:
+                records = self.runtime.list_checkpoints()
+            except (LingAgentError, ValueError, OSError) as exc:
+                view.add_system(f"[rewind error] {type(exc).__name__}: {exc}", error=True)
+                return
+            usable = [rec for rec in records if not rec.is_pre_rewind]
+            if not usable:
+                view.add_system("No checkpoints recorded yet.")
+                return
+            cp_id = usable[-1].id
         mode: Literal["both", "chat", "code"] = selected_mode or "both"
         await self._execute_rewind(cp_id, mode)
 
@@ -806,9 +817,8 @@ class LingAgentTUIApp(App):
         )
         if result.note:
             summary += f"\nNote: {result.note}"
-        if result.pre_rewind_checkpoint is not None:
-            mode_suffix = f" --{result.mode}" if result.mode in ("chat", "code") else ""
-            summary += f"\nUndo with: /rewind {result.pre_rewind_checkpoint.id}{mode_suffix}"
+        # One-shot rewind (issue #55): no addressable undo point is produced, so
+        # there is no "Undo with" line (pre_rewind_checkpoint is always None).
         # Re-render first: remove_children would wipe a confirmation line added earlier.
         await view.remove_children()
         self._replay_history()
@@ -854,7 +864,7 @@ class LingAgentTUIApp(App):
             view.add_system(f"[rewind error] {type(exc).__name__}: {exc}", error=True)
             return
         if not records:
-            view.add_system("No checkpoints yet.")
+            view.add_system("No checkpoints recorded yet.")
             return
         self.push_screen(RewindModal(records), callback=self._on_rewind_modal_result)
 

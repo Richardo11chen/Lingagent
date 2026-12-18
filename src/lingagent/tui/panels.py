@@ -97,11 +97,9 @@ class RewindModal(ModalScreen[tuple[str, str] | None]):
     @staticmethod
     def _record_line(rec: CheckpointRecord) -> str:
         scope = "code+chat" if rec.workspace_tree is not None else "chat-only"
-        marker = " [pre-rewind]" if rec.is_pre_rewind else ""
-        return (
-            f"{rec.id} · {rec.created_at} · {scope} · {rec.message_count} msgs · "
-            f"{rec.label}{marker}"
-        )
+        # One-shot rewind (issue #55): is_pre_rewind is read-only legacy compat,
+        # not surfaced in the picker.
+        return f"{rec.id} · {rec.created_at} · {scope} · {rec.message_count} msgs · {rec.label}"
 
     def on_mount(self) -> None:
         self.query_one(OptionList).focus()

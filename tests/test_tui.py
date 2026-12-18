@@ -600,10 +600,10 @@ def test_rewind_listing_and_chat_rewind(tmp_path: Path) -> None:
                 await h.app.workers.wait_for_complete()
                 await pilot.pause()
                 view = h.app.query_one(TranscriptView)
-                composer.load_text("/rewind")
+                composer.load_text("/rewind list")
                 await pilot.press("enter")
                 await pilot.pause()
-                # No-arg /rewind now opens the interactive picker; Esc dismisses it.
+                # /rewind list opens the interactive picker (issue #55); Esc dismisses.
                 assert isinstance(h.app.screen, RewindModal)
                 await pilot.press("escape")
                 await pilot.pause()
@@ -989,7 +989,7 @@ def test_command_error_paths(tmp_path: Path) -> None:
                 composer.load_text("/rewind")
                 await pilot.press("enter")
                 await pilot.pause()
-                assert any("No checkpoints yet." in t for t in _system_texts(view))
+                assert any("No checkpoints recorded yet." in t for t in _system_texts(view))
                 # /clone onto the workdir itself: overlap rejected.
                 composer.load_text(f"/clone {work.as_posix()}")
                 await pilot.press("enter")
@@ -1374,7 +1374,7 @@ def test_resume_follow_with_pending_scroll(tmp_path: Path) -> None:
     asyncio.run(scenario())
 
 
-def test_rewind_note_flags_and_undo_mode(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_rewind_note_and_one_shot_no_undo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from lingagent.context.checkpoint import CheckpointRecord
     from lingagent.runtime import RewindResult
 
@@ -1386,6 +1386,8 @@ def test_rewind_note_flags_and_undo_mode(tmp_path: Path, monkeypatch: pytest.Mon
         mode="both",
         chat_reverted=True,
         code_reverted=False,
+        # Deprecated compat field (#55): even if a caller sets it, the TUI must
+        # not surface an undo line — rewind is one-shot.
         pre_rewind_checkpoint=pre,
         restored_paths=(),
         deleted_paths=(),
@@ -1404,12 +1406,8 @@ def test_rewind_note_flags_and_undo_mode(tmp_path: Path, monkeypatch: pytest.Mon
                 texts = _system_texts(h.app.query_one(TranscriptView))
                 assert any("chat=yes, code=no" in t for t in texts)
                 assert any("Note: workspace is not a Git repo" in t for t in texts)
-                # mode=both → undo carries no --chat/--code suffix.
-                assert any(
-                    "Undo with: /rewind cp-0002" in t
-                    and "--" not in t.split("Undo with: /rewind cp-0002")[1]
-                    for t in texts
-                )
+                # One-shot (#55): no undo line even with the deprecated field set.
+                assert not any("Undo with" in t for t in texts)
 
     asyncio.run(scenario())
 
@@ -1971,9 +1969,10 @@ def test_rewind_strict_flag_parsing(tmp_path: Path, monkeypatch: pytest.MonkeyPa
                 await run_cmd("/rewind cp-0001 extra")
                 assert any("Unexpected extra argument" in t for t in _system_texts(view))
                 assert calls == []
-                # Missing id reports usage.
+                # No id defaults to the latest checkpoint (#55); with none recorded
+                # it reports the empty message rather than a missing-id error.
                 await run_cmd("/rewind --chat")
-                assert any("Missing checkpoint id" in t for t in _system_texts(view))
+                assert any("No checkpoints recorded yet." in t for t in _system_texts(view))
                 assert calls == []
                 # Arbitrary order accepted: flag before id.
                 await run_cmd("/rewind --chat cp-0001")
@@ -3910,7 +3909,9 @@ def test_rewind_modal_list_fields_and_code_disabled(
                 assert "4 msgs" in prompts[0] and "with code" in prompts[0]
                 assert "2026-12-17T10:00:00" in prompts[0]
                 assert "cp-0002" in prompts[1] and "chat-only" in prompts[1]
-                assert "[pre-rewind]" in prompts[1] and "2 msgs" in prompts[1]
+                assert "2 msgs" in prompts[1]
+                # One-shot (#55): the legacy pre-rewind marker is not surfaced.
+                assert "[pre-rewind]" not in prompts[1]
                 code = modal.query_one("#rewind-code", RadioButton)
                 both = modal.query_one("#rewind-both", RadioButton)
                 # First record has a code snapshot: Code only is enabled.
@@ -3980,7 +3981,9 @@ def test_rewind_modal_confirm_modes_and_refresh(
                 view = h.app.query_one("#transcript", TranscriptView)
                 texts = _system_texts(view)
                 assert any("Rewound to cp-0001 (chat=yes, code=yes" in t for t in texts)
-                assert any("Undo with: /rewind cp-0000" in t for t in texts)
+                # One-shot (#55): no undo line even though fake_rewind sets the
+                # deprecated pre_rewind_checkpoint field.
+                assert not any("Undo with" in t for t in texts)
                 # Chat-only mode via radio click on the second record; confirm
                 # via the button (enter on a focused RadioSet toggles natively).
                 await pilot.press("ctrl+r")
@@ -3992,7 +3995,8 @@ def test_rewind_modal_confirm_modes_and_refresh(
                 await pilot.pause()
                 assert calls[-1] == ("cp-0002", "chat")
                 texts = _system_texts(h.app.query_one("#transcript", TranscriptView))
-                assert any("Undo with: /rewind cp-0000 --chat" in t for t in texts)
+                assert any("Rewound to cp-0002 (chat=yes, code=no" in t for t in texts)
+                assert not any("Undo with" in t for t in texts)
                 # Code-only mode on the with-code record.
                 await pilot.press("ctrl+r")
                 await pilot.pause()
@@ -5188,5 +5192,86 @@ def test_narrow_80x24_rewind_modal_buttons_visible(
                 await pilot.press("escape")
                 await pilot.pause()
                 assert not isinstance(h.app.screen, RewindModal)
+
+    asyncio.run(scenario())
+
+
+def test_rewind_noarg_defaults_to_latest_usable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from lingagent.runtime import RewindResult
+
+    cfg, home, _work = _make_config(tmp_path)
+    # cp-0002 is a legacy pre-rewind record: the default target must skip it.
+    records = _fake_checkpoint_records()
+    calls: list[tuple[str, str]] = []
+
+    def fake_rewind(cp_id: str, *, mode: Literal["both", "chat", "code"] = "both") -> RewindResult:
+        calls.append((cp_id, mode))
+        rec = next(r for r in records if r.id == cp_id)
+        return RewindResult(
+            checkpoint=rec,
+            mode=mode,
+            chat_reverted=True,
+            code_reverted=False,
+            pre_rewind_checkpoint=None,
+            restored_paths=(),
+            deleted_paths=(),
+            skipped_gitlinks=(),
+            note=None,
+        )
+
+    async def scenario() -> None:
+        with _Harness(cfg, home, lambda req: _ok({"role": "assistant", "content": "ok"})) as h:
+            monkeypatch.setattr(h.runtime, "list_checkpoints", lambda: records)
+            monkeypatch.setattr(h.runtime, "rewind", fake_rewind)
+            async with h.app.run_test(size=(120, 40)) as pilot:
+                await pilot.pause()
+                composer = h.app.query_one("#composer", Composer)
+                # No-arg /rewind rewinds directly to the latest usable checkpoint
+                # (issue #55) — it does not open the picker.
+                composer.load_text("/rewind")
+                await pilot.press("enter")
+                await pilot.pause()
+                assert calls == [("cp-0001", "both")]
+                assert not isinstance(h.app.screen, RewindModal)
+                # An explicit flag still applies to the default target.
+                composer.load_text("/rewind --chat")
+                await pilot.press("enter")
+                await pilot.pause()
+                assert calls[-1] == ("cp-0001", "chat")
+
+    asyncio.run(scenario())
+
+
+def test_rewind_list_opens_modal_and_rejects_flags(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg, home, _work = _make_config(tmp_path)
+    records = _fake_checkpoint_records()
+
+    async def scenario() -> None:
+        with _Harness(cfg, home, lambda req: _ok({"role": "assistant", "content": "ok"})) as h:
+            monkeypatch.setattr(h.runtime, "list_checkpoints", lambda: records)
+            async with h.app.run_test(size=(120, 40)) as pilot:
+                await pilot.pause()
+                composer = h.app.query_one("#composer", Composer)
+                view = h.app.query_one("#transcript", TranscriptView)
+                # /rewind list opens the picker (the old no-arg behavior, #55).
+                composer.load_text("/rewind list")
+                await pilot.press("enter")
+                await pilot.pause()
+                assert isinstance(h.app.screen, RewindModal)
+                await pilot.press("escape")
+                await pilot.pause()
+                assert not isinstance(h.app.screen, RewindModal)
+                # list does not accept mode flags.
+                composer.load_text("/rewind list --chat")
+                await pilot.press("enter")
+                await pilot.pause()
+                assert not isinstance(h.app.screen, RewindModal)
+                assert any(
+                    "'list' does not accept --chat/--code." in t for t in _system_texts(view)
+                )
 
     asyncio.run(scenario())

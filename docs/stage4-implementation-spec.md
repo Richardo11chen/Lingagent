@@ -341,8 +341,8 @@ Wave 1 聚焦“薄组装工厂 + 流式输出与毫秒级取消 + `ContextStrat
    - 打开时在后台线程调用 `runtime.open_btw(on_event=...)`，坏盘直接报错并关闭抽屉；
    - 抽屉内独立流式渲染、独立 `Esc` 仅取消当前旁路回答（不触发主任务取消）、展示 `questions` / `snapshot_length` / `usage`；
    - 关闭抽屉（`/back`、空闲态 `Esc` 或关闭按钮）或退出主 TUI 时，均先取消并等待旁路 worker 结束再调用 `btw.close()`，绝不关闭共享 `Provider`，主会话零污染。
-2. **交互式 `/rewind` 模态框（`RewindModal`，快捷键 `Ctrl+R`）**：注记（issue #55）——CLI 侧无参 `/rewind` 已改为直接回滚到最近一次检查点、查看列表用 `/rewind list`；但**当前 TUI 仍保留「无参 = 列表」的旧行为**，新语义（无参默认最近 + `list` 子命令）待 TUI 面板 PR 对齐，避免同事误解。
-   - 展示检查点列表（ID、时间、`code+chat` / `chat-only`、消息数、label）及 `Both` / `Chat only` / `Code only` 单选（无代码快照时禁用 `Code only`）；
+2. **交互式 `/rewind` 模态框（`RewindModal`，快捷键 `Ctrl+R` 或 `/rewind list`）**：与 CLI 的一次性语义对齐（issue #55、#65）——无参 `/rewind` 直接回滚到最近一次非 `pre-rewind` 检查点（无检查点时提示 `No checkpoints recorded yet.`），`/rewind list` 打开选择器（即旧「无参 = 列表」行为，不接受 `--chat/--code`），`/rewind <id> [--chat|--code]` 严格解析后回滚指定检查点。
+   - 展示检查点列表（ID、时间、`code+chat` / `chat-only`、消息数、label）及 `Both` / `Chat only` / `Code only` 单选（无代码快照时禁用 `Code only`）；`is_pre_rewind` 仅作旧盘只读兼容，不在列表中标记。
    - 主会话运行中禁止回滚并提示；回滚为一次性不可回退（issue #55），成功后刷新对话流与状态条，不展示撤销 ID。
 3. **交互式 `/fork` 模态框（`ForkModal`，无参 `/fork`）**：
    - 复用 `find_safe_turn_boundaries()` 与 `summarize_fork_boundary()` 展示安全切点列表 + 可选目标目录输入，确认后调用 `fork_session()` 并输出 `--resume` 命令。
