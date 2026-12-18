@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import json
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
+from textual import events
 from textual.await_complete import AwaitComplete
 from textual.binding import Binding
 from textual.containers import VerticalScroll
@@ -12,6 +13,9 @@ from textual.widgets import Markdown, Static, TextArea
 
 from lingagent.core.types import Usage
 from lingagent.tui.messages import Submitted
+
+if TYPE_CHECKING:
+    from lingagent.tui.panels import SlashCompleter
 
 _WORKDIR_DISPLAY_LIMIT = 40
 _ARGS_SUMMARY_LIMIT = 60
@@ -178,8 +182,26 @@ class Composer(TextArea):
         super().__init__("", soft_wrap=True, **kwargs)
         self._history: list[str] = []
         self._hist_idx = 0
+        self._completer: SlashCompleter | None = None
+
+    def set_completer(self, completer: SlashCompleter | None) -> None:
+        self._completer = completer
+
+    @property
+    def completer_active(self) -> bool:
+        return self._completer is not None and self._completer.active
+
+    def hide_completer(self) -> None:
+        if self._completer is not None:
+            self._completer.hide()
 
     def action_submit(self) -> None:
+        completer = self._completer
+        if completer is not None and completer.active:
+            # The priority enter binding fires before _on_key, so completion
+            # must be intercepted here: Enter completes, it never submits.
+            completer.accept_selected()
+            return
         text = self.text.strip()
         if not text:
             return
@@ -187,6 +209,25 @@ class Composer(TextArea):
         self._hist_idx = len(self._history)
         self.post_message(Submitted(text))
         self.clear()
+
+    async def _on_key(self, event: events.Key) -> None:
+        completer = self._completer
+        if completer is not None and completer.active:
+            if event.key in ("up", "down", "tab"):
+                event.stop()
+                event.prevent_default()
+                if event.key == "tab":
+                    completer.accept_selected()
+                else:
+                    completer.move(-1 if event.key == "up" else 1)
+                return
+        await super()._on_key(event)
+
+    def on_text_area_changed(self, event: TextArea.Changed) -> None:
+        # Changed fires on every edit path (typing, deletes, load_text, clear),
+        # unlike the non-reactive text property — the single popup sync point.
+        if self._completer is not None:
+            self._completer.sync(self.text)
 
     def action_newline(self) -> None:
         self.insert("\n")

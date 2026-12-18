@@ -45,7 +45,7 @@ from lingagent.tui.messages import (
     Submitted,
     TraceWarningMessage,
 )
-from lingagent.tui.panels import BtwDrawer, ForkModal, RewindModal
+from lingagent.tui.panels import BtwDrawer, ForkModal, RewindModal, SlashCompleter
 from lingagent.tui.widgets import (
     AssistantMarkdown,
     Composer,
@@ -65,6 +65,20 @@ _HELP_TEXT = (
     "Commands: /status /compact [focus] /clone [target_dir] /fork [idx] [target_dir] "
     "/rewind [id] [--chat|--code] /btw [question] /back /help /exit /quit\n"
     "Keys: Enter send · Ctrl+J newline · Esc interrupt · Ctrl+B btw · Ctrl+T thinking · Ctrl+Q quit"
+)
+
+# Completion candidates mirror _handle_command's dispatch set, in /help order.
+_SLASH_COMMANDS: tuple[tuple[str, str], ...] = (
+    ("/status", "show session status"),
+    ("/compact", "compact the context [focus]"),
+    ("/clone", "clone this session [target_dir]"),
+    ("/fork", "fork at a safe cut point [idx] [target_dir]"),
+    ("/rewind", "rewind to a checkpoint [id] [--chat|--code]"),
+    ("/btw", "open the side-question drawer [question]"),
+    ("/back", "close the /btw drawer"),
+    ("/help", "list commands and keys"),
+    ("/exit", "quit"),
+    ("/quit", "quit"),
 )
 
 _BTW_HELP_TEXT = (
@@ -177,7 +191,11 @@ class LingAgentTUIApp(App):
         yield HeaderBar(id="header")
         yield TranscriptView(id="transcript")
         yield FooterStatus(id="footer")
-        yield Composer(id="composer")
+        composer = Composer(id="composer")
+        completer = SlashCompleter(_SLASH_COMMANDS, composer)
+        composer.set_completer(completer)
+        yield composer
+        yield completer
 
     def on_mount(self) -> None:
         self._refresh_header()
@@ -494,6 +512,12 @@ class LingAgentTUIApp(App):
             # App priority bindings fire even over a pushed modal (probe-verified
             # on 8.2.8): delegate so Esc dismisses the modal, not the main task.
             self.screen.dismiss(None)
+            return
+        composer = self.query_one("#composer", Composer)
+        if composer.completer_active:
+            # The priority escape binding shadows the composer's own _on_key,
+            # so the popup's Esc is routed here: close it, touch nothing else.
+            composer.hide_completer()
             return
         # Esc is context-routed: an open drawer owns it (cancel the side answer
         # when busy, close when idle) and never touches the main task's cancel.
@@ -860,6 +884,8 @@ class LingAgentTUIApp(App):
         return drawers.first() if drawers else None
 
     async def _open_btw(self, question: str | None) -> None:
+        # The popup must not linger over the drawer's own input area.
+        self.query_one("#composer", Composer).hide_completer()
         drawer = self._btw_drawer()
         if drawer is not None:
             drawer.focus_input()

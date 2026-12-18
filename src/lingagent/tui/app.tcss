@@ -7,6 +7,9 @@ Screen {
     background: $panel;
     color: $text;
     text-style: bold;
+    text-wrap: nowrap;
+    overflow-x: hidden;
+    text-overflow: ellipsis;
 }
 
 #transcript {
@@ -18,6 +21,9 @@ Screen {
     height: 1;
     background: $panel;
     color: $text-muted;
+    text-wrap: nowrap;
+    overflow-x: hidden;
+    text-overflow: ellipsis;
 }
 
 #footer.warning {
@@ -29,6 +35,16 @@ Screen {
     height: auto;
     max-height: 8;
     border-top: solid $panel;
+}
+
+#slash-completer {
+    dock: bottom;
+    layer: above;
+    width: 100%;
+    height: auto;
+    max-height: 8;
+    background: $surface;
+    border: solid $panel;
 }
 
 .user-line {

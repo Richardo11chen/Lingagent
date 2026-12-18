@@ -1,12 +1,14 @@
-"""Side panels: the concurrent /btw drawer and the rewind/fork modal pickers."""
+"""Side panels: the /btw drawer, rewind/fork modal pickers, and slash completion."""
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import Any
 
 from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical
+from textual.geometry import Offset
 from textual.screen import ModalScreen
 from textual.widgets import Button, Input, OptionList, RadioButton, RadioSet, Static
 from textual.widgets.option_list import Option
@@ -216,3 +218,76 @@ class ForkModal(ModalScreen[tuple[int, str] | None]):
             self.action_confirm()
         elif event.button.id == "fork-cancel":
             self.action_cancel()
+
+
+class SlashCompleter(OptionList):
+    """Floating slash-command picker docked just above the owning composer."""
+
+    # Focus stays on the composer: navigation is intercepted there, and a
+    # focusable popup would trap Tab and steal the submit binding's widget.
+    can_focus = False
+
+    def __init__(self, commands: Sequence[tuple[str, str]], composer: Composer) -> None:
+        super().__init__(id="slash-completer", markup=False)
+        self._commands = tuple(commands)
+        self._composer = composer
+        self._matches: list[str] = []
+        self.display = False
+
+    @property
+    def active(self) -> bool:
+        return bool(self.display and self._matches)
+
+    def sync(self, text: str) -> None:
+        # Popup only while the command word is being typed. The leading slash
+        # keeps empty/plain text from popping the list; an exact command name is
+        # excluded so Enter submits it directly. Typing a space (arguments) hides
+        # the popup for free: commands are space-free tokens, so none can be a
+        # prefix of text that already contains whitespace.
+        matches: list[tuple[str, str]] = []
+        if text.startswith("/"):
+            matches = [(n, h) for n, h in self._commands if n.startswith(text) and n != text]
+        self._matches = [n for n, _ in matches]
+        if not matches:
+            self.display = False
+            return
+        self.clear_options()
+        self.add_options([Option(f"{n}  {h}", id=n) for n, h in matches])
+        self.highlighted = 0
+        self.display = True
+        self._reposition()
+
+    def _reposition(self) -> None:
+        # dock:bottom ignores margins (probe-verified on 8.2.8); a negative
+        # y offset lifts the popup so its bottom edge meets the composer top.
+        self.styles.offset = Offset(0, -self._composer.outer_size.height)
+
+    def move(self, delta: int) -> None:
+        if not self._matches:
+            return
+        current = self.highlighted if self.highlighted is not None else 0
+        self.highlighted = (current + delta) % len(self._matches)
+
+    def accept_selected(self) -> None:
+        idx = self.highlighted
+        if idx is None or not (0 <= idx < len(self._matches)):
+            return
+        self._apply(self._matches[idx])
+
+    def hide(self) -> None:
+        self.display = False
+
+    def _apply(self, name: str) -> None:
+        self.display = False
+        # Trailing space: arguments can be typed next, and the space rule keeps
+        # the popup hidden; a second Enter submits the completed command.
+        completed = name + " "
+        self._composer.load_text(completed)
+        # load_text resets the cursor to (0, 0); park it at the end so arguments
+        # append after the command and backspace deletes into it.
+        self._composer.move_cursor((0, len(completed)))
+        self._composer.focus()
+
+    def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
+        if 0 <= event.option_index < len(self._matches):
+            self._apply(self._matches[event.option_index])

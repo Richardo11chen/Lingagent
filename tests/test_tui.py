@@ -17,7 +17,7 @@ from lingagent.core.types import ShellRunResult
 from lingagent.providers import OpenAIChatProvider, ProviderRegistry
 from lingagent.runtime import RuntimeConfig, create_runtime, resolve_runtime_config
 from lingagent.tui.app import LingAgentTUIApp, _EventBridge
-from lingagent.tui.panels import BtwComposer, BtwDrawer, ForkModal, RewindModal
+from lingagent.tui.panels import BtwComposer, BtwDrawer, ForkModal, RewindModal, SlashCompleter
 from lingagent.tui.widgets import (
     AssistantMarkdown,
     Composer,
@@ -226,8 +226,10 @@ def test_toolcard_cross_turn_same_id_not_overwritten(tmp_path: Path) -> None:
     asyncio.run(scenario())
 
 
-def _blocking_handler(release: threading.Event) -> Any:
+def _blocking_handler(release: threading.Event, reached: dict[str, Any] | None = None) -> Any:
     def handler(req: httpx.Request) -> httpx.Response:
+        if reached is not None:
+            reached["main"] = True
         release.wait(timeout=10)
         return _ok({"role": "assistant", "content": "released"})
 
@@ -314,9 +316,10 @@ def test_esc_interrupts_running_task(tmp_path: Path) -> None:
 def test_ctrl_c_tri_state(tmp_path: Path) -> None:
     cfg, home, _work = _make_config(tmp_path)
     release = threading.Event()
+    reached: dict[str, Any] = {}
 
     async def scenario() -> None:
-        with _Harness(cfg, home, _blocking_handler(release)) as h:
+        with _Harness(cfg, home, _blocking_handler(release, reached)) as h:
             async with h.app.run_test(size=(120, 40)) as pilot:
                 await pilot.pause()
                 composer = h.app.query_one(Composer)
@@ -332,7 +335,15 @@ def test_ctrl_c_tri_state(tmp_path: Path) -> None:
                 composer.clear()
                 composer.load_text("slow")
                 await pilot.press("enter")
-                await pilot.pause()
+                # Wait until the worker is actually inside the provider call:
+                # cancelling before that lets agent.run short-circuit at the
+                # pre-request check and reset _main_cancel to None (platform /
+                # load-dependent thread timing).
+                deadline = time.monotonic() + 10
+                while not reached.get("main") and time.monotonic() < deadline:
+                    await pilot.pause()
+                    await asyncio.sleep(0.02)
+                assert reached.get("main")
                 await pilot.press("ctrl+c")
                 await pilot.pause()
                 assert h.app._main_cancel is not None and h.app._main_cancel.is_set()
@@ -4567,5 +4578,359 @@ def test_rewind_modal_all_chat_only_initial_disable(
                 # First record is chat-only: Code only disabled right at mount.
                 assert modal.query_one("#rewind-code", RadioButton).disabled is True
                 assert modal.query_one("#rewind-both", RadioButton).value is True
+
+    asyncio.run(scenario())
+
+
+def test_completer_popup_filter_and_hide(tmp_path: Path) -> None:
+    cfg, home, _work = _make_config(tmp_path)
+
+    async def scenario() -> None:
+        with _Harness(cfg, home, lambda req: _ok({"role": "assistant", "content": "ok"})) as h:
+            async with h.app.run_test(size=(120, 40)) as pilot:
+                await pilot.pause()
+                comp = h.app.query_one(SlashCompleter)
+                composer = h.app.query_one("#composer", Composer)
+                assert comp.display is False
+                # Empty input never pops the list (the leading-slash guard).
+                composer.load_text("")
+                await pilot.pause()
+                assert comp.display is False
+                # Leading slash pops the full command set, in /help order.
+                composer.load_text("/")
+                await pilot.pause()
+                assert comp.display is True
+                assert comp._matches == [
+                    "/status",
+                    "/compact",
+                    "/clone",
+                    "/fork",
+                    "/rewind",
+                    "/btw",
+                    "/back",
+                    "/help",
+                    "/exit",
+                    "/quit",
+                ]
+                # Prefix filters; the popup sits flush above the composer.
+                composer.load_text("/re")
+                await pilot.pause()
+                assert comp._matches == ["/rewind"]
+                assert comp.region.y + comp.region.height == composer.region.y
+                # Whitespace (argument typing) hides it.
+                composer.load_text("/rewind ")
+                await pilot.pause()
+                assert comp.display is False
+                # No matching candidate hides it.
+                composer.load_text("/zzz")
+                await pilot.pause()
+                assert comp.display is False
+                # Non-slash text never shows it.
+                composer.load_text("hello")
+                await pilot.pause()
+                assert comp.display is False
+                # Back to a bare slash reopens it.
+                composer.load_text("/")
+                await pilot.pause()
+                assert comp.display is True
+
+    asyncio.run(scenario())
+
+
+def test_completer_navigation_wrap_and_tab(tmp_path: Path) -> None:
+    cfg, home, _work = _make_config(tmp_path)
+
+    async def scenario() -> None:
+        with _Harness(cfg, home, lambda req: _ok({"role": "assistant", "content": "ok"})) as h:
+            async with h.app.run_test(size=(120, 40)) as pilot:
+                await pilot.pause()
+                comp = h.app.query_one(SlashCompleter)
+                composer = h.app.query_one("#composer", Composer)
+                composer.load_text("/")
+                await pilot.pause()
+                n = len(comp._matches)
+                await pilot.press("down", "down")
+                await pilot.pause()
+                assert comp.highlighted == 2
+                await pilot.press("up")
+                await pilot.pause()
+                assert comp.highlighted == 1
+                # Wrap around both ends.
+                comp.highlighted = 0
+                await pilot.press("up")
+                await pilot.pause()
+                assert comp.highlighted == n - 1
+                await pilot.press("down")
+                await pilot.pause()
+                assert comp.highlighted == 0
+                # Tab completes the highlighted command, adds a trailing space,
+                # hides the popup, and never submits.
+                await pilot.press("tab")
+                await pilot.pause()
+                assert composer.text == "/status "
+                assert comp.display is False
+                assert not _system_texts(h.app.query_one("#transcript", TranscriptView))
+
+    asyncio.run(scenario())
+
+
+def test_completer_enter_completes_then_submits(tmp_path: Path) -> None:
+    cfg, home, _work = _make_config(tmp_path)
+
+    async def scenario() -> None:
+        with _Harness(cfg, home, lambda req: _ok({"role": "assistant", "content": "ok"})) as h:
+            async with h.app.run_test(size=(120, 40)) as pilot:
+                await pilot.pause()
+                comp = h.app.query_one(SlashCompleter)
+                composer = h.app.query_one("#composer", Composer)
+                composer.load_text("/sta")
+                await pilot.pause()
+                assert comp.active is True
+                # First Enter completes (priority submit binding is intercepted).
+                await pilot.press("enter")
+                await pilot.pause()
+                assert composer.text == "/status "
+                assert comp.display is False
+                assert not _system_texts(h.app.query_one("#transcript", TranscriptView))
+                # Second Enter submits the completed command for real.
+                await pilot.press("enter")
+                await pilot.pause()
+                assert any(
+                    "Context" in t or "usage" in t.lower() or "tokens" in t.lower()
+                    for t in _system_texts(h.app.query_one("#transcript", TranscriptView))
+                )
+
+    asyncio.run(scenario())
+
+
+def test_completer_exact_command_submits_directly(tmp_path: Path) -> None:
+    cfg, home, _work = _make_config(tmp_path)
+
+    async def scenario() -> None:
+        with _Harness(cfg, home, lambda req: _ok({"role": "assistant", "content": "ok"})) as h:
+            async with h.app.run_test(size=(120, 40)) as pilot:
+                await pilot.pause()
+                comp = h.app.query_one(SlashCompleter)
+                composer = h.app.query_one("#composer", Composer)
+                # A fully typed command has nothing left to complete: popup hides
+                # so Enter submits it instead of re-completing.
+                composer.load_text("/help")
+                await pilot.pause()
+                assert comp.active is False
+                await pilot.press("enter")
+                await pilot.pause()
+                assert any(
+                    "Commands:" in t
+                    for t in _system_texts(h.app.query_one("#transcript", TranscriptView))
+                )
+
+    asyncio.run(scenario())
+
+
+def test_completer_esc_closes_not_interrupt(tmp_path: Path) -> None:
+    cfg, home, _work = _make_config(tmp_path)
+
+    async def scenario() -> None:
+        with _Harness(cfg, home, lambda req: _ok({"role": "assistant", "content": "ok"})) as h:
+            async with h.app.run_test(size=(120, 40)) as pilot:
+                await pilot.pause()
+                comp = h.app.query_one(SlashCompleter)
+                composer = h.app.query_one("#composer", Composer)
+                composer.load_text("/")
+                await pilot.pause()
+                assert comp.active is True
+                # App priority Esc routes to the popup first: close it, never
+                # touch the main cancel or badge.
+                await pilot.press("escape")
+                await pilot.pause()
+                assert comp.display is False
+                assert h.app._main_cancel is None
+                assert composer.text == "/"
+
+    asyncio.run(scenario())
+
+
+def test_completer_history_suppressed_while_active(tmp_path: Path) -> None:
+    cfg, home, _work = _make_config(tmp_path)
+
+    async def scenario() -> None:
+        with _Harness(cfg, home, lambda req: _ok({"role": "assistant", "content": "ok"})) as h:
+            async with h.app.run_test(size=(120, 40)) as pilot:
+                await pilot.pause()
+                comp = h.app.query_one(SlashCompleter)
+                composer = h.app.query_one("#composer", Composer)
+                # Seed history with a prior submit.
+                composer.load_text("earlier message")
+                await pilot.press("enter")
+                await h.app.workers.wait_for_complete()
+                await pilot.pause()
+                composer.load_text("/")
+                await pilot.pause()
+                assert comp.active is True
+                # Up/down navigate the popup, not the history ring.
+                await pilot.press("up", "down")
+                await pilot.pause()
+                assert composer.text == "/"
+
+    asyncio.run(scenario())
+
+
+def test_completer_mouse_click_completes(tmp_path: Path) -> None:
+    cfg, home, _work = _make_config(tmp_path)
+
+    async def scenario() -> None:
+        with _Harness(cfg, home, lambda req: _ok({"role": "assistant", "content": "ok"})) as h:
+            async with h.app.run_test(size=(120, 40)) as pilot:
+                await pilot.pause()
+                comp = h.app.query_one(SlashCompleter)
+                composer = h.app.query_one("#composer", Composer)
+                composer.load_text("/")
+                await pilot.pause()
+                assert comp.active is True
+                # Click the first option row (below the top border): native
+                # OptionSelected completes it and returns focus to the composer.
+                await pilot.click("#slash-completer", offset=(5, 1))
+                await pilot.pause()
+                assert composer.text == "/status "
+                assert comp.display is False
+                assert h.app.focused is composer
+
+    asyncio.run(scenario())
+
+
+def test_completer_absent_in_drawer(tmp_path: Path) -> None:
+    cfg, home, _work = _make_config(tmp_path)
+
+    async def scenario() -> None:
+        with _Harness(cfg, home, lambda req: _ok({"role": "assistant", "content": "ok"})) as h:
+            async with h.app.run_test(size=(120, 40)) as pilot:
+                await pilot.pause()
+                comp = h.app.query_one(SlashCompleter)
+                composer = h.app.query_one("#composer", Composer)
+                composer.load_text("/btw")
+                await pilot.press("enter")
+                await _wait_btw_idle(pilot, h.app)
+                drawer_input = h.app.query_one("#btw-composer", BtwComposer)
+                drawer_input.load_text("/")
+                await pilot.pause()
+                # The drawer input has no completer wired: the main popup must
+                # stay hidden and the drawer text is untouched.
+                assert comp.display is False
+                assert drawer_input.text == "/"
+
+    asyncio.run(scenario())
+
+
+def test_completer_real_typing_flow(tmp_path: Path) -> None:
+    cfg, home, _work = _make_config(tmp_path)
+
+    async def scenario() -> None:
+        with _Harness(cfg, home, lambda req: _ok({"role": "assistant", "content": "ok"})) as h:
+            async with h.app.run_test(size=(120, 40)) as pilot:
+                await pilot.pause()
+                comp = h.app.query_one(SlashCompleter)
+                composer = h.app.query_one("#composer", Composer)
+                # Real key events (not load_text): each printable key falls through
+                # _on_key to TextArea insert, then Changed re-syncs the popup.
+                await pilot.press("/", "r", "e")
+                await pilot.pause()
+                assert composer.text == "/re"
+                assert comp._matches == ["/rewind"]
+                assert comp.display is True
+                await pilot.press("enter")
+                await pilot.pause()
+                assert composer.text == "/rewind "
+                assert comp.display is False
+                # Cursor parked at the end so arguments append after the command.
+                assert composer.cursor_location == (0, len("/rewind "))
+                # Backspace deletes back into a bare slash and reopens the popup.
+                await pilot.press(*(["backspace"] * 7))
+                await pilot.pause()
+                assert composer.text == "/"
+                assert comp.display is True
+
+    asyncio.run(scenario())
+
+
+def test_completer_defensive_guards(tmp_path: Path) -> None:
+    from textual.widgets.option_list import Option
+
+    cfg, home, _work = _make_config(tmp_path)
+
+    async def scenario() -> None:
+        with _Harness(cfg, home, lambda req: _ok({"role": "assistant", "content": "ok"})) as h:
+            async with h.app.run_test(size=(120, 40)) as pilot:
+                await pilot.pause()
+                comp = h.app.query_one(SlashCompleter)
+                composer = h.app.query_one("#composer", Composer)
+                composer.load_text("untouched")
+                await pilot.pause()
+                # White-box: the guards are unreachable in normal flow (active
+                # implies non-empty matches and a set highlight), but must be
+                # no-ops if ever hit, never crash or mutate the composer.
+                comp._matches = []
+                comp.highlighted = None
+                comp.move(1)
+                comp.accept_selected()
+                assert composer.text == "untouched"
+                # Out-of-range native selection is ignored.
+                comp._matches = ["/help"]
+                comp.on_option_list_option_selected(OptionList.OptionSelected(comp, Option("x"), 5))
+                assert composer.text == "untouched"
+                assert comp.display is False
+
+    asyncio.run(scenario())
+
+
+def test_narrow_80x24_footer_single_line_and_flow(tmp_path: Path) -> None:
+    cfg, home, _work = _make_config(tmp_path, context_window=1000)
+    usage = {"prompt_tokens": 900, "completion_tokens": 50, "total_tokens": 950}
+
+    async def scenario() -> None:
+        with _Harness(
+            cfg, home, lambda req: _ok({"role": "assistant", "content": "ok"}, usage)
+        ) as h:
+            async with h.app.run_test(size=(80, 24)) as pilot:
+                await pilot.pause()
+                composer = h.app.query_one("#composer", Composer)
+                composer.load_text("hello narrow world")
+                await pilot.press("enter")
+                await h.app.workers.wait_for_complete()
+                await pilot.pause()
+                footer = h.app.query_one(FooterStatus)
+                # The status bar stays a single line (no wrap/misalignment) even
+                # with a long usage string at 80 columns.
+                assert footer.size.height == 1
+                assert h.app.return_code is None
+                assert "900/1000 (90%)" in str(footer.content)
+                # nowrap + ellipsis: the overflowing line truncates with "…"
+                # rather than wrapping to a second row.
+                assert footer.render_line(0).text.rstrip().endswith("…")
+                # The completer still pops and sits above the composer at 80x24.
+                comp = h.app.query_one(SlashCompleter)
+                composer.load_text("/")
+                await pilot.pause()
+                assert comp.display is True
+                assert comp.region.y + comp.region.height == composer.region.y
+                assert h.app.return_code is None
+
+    asyncio.run(scenario())
+
+
+def test_narrow_80x24_drawer_renders(tmp_path: Path) -> None:
+    cfg, home, _work = _make_config(tmp_path)
+
+    async def scenario() -> None:
+        with _Harness(cfg, home, lambda req: _ok({"role": "assistant", "content": "ok"})) as h:
+            async with h.app.run_test(size=(80, 24)) as pilot:
+                await pilot.pause()
+                composer = h.app.query_one("#composer", Composer)
+                composer.load_text("/btw BTW hi")
+                await pilot.press("enter")
+                await _wait_btw_idle(pilot, h.app)
+                # Drawer (min-width 32) plus main area must render without crash.
+                assert h.app.query_one(BtwDrawer) is not None
+                assert h.app.return_code is None
+                assert h.app.query_one(FooterStatus).size.height == 1
 
     asyncio.run(scenario())
