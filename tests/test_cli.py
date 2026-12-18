@@ -768,8 +768,10 @@ def test_single_shot_e2e_mock_transport_and_exit_codes(tmp_path: Path) -> None:
             )
 
     err3 = io.StringIO()
+    # --mode turbo: this section tests SIGINT cancellation, not permission
+    # gating; default auto would deny the headless bash call before execution.
     code3 = main(
-        ["--workdir", str(workdir), "--model", "gpt-test", "-p", "run bash"],
+        ["--workdir", str(workdir), "--model", "gpt-test", "--mode", "turbo", "-p", "run bash"],
         env={"OPENAI_API_KEY": "sk-test"},
         home=home,
         out=io.StringIO(),
@@ -1636,6 +1638,8 @@ def test_assisted_vs_freehand_wiring_and_seam_integration(tmp_path: Path) -> Non
         )
 
     out_f = io.StringIO()
+    # --mode turbo: this run tests hot-edit wiring; default auto would deny
+    # the headless edit_file call before execution (issue #60 semantics).
     code_f = main(
         [
             "--workdir",
@@ -1648,6 +1652,8 @@ def test_assisted_vs_freehand_wiring_and_seam_integration(tmp_path: Path) -> Non
             str(trace_f2),
             "--model",
             "gpt-test",
+            "--mode",
+            "turbo",
             "-p",
             "hot edit test",
         ],
@@ -3033,7 +3039,7 @@ def test_effort_repl_query_set_status_and_invalid_level(tmp_path: Path) -> None:
     assert code == 0
     text = out.getvalue()
     assert "/effort [level]" in text
-    assert "effort=off)" in text  # banner
+    assert "effort=off | mode=auto)" in text  # banner (mode added by issue #60)
     assert "effort=off (levels: off, low, medium, high" in text
     assert "Thinking effort set to: high" in text
     assert "| effort=high" in text  # /status reflects the live switch
@@ -3062,3 +3068,400 @@ def test_effort_set_without_runtime_reports_error(tmp_path: Path) -> None:
     )
     assert res is False
     assert "[effort error] runtime is not available." in err.getvalue()
+
+
+# --- permission gating (issue #60) ---
+
+
+def _bash_tool_call_handler(
+    seen: list[dict[str, Any]], command: str = "echo hi"
+) -> Callable[[httpx.Request], httpx.Response]:
+    """Two-turn mock: turn 1 calls bash, turn 2 finishes; records request bodies."""
+    turns = 0
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        nonlocal turns
+        turns += 1
+        seen.append(json.loads(req.content))
+        if turns == 1:
+            return _ok_response(
+                {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [
+                        {
+                            "id": "call_1",
+                            "type": "function",
+                            "function": {
+                                "name": "bash",
+                                "arguments": json.dumps({"command": command}),
+                            },
+                        }
+                    ],
+                }
+            )
+        return _ok_response({"role": "assistant", "content": "done"})
+
+    return handler
+
+
+def test_mode_flag_forwarding_and_invalid_value_exit_code(tmp_path: Path) -> None:
+    home, workdir = _make_home_and_work(tmp_path)
+    cfg = load_config(
+        ["--workdir", str(workdir), "--model", "gpt-test", "--mode", "turbo"],
+        env={"OPENAI_API_KEY": "sk-test"},
+        home=home,
+        cwd=workdir,
+    )
+    assert cfg.permission_mode == "turbo"
+
+    out, err = io.StringIO(), io.StringIO()
+    code = main(
+        ["--cli", "--workdir", str(workdir), "--model", "gpt-test", "--mode", "bogus"],
+        env={"OPENAI_API_KEY": "sk-test"},
+        home=home,
+        out=out,
+        err=err,
+        input_fn=lambda _: "/exit",
+        provider_registry=_mock_registry(
+            lambda req: _ok_response({"role": "assistant", "content": "ok"})
+        ),
+        shell_backend_factory=FakeShellBackend,
+    )
+    assert code == 2
+    assert "Unsupported permission_mode 'bogus'" in err.getvalue()
+
+
+def test_mode_repl_query_set_status_and_invalid_level(tmp_path: Path) -> None:
+    home, workdir = _make_home_and_work(tmp_path)
+    inputs = iter(
+        [
+            "/help",
+            "/mode",
+            "/mode TURBO",
+            "/mode",
+            "/status",
+            "/mode bogus",
+            "/mode",
+            "/exit",
+        ]
+    )
+    out, err = io.StringIO(), io.StringIO()
+    code = main(
+        ["--cli", "--workdir", str(workdir), "--model", "gpt-test"],
+        env={"OPENAI_API_KEY": "sk-test"},
+        home=home,
+        out=out,
+        err=err,
+        input_fn=lambda _: next(inputs),
+        provider_registry=_mock_registry(
+            lambda req: _ok_response({"role": "assistant", "content": "ok"})
+        ),
+        shell_backend_factory=FakeShellBackend,
+    )
+    assert code == 0
+    text = out.getvalue()
+    assert "/mode [mode]" in text
+    assert "mode=auto)" in text  # banner
+    assert "mode=auto (modes: request-review, auto, turbo" in text
+    assert "Permission mode set to: turbo" in text  # case-insensitive set
+    assert "| mode=turbo" in text  # /status reflects the live switch
+    assert text.count("mode=turbo (modes:") == 2  # query before & after invalid switch
+    assert "[mode error] Unknown mode 'bogus'" in err.getvalue()
+
+
+def test_mode_set_without_hook_reports_error(tmp_path: Path) -> None:
+    from lingagent.cli.main import _handle_slash_command
+
+    home, workdir = _make_home_and_work(tmp_path)
+    cfg = load_config(
+        ["--workdir", str(workdir), "--model", "gpt-test"],
+        env={"OPENAI_API_KEY": "sk-test"},
+        home=home,
+        cwd=workdir,
+    )
+    err = io.StringIO()
+    res = _handle_slash_command(
+        "/mode turbo",
+        agent=None,  # type: ignore[arg-type]
+        config=cfg,
+        out=io.StringIO(),
+        err=err,
+        approval_hook=None,
+    )
+    assert res is False
+    assert "[mode error] approval hook is not available." in err.getvalue()
+
+
+def test_approval_enter_approves_execution(tmp_path: Path) -> None:
+    home, workdir = _make_home_and_work(tmp_path)
+    seen: list[dict[str, Any]] = []
+    backend = FakeShellBackend()
+    out, err = io.StringIO(), io.StringIO()
+    code = main(
+        ["--cli", "--workdir", str(workdir), "--model", "gpt-test", "-p", "run"],
+        env={"OPENAI_API_KEY": "sk-test"},
+        home=home,
+        out=out,
+        err=err,
+        provider_registry=_mock_registry(_bash_tool_call_handler(seen)),
+        shell_backend_factory=lambda: backend,
+        is_tty=lambda: True,
+        key_reader=lambda: "\r",
+    )
+    assert code == 0
+    assert len(backend.calls) == 1
+    assert "[approval] bash: echo hi (Enter=approve Esc=deny a=always)" in err.getvalue()
+
+
+def test_approval_esc_denies_and_model_sees_reason(tmp_path: Path) -> None:
+    home, workdir = _make_home_and_work(tmp_path)
+    seen: list[dict[str, Any]] = []
+    backend = FakeShellBackend()
+    out, err = io.StringIO(), io.StringIO()
+    code = main(
+        ["--cli", "--workdir", str(workdir), "--model", "gpt-test", "-p", "run"],
+        env={"OPENAI_API_KEY": "sk-test"},
+        home=home,
+        out=out,
+        err=err,
+        provider_registry=_mock_registry(_bash_tool_call_handler(seen)),
+        shell_backend_factory=lambda: backend,
+        is_tty=lambda: True,
+        key_reader=lambda: "\x1b",
+    )
+    assert code == 0
+    assert backend.calls == []
+    tool_msg = seen[1]["messages"][-1]
+    assert tool_msg["role"] == "tool"
+    assert "denied by hook" in tool_msg["content"]
+    assert "approval prompt" in tool_msg["content"]
+
+
+def test_approval_always_skips_second_prompt(tmp_path: Path) -> None:
+    home, workdir = _make_home_and_work(tmp_path)
+    seen: list[dict[str, Any]] = []
+    turns = 0
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        nonlocal turns
+        turns += 1
+        seen.append(json.loads(req.content))
+        if turns <= 2:
+            return _ok_response(
+                {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [
+                        {
+                            "id": f"call_{turns}",
+                            "type": "function",
+                            "function": {
+                                "name": "bash",
+                                "arguments": json.dumps({"command": f"echo {turns}"}),
+                            },
+                        }
+                    ],
+                }
+            )
+        return _ok_response({"role": "assistant", "content": "done"})
+
+    keys = iter(["a"])
+
+    def reader() -> str:
+        try:
+            return next(keys)
+        except StopIteration:
+            raise AssertionError("approval prompt shown again after 'always'") from None
+
+    backend = FakeShellBackend()
+    out, err = io.StringIO(), io.StringIO()
+    code = main(
+        ["--cli", "--workdir", str(workdir), "--model", "gpt-test", "-p", "run"],
+        env={"OPENAI_API_KEY": "sk-test"},
+        home=home,
+        out=out,
+        err=err,
+        provider_registry=_mock_registry(handler),
+        shell_backend_factory=lambda: backend,
+        is_tty=lambda: True,
+        key_reader=reader,
+    )
+    assert code == 0
+    assert len(backend.calls) == 2
+    assert err.getvalue().count("[approval]") == 1
+
+
+def test_approval_ctrl_c_cancels_run_exit_130(tmp_path: Path) -> None:
+    home, workdir = _make_home_and_work(tmp_path)
+    seen: list[dict[str, Any]] = []
+    backend = FakeShellBackend()
+    out, err = io.StringIO(), io.StringIO()
+    code = main(
+        ["--cli", "--workdir", str(workdir), "--model", "gpt-test", "-p", "run"],
+        env={"OPENAI_API_KEY": "sk-test"},
+        home=home,
+        out=out,
+        err=err,
+        provider_registry=_mock_registry(_bash_tool_call_handler(seen)),
+        shell_backend_factory=lambda: backend,
+        is_tty=lambda: True,
+        key_reader=lambda: "\x03",
+    )
+    assert code == 130
+    assert "[cancelled]" in err.getvalue()
+    assert backend.calls == []
+
+
+def test_headless_denies_without_tty_and_hints_turbo(tmp_path: Path) -> None:
+    home, workdir = _make_home_and_work(tmp_path)
+    seen: list[dict[str, Any]] = []
+    backend = FakeShellBackend()
+    out, err = io.StringIO(), io.StringIO()
+    code = main(
+        ["--cli", "--workdir", str(workdir), "--model", "gpt-test", "-p", "run"],
+        env={"OPENAI_API_KEY": "sk-test"},
+        home=home,
+        out=out,
+        err=err,
+        provider_registry=_mock_registry(_bash_tool_call_handler(seen)),
+        shell_backend_factory=lambda: backend,
+        is_tty=lambda: False,
+    )
+    assert code == 0
+    assert backend.calls == []
+    assert "[approval]" not in err.getvalue()
+    tool_msg = seen[1]["messages"][-1]
+    assert "denied by hook" in tool_msg["content"]
+    assert "--mode turbo" in tool_msg["content"]
+
+
+def test_headless_auto_allows_read_file(tmp_path: Path) -> None:
+    home, workdir = _make_home_and_work(tmp_path)
+    (workdir / "hello.txt").write_text("world\n", encoding="utf-8")
+    seen: list[dict[str, Any]] = []
+    turns = 0
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        nonlocal turns
+        turns += 1
+        seen.append(json.loads(req.content))
+        if turns == 1:
+            return _ok_response(
+                {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [
+                        {
+                            "id": "call_1",
+                            "type": "function",
+                            "function": {
+                                "name": "read_file",
+                                "arguments": '{"path": "hello.txt"}',
+                            },
+                        }
+                    ],
+                }
+            )
+        return _ok_response({"role": "assistant", "content": "done"})
+
+    out, err = io.StringIO(), io.StringIO()
+    code = main(
+        ["--cli", "--workdir", str(workdir), "--model", "gpt-test", "-p", "read"],
+        env={"OPENAI_API_KEY": "sk-test"},
+        home=home,
+        out=out,
+        err=err,
+        provider_registry=_mock_registry(handler),
+        shell_backend_factory=FakeShellBackend,
+        is_tty=lambda: False,
+    )
+    assert code == 0
+    assert "world" in seen[1]["messages"][-1]["content"]
+    assert "[approval]" not in err.getvalue()
+
+
+def test_turbo_mode_executes_without_approval(tmp_path: Path) -> None:
+    home, workdir = _make_home_and_work(tmp_path)
+    seen: list[dict[str, Any]] = []
+    backend = FakeShellBackend()
+    out, err = io.StringIO(), io.StringIO()
+    code = main(
+        [
+            "--cli",
+            "--workdir",
+            str(workdir),
+            "--model",
+            "gpt-test",
+            "--mode",
+            "turbo",
+            "-p",
+            "run",
+        ],
+        env={"OPENAI_API_KEY": "sk-test"},
+        home=home,
+        out=out,
+        err=err,
+        provider_registry=_mock_registry(_bash_tool_call_handler(seen)),
+        shell_backend_factory=lambda: backend,
+        is_tty=lambda: False,
+    )
+    assert code == 0
+    assert len(backend.calls) == 1
+    assert "[approval]" not in err.getvalue()
+
+
+def test_request_review_asks_even_for_read_file(tmp_path: Path) -> None:
+    home, workdir = _make_home_and_work(tmp_path)
+    (workdir / "hello.txt").write_text("world\n", encoding="utf-8")
+    seen: list[dict[str, Any]] = []
+    turns = 0
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        nonlocal turns
+        turns += 1
+        seen.append(json.loads(req.content))
+        if turns == 1:
+            return _ok_response(
+                {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [
+                        {
+                            "id": "call_1",
+                            "type": "function",
+                            "function": {
+                                "name": "read_file",
+                                "arguments": '{"path": "hello.txt"}',
+                            },
+                        }
+                    ],
+                }
+            )
+        return _ok_response({"role": "assistant", "content": "done"})
+
+    out, err = io.StringIO(), io.StringIO()
+    code = main(
+        [
+            "--cli",
+            "--workdir",
+            str(workdir),
+            "--model",
+            "gpt-test",
+            "--mode",
+            "request-review",
+            "-p",
+            "read",
+        ],
+        env={"OPENAI_API_KEY": "sk-test"},
+        home=home,
+        out=out,
+        err=err,
+        provider_registry=_mock_registry(handler),
+        shell_backend_factory=FakeShellBackend,
+        is_tty=lambda: True,
+        key_reader=lambda: "\r",
+    )
+    assert code == 0
+    assert "[approval] read_file:" in err.getvalue()
+    assert "world" in seen[1]["messages"][-1]["content"]

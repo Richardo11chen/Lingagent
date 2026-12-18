@@ -115,6 +115,7 @@ _ALLOWED_TOP_LEVEL_KEYS: frozenset[str] = frozenset(
         "context_strategy",
         "redact_env_keys",
         "thinking_effort",
+        "permission_mode",
     }
 )
 _STRING_CONFIG_KEYS: tuple[str, ...] = (
@@ -126,8 +127,10 @@ _STRING_CONFIG_KEYS: tuple[str, ...] = (
     "vendor",
     "context_strategy",
     "thinking_effort",
+    "permission_mode",
 )
 _THINKING_EFFORT_LEVELS: tuple[str, ...] = ("off", "low", "medium", "high")
+_PERMISSION_MODES: tuple[str, ...] = ("request-review", "auto", "turbo")
 _DEFAULT_BASH_TIMEOUT_S = 120
 _DEFAULT_BTW_MAX_TURNS = 6
 
@@ -160,6 +163,7 @@ class RuntimeConfig:
     context_strategy: str | None = None
     redact_env_keys: tuple[str, ...] = ()
     thinking_effort: str = "off"
+    permission_mode: str = "auto"
 
 
 class BtwSession:
@@ -642,6 +646,7 @@ def _extract_env_overrides(env: Mapping[str, str]) -> dict[str, Any]:
         "LINGAGENT_API_KEY_ENV": "api_key_env",
         "LINGAGENT_VENDOR": "vendor",
         "LINGAGENT_THINKING_EFFORT": "thinking_effort",
+        "LINGAGENT_PERMISSION_MODE": "permission_mode",
     }
     overrides: dict[str, Any] = {}
     for env_key, cfg_key in mapping.items():
@@ -736,6 +741,7 @@ def resolve_runtime_config(
         "allow_outside_workdir": False,
         "stream": True,
         "thinking_effort": "off",
+        "permission_mode": "auto",
     }
 
     user_toml = _find_user_config_path(eff_home)
@@ -761,6 +767,13 @@ def resolve_runtime_config(
         levels = ", ".join(_THINKING_EFFORT_LEVELS)
         raise ConfigError(
             f"Unsupported thinking_effort '{thinking_effort}'. Supported levels: {levels}"
+        )
+
+    permission_mode = str(merged["permission_mode"])
+    if permission_mode not in _PERMISSION_MODES:
+        modes = ", ".join(_PERMISSION_MODES)
+        raise ConfigError(
+            f"Unsupported permission_mode '{permission_mode}'. Supported modes: {modes}"
         )
 
     bash_max_timeout_s = (
@@ -816,6 +829,7 @@ def resolve_runtime_config(
         context_strategy=context_strategy,
         redact_env_keys=tuple(merged.get("redact_env_keys", ())),
         thinking_effort=thinking_effort,
+        permission_mode=permission_mode,
     )
 
 

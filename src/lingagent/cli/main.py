@@ -15,6 +15,7 @@ import threading
 import time
 from typing import Any, Literal, TextIO
 
+from lingagent.cli.approval import KeyReader, make_confirm_fn
 from lingagent.context import (
     clone_session,
     find_safe_turn_boundaries,
@@ -43,7 +44,7 @@ from lingagent.runtime import (
     resolve_session_target,
     summarize_fork_boundary,
 )
-from lingagent.tools import create_shell_backend
+from lingagent.tools import ApprovalHook, create_shell_backend
 
 __all__ = ["CLIConfig", "ConfigError", "load_config", "main"]
 
@@ -53,6 +54,7 @@ _IDLE_EXIT_CONFIRM_WINDOW_S = 2.0
 _TOOL_CMD_SUMMARY_LIMIT = 120
 _TOOL_ARGS_SUMMARY_LIMIT = 60
 _EFFORT_LEVELS: tuple[str, ...] = ("off", "low", "medium", "high")
+_MODE_LEVELS: tuple[str, ...] = ("request-review", "auto", "turbo")
 
 
 def _current_effort(runtime: AgentRuntime | None, config: CLIConfig) -> str:
@@ -67,6 +69,17 @@ def _current_effort(runtime: AgentRuntime | None, config: CLIConfig) -> str:
         except RuntimeError:
             pass
     return config.thinking_effort
+
+
+def _current_mode(approval_hook: ApprovalHook | None, config: CLIConfig) -> str:
+    """Live permission mode from the CLI-owned hook, falling back to config.
+
+    The fallback covers direct slash-command calls without a hook (e.g. tests);
+    the hook is the single source of truth after /mode switches.
+    """
+    if approval_hook is not None:
+        return approval_hook.mode
+    return config.permission_mode
 
 
 def _eof_key_hint() -> str:
@@ -135,6 +148,12 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         dest="thinking_effort",
         default=None,
         help="Thinking effort level: off, low, medium, high (default: off).",
+    )
+    parser.add_argument(
+        "--mode",
+        dest="permission_mode",
+        default=None,
+        help="Permission mode: request-review, auto, turbo (default: auto).",
     )
     parser.add_argument(
         "--timeout", dest="timeout_s", type=float, default=None, help="HTTP timeout in seconds."
@@ -225,6 +244,8 @@ def _extract_cli_overrides(ns: argparse.Namespace) -> dict[str, Any]:
             overrides[key] = _require_cli_nonempty_str(val, f"--{key.replace('_', '-')}")
     if ns.thinking_effort is not None:
         overrides["thinking_effort"] = _require_cli_nonempty_str(ns.thinking_effort, "--effort")
+    if ns.permission_mode is not None:
+        overrides["permission_mode"] = _require_cli_nonempty_str(ns.permission_mode, "--mode")
 
     try:
         if ns.timeout_s is not None:
@@ -612,6 +633,7 @@ def _handle_slash_command(
     home: Path | None = None,
     runtime: AgentRuntime | None = None,
     input_fn: Callable[[str], str] = input,
+    approval_hook: ApprovalHook | None = None,
 ) -> bool | None:
     """Handle a REPL slash command; return int-like quit bool (True=exit) or None if not a cmd."""
     if not line.startswith("/"):
@@ -632,6 +654,8 @@ def _handle_slash_command(
             "  /fork [idx] [target_dir]   List safe fork points or fork at cut_index\n"
             "  /status                    Show session status and cumulative usage\n"
             "  /effort [level]            Show or set thinking effort (off|low|medium|high)\n"
+            "  /mode [mode]               Show or set permission mode "
+            "(request-review|auto|turbo)\n"
             "  /help                      Show this help\n"
             f"  /exit                      Exit lingagent (or {_eof_key_hint()}, "
             "or Ctrl+C twice within 2s)\n"
@@ -642,7 +666,8 @@ def _handle_slash_command(
         win = f"/{config.context_window}" if config.context_window is not None else ""
         head = f"profile={config.profile} | provider={config.provider} | model={config.model}"
         lines = [
-            f"{head} | effort={_current_effort(runtime, config)}",
+            f"{head} | effort={_current_effort(runtime, config)} "
+            f"| mode={_current_mode(approval_hook, config)}",
             f"workdir={config.workdir}",
         ]
         if session_dir is not None:
@@ -680,6 +705,32 @@ def _handle_slash_command(
             err.flush()
             return False
         out.write(f"Thinking effort set to: {level}\n")
+        out.flush()
+        return False
+    if cmd == "/mode":
+        if not arg:
+            out.write(
+                f"mode={_current_mode(approval_hook, config)} "
+                "(modes: request-review, auto, turbo; set with /mode <mode>)\n"
+            )
+            out.flush()
+            return False
+        level = arg.lower()
+        if level not in _MODE_LEVELS:
+            err.write(f"[mode error] Unknown mode '{arg}'. Use request-review, auto, or turbo.\n")
+            err.flush()
+            return False
+        if approval_hook is None:
+            err.write("[mode error] approval hook is not available.\n")
+            err.flush()
+            return False
+        try:
+            approval_hook.set_mode(level)
+        except ValueError as exc:
+            err.write(f"[mode error] {exc}\n")
+            err.flush()
+            return False
+        out.write(f"Permission mode set to: {level}\n")
         out.flush()
         return False
     if cmd == "/compact":
@@ -905,10 +956,12 @@ def _run_repl(
     input_fn: Callable[[str], str],
     clock: Callable[[], float],
     runtime: AgentRuntime | None = None,
+    approval_hook: ApprovalHook | None = None,
 ) -> int:
     out.write(
         f"lingagent ({config.profile} | {config.provider}:{config.model} | "
-        f"effort={_current_effort(runtime, config)}) in {config.workdir}\n"
+        f"effort={_current_effort(runtime, config)} | "
+        f"mode={_current_mode(approval_hook, config)}) in {config.workdir}\n"
         f"Type /help for commands, {_eof_key_hint()} to exit.\n"
     )
     out.flush()
@@ -951,6 +1004,7 @@ def _run_repl(
             home=home,
             runtime=runtime,
             input_fn=input_fn,
+            approval_hook=approval_hook,
         )
         if cmd_action is True:
             return 0
@@ -981,6 +1035,7 @@ def main(
     shell_backend_factory: Callable[[], ShellBackend] | None = None,
     is_tty: Callable[[], bool] | None = None,
     tui_runner: Callable[..., int] | None = None,
+    key_reader: KeyReader | None = None,
 ) -> int:
     """CLI entrypoint: route to single-shot, plain REPL (--cli), or the Textual TUI."""
     eff_env: Mapping[str, str] = os.environ if env is None else env
@@ -994,6 +1049,9 @@ def main(
 
     try:
         config = load_config(argv, env=eff_env, home=eff_home, cwd=Path.cwd())
+        eff_is_tty = (
+            (lambda: sys.stdin.isatty() and sys.stdout.isatty()) if is_tty is None else is_tty
+        )
         if config.prompt is None and not config.cli_mode:
             # TUI branch: both guards must run before create_runtime so pipes/CI
             # or a missing [tui] extra never leave empty session/trace dirs behind.
@@ -1006,9 +1064,6 @@ def main(
                 )
                 eff_err.flush()
                 return 2
-            eff_is_tty = (
-                (lambda: sys.stdin.isatty() and sys.stdout.isatty()) if is_tty is None else is_tty
-            )
             if not eff_is_tty():
                 eff_err.write(
                     "Error: TUI requires an interactive terminal (TTY). "
@@ -1034,6 +1089,11 @@ def main(
             eff_err.write(f"[trace] {message}\n")
             eff_err.flush()
 
+        # Permission gating (issue #60): the CLI owns the hook so /mode can
+        # switch it live; non-TTY runs get confirm=None (headless deny path).
+        confirm = make_confirm_fn(err=eff_err, key_reader=key_reader) if eff_is_tty() else None
+        approval_hook = ApprovalHook(mode=config.permission_mode, confirm=confirm)
+
         with create_runtime(
             config,
             env=eff_env,
@@ -1042,6 +1102,7 @@ def main(
             on_trace_warning=_on_trace_warning,
             provider_registry=eff_registry,
             shell_backend_factory=eff_shell_factory,
+            tool_hooks=[approval_hook],
         ) as runtime:
             if config.prompt is not None:
                 result = _run_with_sigint_cancel(runtime.agent, config.prompt, eff_err)
@@ -1059,6 +1120,7 @@ def main(
                 input_fn=input_fn,
                 clock=clock,
                 runtime=runtime,
+                approval_hook=approval_hook,
             )
     except SystemExit as exc:
         code = exc.code

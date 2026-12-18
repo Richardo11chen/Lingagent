@@ -1084,3 +1084,63 @@ def test_runtime_thinking_effort_unsupported_third_party_provider(tmp_path: Path
             runtime.set_thinking_effort("low")
     finally:
         runtime.close()
+
+
+# --- permission mode (issue #60) ---
+
+
+def test_permission_mode_config_chain_priority_and_validation(tmp_path: Path) -> None:
+    home, workdir = _make_home_work(tmp_path)
+
+    cfg_default = resolve_runtime_config(
+        workdir=workdir, env={}, home=home, cwd=workdir, overrides={"model": "gpt-test"}
+    )
+    assert cfg_default.permission_mode == "auto"
+
+    toml_path = workdir / "lingagent.toml"
+    toml_path.write_text('model = "gpt-test"\npermission_mode = "turbo"\n', encoding="utf-8")
+    cfg_toml = resolve_runtime_config(workdir=workdir, env={}, home=home, cwd=workdir)
+    assert cfg_toml.permission_mode == "turbo"
+
+    cfg_env = resolve_runtime_config(
+        workdir=workdir,
+        env={"LINGAGENT_PERMISSION_MODE": "request-review"},
+        home=home,
+        cwd=workdir,
+    )
+    assert cfg_env.permission_mode == "request-review"
+
+    cfg_override = resolve_runtime_config(
+        workdir=workdir,
+        env={"LINGAGENT_PERMISSION_MODE": "request-review"},
+        home=home,
+        cwd=workdir,
+        overrides={"permission_mode": "auto"},
+    )
+    assert cfg_override.permission_mode == "auto"
+
+    # Blank env values are ignored; the TOML layer stays in effect.
+    cfg_blank = resolve_runtime_config(
+        workdir=workdir,
+        env={"LINGAGENT_PERMISSION_MODE": "   "},
+        home=home,
+        cwd=workdir,
+    )
+    assert cfg_blank.permission_mode == "turbo"
+
+    with pytest.raises(ConfigError, match="Unsupported permission_mode 'bogus'"):
+        resolve_runtime_config(
+            workdir=workdir,
+            env={},
+            home=home,
+            cwd=workdir,
+            overrides={"permission_mode": "bogus"},
+        )
+
+    toml_path.write_text('model = "gpt-test"\npermission_mode = "bogus"\n', encoding="utf-8")
+    with pytest.raises(ConfigError, match="Unsupported permission_mode"):
+        resolve_runtime_config(workdir=workdir, env={}, home=home, cwd=workdir)
+
+    toml_path.write_text('model = "gpt-test"\npermission_mode = 3\n', encoding="utf-8")
+    with pytest.raises(ConfigError, match="'permission_mode' must be a non-empty string"):
+        resolve_runtime_config(workdir=workdir, env={}, home=home, cwd=workdir)
