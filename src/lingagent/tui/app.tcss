@@ -138,7 +138,8 @@ ForkModal {
 
 #rewind-list,
 #fork-list {
-    height: auto;
+    height: 1fr;
+    min-height: 1;
     max-height: 12;
 }
 

@@ -170,13 +170,17 @@ class Composer(TextArea):
     Shift+Enter is a best-effort newline where the terminal reports it."""
 
     BINDINGS = [
-        # priority=True: checked before TextArea._on_key consumes enter as a newline.
-        Binding("enter", "submit", "Send", show=False, priority=True),
         Binding("ctrl+j", "newline", "Newline", show=False, priority=True),
         Binding("shift+enter", "newline", "Newline", show=False, priority=True),
         Binding("up", "history_prev", show=False),
         Binding("down", "history_next", show=False),
     ]
+    # Enter is handled in _on_key (the widget pump), not a priority binding: a
+    # priority Enter runs in the App pump ahead of the widget-pump inserts and
+    # navigation, so a same-terminal-batch down+enter or char+enter would
+    # complete against a stale highlight/text. Keeping Enter in _on_key orders
+    # it with those edits; handling it before super() also overrides TextArea's
+    # enter-as-newline without needing priority.
 
     def __init__(self, **kwargs: Any) -> None:
         super().__init__("", soft_wrap=True, **kwargs)
@@ -196,12 +200,6 @@ class Composer(TextArea):
             self._completer.hide()
 
     def action_submit(self) -> None:
-        completer = self._completer
-        if completer is not None and completer.active:
-            # The priority enter binding fires before _on_key, so completion
-            # must be intercepted here: Enter completes, it never submits.
-            completer.accept_selected()
-            return
         text = self.text.strip()
         if not text:
             return
@@ -212,22 +210,48 @@ class Composer(TextArea):
 
     async def _on_key(self, event: events.Key) -> None:
         completer = self._completer
-        if completer is not None and completer.active:
-            if event.key in ("up", "down", "tab"):
-                event.stop()
-                event.prevent_default()
-                if event.key == "tab":
-                    completer.accept_selected()
-                else:
-                    completer.move(-1 if event.key == "up" else 1)
-                return
+        if event.key == "enter":
+            event.stop()
+            event.prevent_default()
+            if completer is not None and completer.active:
+                completer.accept_selected()
+            else:
+                self.action_submit()
+            return
+        if (
+            completer is not None
+            and completer.active
+            and event.key in ("up", "down", "tab", "escape")
+        ):
+            event.stop()
+            event.prevent_default()
+            if event.key == "tab":
+                completer.accept_selected()
+            elif event.key == "escape":
+                # Widget-pump dismissal: ordered with same-batch keystrokes, so
+                # a char+Esc batch closes the popup instead of racing it.
+                completer.dismiss()
+            else:
+                completer.move(-1 if event.key == "up" else 1)
+            return
         await super()._on_key(event)
+        if completer is not None:
+            # Sync synchronously after the insert so a same-batch Enter sees the
+            # fresh candidates; the async Changed handler covers the other edit
+            # paths (backspace, history load, clear).
+            completer.sync(self.text)
 
     def on_text_area_changed(self, event: TextArea.Changed) -> None:
         # Changed fires on every edit path (typing, deletes, load_text, clear),
-        # unlike the non-reactive text property — the single popup sync point.
+        # unlike the non-reactive text property — keeps the popup in sync for
+        # edits that do not pass through _on_key's insert branch.
         if self._completer is not None:
             self._completer.sync(self.text)
+
+    def _on_blur(self, event: events.Blur) -> None:
+        # Focus leaving the composer (e.g. to the /btw drawer) must not leave a
+        # stale popup floating over the drawer or stealing the drawer's Esc.
+        self.hide_completer()
 
     def action_newline(self) -> None:
         self.insert("\n")

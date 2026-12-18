@@ -120,7 +120,10 @@ class LingAgentTUIApp(App):
     TITLE = "lingagent"
     BINDINGS = [
         Binding("ctrl+c", "tri_state", priority=True, show=False),
-        Binding("escape", "interrupt", priority=True, show=False),
+        # Non-priority: a focused Composer intercepts Esc in _on_key first (the
+        # widget pump) so completion dismissal is ordered with same-batch
+        # keystrokes; otherwise Esc bubbles here for modal/drawer/main routing.
+        Binding("escape", "interrupt", show=False),
         Binding("ctrl+b", "btw", show=False),
         Binding("ctrl+r", "rewind_modal", show=False),
         Binding("ctrl+t", "toggle_thinking", show=False),
@@ -273,6 +276,13 @@ class LingAgentTUIApp(App):
         # Explicit id: with the drawer mounted there are two TranscriptViews;
         # never rely on DOM order to pick the main one.
         return self.query_one("#transcript", TranscriptView)
+
+    def _hide_main_completer(self) -> None:
+        # Defensive query: a scheduled open/close callback can fire during the
+        # shutdown pruning window when the composer may already be detached.
+        composers = [w for w in self.query("#composer") if isinstance(w, Composer)]
+        if composers:
+            composers[0].hide_completer()
 
     def _refresh_header(self) -> None:
         self.query_one(HeaderBar).set_state(
@@ -509,18 +519,13 @@ class LingAgentTUIApp(App):
 
     def action_interrupt(self) -> None:
         if isinstance(self.screen, ModalScreen):
-            # App priority bindings fire even over a pushed modal (probe-verified
-            # on 8.2.8): delegate so Esc dismisses the modal, not the main task.
+            # Backup delegation: a pushed modal's own Esc binding normally
+            # dismisses it first; if Esc bubbles here, still dismiss the modal.
             self.screen.dismiss(None)
-            return
-        composer = self.query_one("#composer", Composer)
-        if composer.completer_active:
-            # The priority escape binding shadows the composer's own _on_key,
-            # so the popup's Esc is routed here: close it, touch nothing else.
-            composer.hide_completer()
             return
         # Esc is context-routed: an open drawer owns it (cancel the side answer
         # when busy, close when idle) and never touches the main task's cancel.
+        # (Completion-popup Esc is handled in Composer._on_key, widget pump.)
         if self._btw_drawer() is not None:
             if self._btw_busy and self._btw_cancel is not None:
                 self._btw_cancel.set()
@@ -817,6 +822,7 @@ class LingAgentTUIApp(App):
             return  # a modal owns the interaction; no drawer behind it
         drawer = self._btw_drawer()
         if drawer is not None:
+            self._hide_main_completer()
             drawer.focus_input()
             return
         self.call_later(self._open_btw, None)
@@ -885,7 +891,7 @@ class LingAgentTUIApp(App):
 
     async def _open_btw(self, question: str | None) -> None:
         # The popup must not linger over the drawer's own input area.
-        self.query_one("#composer", Composer).hide_completer()
+        self._hide_main_completer()
         drawer = self._btw_drawer()
         if drawer is not None:
             drawer.focus_input()

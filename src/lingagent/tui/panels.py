@@ -232,6 +232,7 @@ class SlashCompleter(OptionList):
         self._commands = tuple(commands)
         self._composer = composer
         self._matches: list[str] = []
+        self._esc_dismissed = False
         self.display = False
 
     @property
@@ -244,11 +245,17 @@ class SlashCompleter(OptionList):
         # excluded so Enter submits it directly. Typing a space (arguments) hides
         # the popup for free: commands are space-free tokens, so none can be a
         # prefix of text that already contains whitespace.
-        matches: list[tuple[str, str]] = []
-        if text.startswith("/"):
-            matches = [(n, h) for n, h in self._commands if n.startswith(text) and n != text]
+        if not text.startswith("/"):
+            self._esc_dismissed = False
+            self._matches = []
+            self.display = False
+            return
+        matches = [(n, h) for n, h in self._commands if n.startswith(text) and n != text]
         self._matches = [n for n, _ in matches]
-        if not matches:
+        # An explicit Esc dismisses completion for the current slash word; an
+        # in-flight Changed from a same-batch keystroke must not reopen it. The
+        # suppression lifts once the leading slash is removed.
+        if not matches or self._esc_dismissed:
             self.display = False
             return
         self.clear_options()
@@ -275,9 +282,18 @@ class SlashCompleter(OptionList):
         self._apply(self._matches[idx])
 
     def hide(self) -> None:
+        # Plain hide (blur / drawer open): a later sync may reopen the popup.
+        self._esc_dismissed = False
+        self.display = False
+
+    def dismiss(self) -> None:
+        # Esc dismissal: stay hidden for the current slash word even if an
+        # in-flight Changed re-syncs, until the leading slash is removed.
+        self._esc_dismissed = True
         self.display = False
 
     def _apply(self, name: str) -> None:
+        self._esc_dismissed = False
         self.display = False
         # Trailing space: arguments can be typed next, and the space rule keeps
         # the popup hidden; a second Enter submits the completed command.
@@ -289,5 +305,7 @@ class SlashCompleter(OptionList):
         self._composer.focus()
 
     def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
-        if 0 <= event.option_index < len(self._matches):
+        # Guard against a late selection arriving after the popup was hidden:
+        # never complete from stale matches once inactive.
+        if self.active and 0 <= event.option_index < len(self._matches):
             self._apply(self._matches[event.option_index])

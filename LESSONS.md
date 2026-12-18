@@ -342,8 +342,8 @@
 
 - **场景**：模态屏（ModalScreen）为防止聚焦的 OptionList 吞掉 enter，在屏级绑 `Binding("enter", "confirm", priority=True)`，期望"回车确认高亮项"。
 - **原因**：priority 绑定在 App 泵按「App→模态→焦点控件」抢先消费，作用域是整屏而非单个控件：①焦点在 Cancel 按钮上按 Enter 也执行确认（压过 Button 自己的 enter→press）；②RadioSet 的 enter/space 原生 toggle 被截胡，键盘高亮与实际提交值不一致；③同一终端读取批次的快速按键中，导航/字符键前转给 OptionList/Input 自己的泵后 App 不等待其处理，紧接着在 App 泵消费 priority Enter——down+enter 选中旧项、Input 刚输入的字符丢失。
-- **准则**：模态/复合界面不要用整屏级 priority 键表达"确认"；改走原生事件语义——`OptionList.OptionSelected`（列表回车=选中即确认）、`Input.Submitted`（输入框回车）、`Button.Pressed`（各按钮自己的 enter/点击），RadioSet 保留原生 enter/space toggle。此类事件天然在控件泵内按序处理，跨泵乱序随之消失。配测试：Tab/焦点到 Cancel 后 Enter 必须取消、键盘选 radio 后确认值一致、同批 down+enter 与快速字符+enter 的结果正确。
-- **参考**：`src/lingagent/tui/panels.py`、`tests/test_tui.py` / Stage 4 Wave 2 TUI PR 2
+- **准则**：模态/复合界面不要用整屏级 priority 键表达"确认"；改走原生事件语义——`OptionList.OptionSelected`（列表回车=选中即确认）、`Input.Submitted`（输入框回车）、`Button.Pressed`（各按钮自己的 enter/点击），RadioSet 保留原生 enter/space toggle。此类事件天然在控件泵内按序处理，跨泵乱序随之消失。**浮层补全这类不能夺焦的场合**（焦点须常驻输入框，无法把回车交给原生 OptionList）同理：把 Enter/上下/Tab/Esc 全收进输入框自身的 `_on_key`（widget 泵，与字符插入同序），状态在插入后**同步**刷新而非只靠异步 `Changed` 消息（否则同批 Enter 读到过期候选/高亮），Esc 改非 priority 让输入框先在泵内 dismiss（配抑制位防在途 `Changed` 重开）。配测试：Tab/焦点到 Cancel 后 Enter 必须取消、键盘选 radio 后确认值一致、同批 down+enter 与快速字符+enter 的结果正确；补全另需**绕开 `pilot.press` 逐键 drain**、用 `app.post_message(events.Key)` 同批投递多键的回归。
+- **参考**：`src/lingagent/tui/panels.py`、`src/lingagent/tui/widgets.py`、`tests/test_tui.py` / Stage 4 Wave 2 TUI PR 2
 
 ### [Stage 4 · Wave 2 · tui/app.py] Textual thread worker 的退出清理须用完成事件而非 join 线程，且取消信号要在 `_shutdown` 内置位
 
