@@ -49,6 +49,17 @@ __all__ = ["CLIConfig", "ConfigError", "load_config", "main"]
 _IDLE_EXIT_CONFIRM_WINDOW_S = 2.0
 
 
+def _eof_key_hint() -> str:
+    """Platform-appropriate EOF key hint for the built-in input() REPL.
+
+    Windows native consoles (cmd / PowerShell / Windows Terminal) signal EOF
+    with Ctrl+Z followed by Enter; Ctrl+D does not produce EOF there. POSIX
+    terminals and Git Bash/mintty use Ctrl+D. Read sys.platform at call time
+    so tests can monkeypatch it.
+    """
+    return "Ctrl+Z then Enter" if sys.platform == "win32" else "Ctrl+D"
+
+
 @dataclass(frozen=True)
 class CLIConfig(RuntimeConfig):
     """Runtime configuration extended with CLI-only execution flags."""
@@ -453,7 +464,7 @@ def _run_btw_repl(
     with btw_cm as btw:
         err.write(
             "[btw] Read-only side session (main context untouched). "
-            "Type /back or press Ctrl+D to return.\n"
+            f"Type /back or press {_eof_key_hint()} to return.\n"
         )
         err.flush()
 
@@ -475,7 +486,7 @@ def _run_btw_repl(
                 out.flush()
                 break
             except KeyboardInterrupt:
-                err.write("\nType /back or press Ctrl+D to return to main session.\n")
+                err.write(f"\nType /back or press {_eof_key_hint()} to return to main session.\n")
                 err.flush()
                 continue
 
@@ -492,7 +503,7 @@ def _run_btw_repl(
                         "  /status                    "
                         "Show side-session usage and snapshot size\n"
                         "  /back                      "
-                        "Return to main session (also /done, /exit, or Ctrl+D)\n"
+                        f"Return to main session (also /done, /exit, or {_eof_key_hint()})\n"
                         "  /help                      Show this help\n"
                     )
                     out.flush()
@@ -549,7 +560,8 @@ def _handle_slash_command(
             "  /fork [idx] [target_dir]   List safe fork points or fork at cut_index\n"
             "  /status                    Show session status and cumulative usage\n"
             "  /help                      Show this help\n"
-            "  /exit                      Exit lingagent (or Ctrl+D, or Ctrl+C twice within 2s)\n"
+            f"  /exit                      Exit lingagent (or {_eof_key_hint()}, "
+            "or Ctrl+C twice within 2s)\n"
         )
         out.flush()
         return False
@@ -782,7 +794,7 @@ def _run_repl(
 ) -> int:
     out.write(
         f"lingagent ({config.profile} | {config.provider}:{config.model}) in {config.workdir}\n"
-        "Type /help for commands, Ctrl+D to exit.\n"
+        f"Type /help for commands, {_eof_key_hint()} to exit.\n"
     )
     out.flush()
     last_interrupt_at: float | None = None
@@ -804,7 +816,7 @@ def _run_repl(
                 out.flush()
                 return 0
             last_interrupt_at = now
-            err.write("\nPress Ctrl+C again within 2s (or Ctrl+D) to exit.\n")
+            err.write(f"\nPress Ctrl+C again within 2s (or {_eof_key_hint()}) to exit.\n")
             err.flush()
             continue
 

@@ -12,6 +12,7 @@ from pathlib import Path
 import shutil
 import signal
 import subprocess
+import sys
 import threading
 from typing import Any
 
@@ -22,6 +23,7 @@ import lingagent
 from lingagent.cli.main import (
     ConfigError,
     _build_arg_parser,
+    _eof_key_hint,
     _EventRenderer,
     _print_run_result,
     _run_with_sigint_cancel,
@@ -981,6 +983,110 @@ def test_repl_commands_compact_and_ctrl_c_d_exit(tmp_path: Path) -> None:
         shell_backend_factory=FakeShellBackend,
     )
     assert code4 == 0
+
+
+@pytest.mark.parametrize(
+    ("platform", "expected"),
+    [("win32", "Ctrl+Z then Enter"), ("linux", "Ctrl+D"), ("darwin", "Ctrl+D")],
+)
+def test_eof_key_hint_platform_branches(
+    monkeypatch: pytest.MonkeyPatch, platform: str, expected: str
+) -> None:
+    """Issue #56: pure-function platform branch test (no runtime assembly).
+
+    Faking sys.platform during a full main() run is unsafe cross-platform:
+    assembly calls shutil.which (e.g. GitShadowStore git probe), which takes
+    the Windows branch on a fake-win32 Linux host and crashes. Keep platform
+    faking confined to this pure helper.
+    """
+    monkeypatch.setattr(sys, "platform", platform)
+    assert _eof_key_hint() == expected
+
+
+def test_repl_exit_hints_use_eof_key_hint(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Issue #56: all six exit-hint sites must route through _eof_key_hint().
+
+    Replace the helper with a sentinel instead of faking sys.platform, so the
+    full main() assembly runs on the real platform (CI-linux safe).
+    """
+    hint = "EOF-KEY-SENTINEL"
+    # lingagent.cli re-exports the main() function, shadowing the module attr;
+    # resolve the module explicitly instead of via a dotted string target.
+    cli_main_mod = importlib.import_module("lingagent.cli.main")
+    monkeypatch.setattr(cli_main_mod, "_eof_key_hint", lambda: hint)
+    home, workdir = _make_home_and_work(tmp_path)
+
+    # Banner + /help exit line + idle Ctrl+C hint (warn once, then EOF exits).
+    script: list[str | BaseException] = ["/help", KeyboardInterrupt(), EOFError()]
+
+    def scripted_input(_prompt: str) -> str:
+        item = script.pop(0)
+        if isinstance(item, BaseException):
+            raise item
+        return item
+
+    out, err = io.StringIO(), io.StringIO()
+    code = main(
+        ["--cli", "--workdir", str(workdir), "--model", "gpt-test"],
+        env={"OPENAI_API_KEY": "sk-test"},
+        home=home,
+        out=out,
+        err=err,
+        input_fn=scripted_input,
+        provider_registry=_mock_registry(
+            lambda req: _ok_response({"role": "assistant", "content": "ok"})
+        ),
+        shell_backend_factory=FakeShellBackend,
+    )
+    assert code == 0
+    assert f"Type /help for commands, {hint} to exit." in out.getvalue()
+    assert f"Exit lingagent (or {hint}, or Ctrl+C twice within 2s)" in out.getvalue()
+    assert f"Press Ctrl+C again within 2s (or {hint}) to exit." in err.getvalue()
+
+    # /btw entry hint, idle Ctrl+C hint inside btw, and btw /help exit line.
+    sess_dir = tmp_path / "hint-sess"
+    trace_dir = tmp_path / "hint-trace"
+    script2: list[str | BaseException] = [
+        "/btw",
+        "/help",
+        KeyboardInterrupt(),
+        EOFError(),
+        "/exit",
+    ]
+
+    def scripted_input2(_prompt: str) -> str:
+        item = script2.pop(0)
+        if isinstance(item, BaseException):
+            raise item
+        return item
+
+    out2, err2 = io.StringIO(), io.StringIO()
+    code2 = main(
+        [
+            "--cli",
+            "--workdir",
+            str(workdir),
+            "--session-dir",
+            str(sess_dir),
+            "--trace-dir",
+            str(trace_dir),
+            "--model",
+            "gpt-test",
+        ],
+        env={"OPENAI_API_KEY": "sk-test"},
+        home=home,
+        out=out2,
+        err=err2,
+        input_fn=scripted_input2,
+        provider_registry=_mock_registry(
+            lambda req: _ok_response({"role": "assistant", "content": "ok"})
+        ),
+        shell_backend_factory=FakeShellBackend,
+    )
+    assert code2 == 0
+    assert f"Type /back or press {hint} to return." in err2.getvalue()
+    assert f"Type /back or press {hint} to return to main session." in err2.getvalue()
+    assert f"Return to main session (also /done, /exit, or {hint})" in out2.getvalue()
 
 
 # --- Stage 3: profiles, resume/trace isolation, facade exports, and REPL clone/fork ---
@@ -2419,7 +2525,8 @@ def test_repl_btw_multiturn_commands_signals_and_zero_main_pollution(tmp_path: P
     assert "Main two done" in out_text
     assert "Btw commands:" in out_text
     assert "btw questions=1 | snapshot_messages=2 | tokens(prompt=30, completion=7" in out_text
-    assert err_text.count("Type /back or press Ctrl+D to return to main session.") == 2
+    eof_hint = "Ctrl+Z then Enter" if sys.platform == "win32" else "Ctrl+D"
+    assert err_text.count(f"Type /back or press {eof_hint} to return to main session.") == 2
     assert "Press Ctrl+C again within 2s" not in err_text
     assert "Unknown btw command: /unknown" in err_text
     assert "[btw closed] questions=2 |" in err_text
