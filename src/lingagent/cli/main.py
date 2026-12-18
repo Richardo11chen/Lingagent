@@ -6,6 +6,7 @@ import argparse
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, fields
 import importlib
+import json
 import os
 from pathlib import Path
 import signal
@@ -47,6 +48,10 @@ from lingagent.tools import create_shell_backend
 __all__ = ["CLIConfig", "ConfigError", "load_config", "main"]
 
 _IDLE_EXIT_CONFIRM_WINDOW_S = 2.0
+# One-line tool_start detail limits: bash commands get more room (the command
+# is the primary information); other tools mirror the TUI's 60-char summary.
+_TOOL_CMD_SUMMARY_LIMIT = 120
+_TOOL_ARGS_SUMMARY_LIMIT = 60
 
 
 def _eof_key_hint() -> str:
@@ -272,6 +277,43 @@ def _format_usage_line(usage: Usage) -> str:
     )
 
 
+def _truncate_one_line(text: str, limit: int) -> str:
+    """Flatten whitespace to a single line and truncate with an ellipsis."""
+    compact = " ".join(text.split())
+    if len(compact) > limit:
+        return compact[: limit - 3] + "..."
+    return compact
+
+
+def _tool_start_detail(name: str, args: object) -> str | None:
+    """Build the one-line args detail for a tool_start status line.
+
+    Returns None whenever the detail cannot be trusted (missing/invalid JSON,
+    non-object payload, bash without a usable command), so the renderer falls
+    back to the legacy bare-name format instead of raising mid-stream.
+    """
+    if isinstance(args, dict):
+        args_text = json.dumps(args, ensure_ascii=False)
+    elif isinstance(args, str):
+        args_text = args
+    else:
+        return None
+    if not args_text.strip():
+        return None
+    try:
+        parsed = json.loads(args_text)
+    except ValueError:
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    if name == "bash":
+        command = parsed.get("command")
+        if not isinstance(command, str) or not command.strip():
+            return None
+        return _truncate_one_line(command, _TOOL_CMD_SUMMARY_LIMIT)
+    return _truncate_one_line(args_text, _TOOL_ARGS_SUMMARY_LIMIT)
+
+
 class _EventRenderer:
     """Render live streaming deltas to stdout and lifecycle status concisely to stderr."""
 
@@ -332,7 +374,14 @@ class _EventRenderer:
             self._flush_thinking_newline()
             self._flush_stdout_newline()
             name = event.data.get("name", "?")
-            self._err.write(f"[tool] {name} ...\n")
+            detail = _tool_start_detail(
+                name if isinstance(name, str) else "?", event.data.get("args")
+            )
+            if detail is not None:
+                suffix = "" if detail.endswith("...") else " ..."
+                self._err.write(f"[tool] {name}: {detail}{suffix}\n")
+            else:
+                self._err.write(f"[tool] {name} ...\n")
             self._err.flush()
         elif event.type == "tool_end":
             name = event.data.get("name", "?")
