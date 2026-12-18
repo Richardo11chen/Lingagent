@@ -447,3 +447,44 @@ Wave 1 聚焦“薄组装工厂 + 流式输出与毫秒级取消 + `ContextStrat
 - [ ] **配置链**：TOML/env/`--mode` 优先级、非法值 `ConfigError`、默认 auto。
 - [ ] **CLI**：`/mode` 查询/设定/非法值不变更、横幅与 `/status` 显示、`/help` 同步；注入假 key_reader 的审批全流程（Enter/Esc/a/Ctrl+C）；非 TTY 回退。
 - [ ] **全量门禁**：pytest 全离线、pyright 零报错、ruff check/format、rumdl 全绿；diff 范围断言 `tui/`、`core/agent.py`、`core/protocols.py`、`tools/registry.py` 零改动。
+
+---
+
+## 12. 0.3.0 CLI-only 发布打包契约（2026-12-18 与用户拍板）
+
+> 决策记录：发布 0.3.0 到 PyPI，定位为 **CLI-only 正式版**；TUI 源码保留在仓库
+> （同事在 `feat/s4-tui-panels` 开发中，#65/#68/#70 未对齐），但不进入发布产物。
+> 版本号沿用 0.3.0（从未发布过，PyPI 最新为 0.2.2），README 同步修正阶段标注。
+
+### 12.1 打包与依赖
+
+1. `pyproject.toml`：删除 `[project.optional-dependencies] tui`；`textual>=8.0,<9.0`
+   移入 `[dependency-groups] dev`（源码检出与 CI 仍可跑 `tests/test_tui.py`）；
+   wheel 经 `[tool.hatch.build.targets.wheel] exclude = ["src/lingagent/tui"]` 剔除 TUI；
+   sdist 保留完整源码（含 `tui/`），wheel 从 sdist 构建时 exclude 仍生效。
+2. 许可证：新增 `LICENSE`（MIT，Copyright (c) 2026 ypchen）；`license = "MIT"` +
+   `license-files = ["LICENSE"]`（PEP 639，build-system 升至 `hatchling>=1.27`）；
+   补 classifiers（Development Status :: 4 - Beta 等）与 keywords。
+3. CI：`uv sync --frozen --python ...`（去掉 `--extra tui`，dev 组默认安装 textual）；
+   `uv.lock` 随 pyproject 重新生成。
+
+### 12.2 入口路由（cli/main.py）
+
+1. 默认入口改为纯文本 REPL：`config.prompt is None and config.tui_mode` 才走 TUI 分支；
+   `--cli` 保留为兼容旗标（默认行为的显式写法），与新增 `--tui` 互斥（argparse 组）。
+2. `--tui` 仅源码检出可用；两道守卫（textual ImportError / 非 TTY）仍在 `create_runtime`
+   之前执行，exit 2 且零 session/trace 残留；ImportError 提示改为
+   "TUI is not available in this build (CLI-only release)"（不再引用已删除的 `[tui]` extra）。
+3. `CLIConfig` 新增 `tui_mode: bool = False`（CLI-only 字段，不进 `RuntimeConfig`）。
+
+### 12.3 文档与验收
+
+1. `ARCHITECTURE.md` 同步：§1.1 pyproject 契约快照（MIT、dev 组 textual、CLI-only 打包说明）；
+   §2.3 `cli/main.py` 路由描述（默认 REPL、`--tui` opt-in、守卫语义不变）。
+2. `README.md` 面向发布重写：安装（`uv tool install` 首位，pip/pipx 等价）、快速上手
+   （仅 key/REPL/单发三条）、执行档对比（freehand 亮点 + 建议前沿旗舰模型）、
+   配置文件全字段表（17 个 TOML 白名单键 + 五层优先级）、功能与键位、TUI 状态说明；
+   **重写稿须经用户审查后方可提交**。
+3. 验收：全量门禁绿；`uv build` + `twine check` 通过；wheel 清单断言无 `lingagent/tui/`、
+   含 `prompts/*.md` 与 `py.typed`；sdist 无 GEMINI.md/.env 泄漏；干净 venv（无 textual）
+   实测裸 `lingagent` 进 REPL、`--tui` 干净报错 exit 2、`-p`/`--help` 正常。

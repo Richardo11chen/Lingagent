@@ -3,18 +3,28 @@ name = "lingagent"
 version = "0.3.0"
 description = "Minimal, cross-platform Python 3.12+ Agent Harness."
 readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
 requires-python = ">=3.12"
 dependencies = [
     "httpx>=0.28",
+]
+keywords = ["agent", "llm", "harness", "cli", "coding-assistant"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Software Development :: Libraries",
 ]
 
 [project.urls]
 Homepage = "https://github.com/Richardo11chen/Lingagent"
 Repository = "https://github.com/Richardo11chen/Lingagent"
 Issues = "https://github.com/Richardo11chen/Lingagent/issues"
-
-[project.optional-dependencies]
-tui = ["textual>=8.0,<9.0"]
 
 [project.scripts]
 lingagent = "lingagent.cli.main:main"
@@ -25,14 +35,17 @@ dev = [
     "pyright>=1.1",
     "ruff>=0.8",
     "rumdl>=0.4",
+    "textual>=8.0,<9.0",
 ]
 
 [build-system]
-requires = ["hatchling>=1.25"]
+requires = ["hatchling>=1.27"]
 build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/lingagent"]
+# 0.3.0 为 CLI-only 发布：TUI 源码保留在仓库（开发中），但不进入 wheel。
+exclude = ["src/lingagent/tui"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

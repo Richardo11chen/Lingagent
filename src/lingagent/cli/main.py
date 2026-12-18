@@ -100,6 +100,7 @@ class CLIConfig(RuntimeConfig):
     prompt: str | None = None
     show_thinking: bool = False
     cli_mode: bool = False
+    tui_mode: bool = False
 
 
 def _require_cli_nonempty_str(value: object, name: str) -> str:
@@ -117,10 +118,16 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         description="Minimal, cross-platform Python Agent Harness CLI.",
     )
     parser.add_argument("-p", "--prompt", default=None, help="Run a single prompt and exit.")
-    parser.add_argument(
+    mode_group = parser.add_mutually_exclusive_group()
+    mode_group.add_argument(
         "--cli",
         action="store_true",
-        help="Use the plain-text terminal REPL instead of the Textual TUI.",
+        help="Use the plain-text terminal REPL (the default; kept for compatibility).",
+    )
+    mode_group.add_argument(
+        "--tui",
+        action="store_true",
+        help="Launch the experimental Textual TUI (source checkout only, not in the wheel).",
     )
     parser.add_argument(
         "--profile",
@@ -311,6 +318,7 @@ def load_config(
         prompt=prompt,
         show_thinking=bool(ns.show_thinking),
         cli_mode=bool(ns.cli),
+        tui_mode=bool(ns.tui),
     )
 
 
@@ -1037,7 +1045,7 @@ def main(
     tui_runner: Callable[..., int] | None = None,
     key_reader: KeyReader | None = None,
 ) -> int:
-    """CLI entrypoint: route to single-shot, plain REPL (--cli), or the Textual TUI."""
+    """CLI entrypoint: route to single-shot (-p), plain REPL (default), or the TUI (--tui)."""
     eff_env: Mapping[str, str] = os.environ if env is None else env
     eff_home = Path.home() if home is None else home
     eff_out = sys.stdout if out is None else out
@@ -1052,22 +1060,23 @@ def main(
         eff_is_tty = (
             (lambda: sys.stdin.isatty() and sys.stdout.isatty()) if is_tty is None else is_tty
         )
-        if config.prompt is None and not config.cli_mode:
-            # TUI branch: both guards must run before create_runtime so pipes/CI
-            # or a missing [tui] extra never leave empty session/trace dirs behind.
+        if config.prompt is None and config.tui_mode:
+            # TUI branch (opt-in via --tui): both guards must run before
+            # create_runtime so pipes/CI or a CLI-only installation never
+            # leave empty session/trace dirs behind.
             try:
                 importlib.import_module("textual")
             except ImportError:
                 eff_err.write(
-                    "Error: TUI requires optional dependencies. Install with: "
-                    'pip install "lingagent[tui]" (or pass --cli for plain terminal mode).\n'
+                    "Error: TUI is not available in this build (CLI-only release). "
+                    "Run without --tui for the plain terminal REPL.\n"
                 )
                 eff_err.flush()
                 return 2
             if not eff_is_tty():
                 eff_err.write(
                     "Error: TUI requires an interactive terminal (TTY). "
-                    "Pass --cli for plain REPL or -p/--prompt for single-shot mode.\n"
+                    "Run without --tui for the plain REPL or -p/--prompt for single-shot mode.\n"
                 )
                 eff_err.flush()
                 return 2

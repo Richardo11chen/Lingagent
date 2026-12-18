@@ -231,10 +231,17 @@ results["prompt"] = main(
     provider_registry=registry, shell_backend_factory=factory,
 )
 
+home_default = root / "home_default"
+results["default"] = main(
+    ["--model", "gpt-test", "--workdir", str(work)], env=env, home=home_default,
+    out=io.StringIO(), err=io.StringIO(), input_fn=lambda _: "/exit",
+    provider_registry=registry, shell_backend_factory=factory, is_tty=lambda: True,
+)
+
 home_guard = root / "home_guard"
 err = io.StringIO()
-results["default"] = main(
-    ["--model", "gpt-test", "--workdir", str(work)], env=env, home=home_guard,
+results["tui_guard"] = main(
+    ["--tui", "--model", "gpt-test", "--workdir", str(work)], env=env, home=home_guard,
     out=io.StringIO(), err=err, is_tty=lambda: True,
 )
 results["hint"] = err.getvalue()
@@ -244,9 +251,9 @@ print(json.dumps(results))
 
 
 def test_clean_subprocess_without_textual_still_routes(tmp_path: Path) -> None:
-    # A meta_path blocker proves the whole package imports and both plain modes
-    # work with textual absent; default routing must fail fast with the install
-    # hint and leave zero session/trace residue behind.
+    # A meta_path blocker proves the whole package imports and all plain modes
+    # (including the default route) work with textual absent; --tui must fail
+    # fast with the CLI-only hint and leave zero session/trace residue behind.
     proc = subprocess.run(
         [sys.executable, "-c", _COLD_START_CODE, str(tmp_path)],
         capture_output=True,
@@ -258,6 +265,7 @@ def test_clean_subprocess_without_textual_still_routes(tmp_path: Path) -> None:
     results = json.loads(proc.stdout.strip().splitlines()[-1])
     assert results["cli"] == 0
     assert results["prompt"] == 0
-    assert results["default"] == 2
-    assert 'pip install "lingagent[tui]"' in results["hint"]
+    assert results["default"] == 0
+    assert results["tui_guard"] == 2
+    assert "CLI-only release" in results["hint"]
     assert results["residue"] is False
