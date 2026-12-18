@@ -27,9 +27,15 @@ from lingagent.core.types import (
     require_finite_float,
     require_int,
 )
-from lingagent.providers.openai_chat import _parse_retry_after, _safe_token_count
+from lingagent.providers.openai_chat import (
+    _parse_retry_after,
+    _safe_token_count,
+    _validate_thinking_effort,
+)
 
 _ANTHROPIC_VERSION = "2023-06-01"
+# Neutral effort -> Anthropic thinking budget (vendor mapping stays in-provider).
+_THINKING_BUDGET_TOKENS: dict[str, int] = {"low": 4096, "medium": 10240, "high": 24576}
 
 # Anthropic 400 bodies carry either prompt-overflow or transcript-structure errors;
 # classify by keyword and let anything unrecognized fall through to non-retryable.
@@ -69,6 +75,7 @@ class AnthropicProvider:
         timeout_s: float = 120.0,
         max_tokens: int = 8192,
         stream: bool = False,
+        thinking_effort: str = "off",
         transport: httpx.BaseTransport | None = None,
     ) -> None:
         if not api_key:
@@ -87,6 +94,7 @@ class AnthropicProvider:
         self._vendor = vendor if vendor is not None else name
         self._model = model
         self._stream = stream
+        self._thinking_effort = _validate_thinking_effort(thinking_effort)
         self._client = httpx.Client(base_url=base_url, timeout=timeout, transport=transport)
         self._api_key = api_key
 
@@ -94,6 +102,22 @@ class AnthropicProvider:
     def stream(self) -> bool:
         """Whether this provider executes requests via SSE streaming."""
         return self._stream
+
+    @property
+    def thinking_effort(self) -> str:
+        """Current thinking effort level; 'off' sends no thinking parameter."""
+        return self._thinking_effort
+
+    def set_thinking_effort(self, effort: str) -> None:
+        """Switch thinking effort; takes effect on the next chat() request.
+
+        Thread contract: a plain attribute assignment (atomic under the GIL),
+        so a UI thread may call this while a worker thread is inside chat();
+        the in-flight request keeps its original body. Invalid levels raise
+        ValueError without changing the current state.
+        """
+        validated = _validate_thinking_effort(effort)
+        self._thinking_effort = validated
 
     def close(self) -> None:
         """Release the underlying HTTP connection pool."""
@@ -126,6 +150,13 @@ class AnthropicProvider:
             body["system"] = system
         if tools:
             body["tools"] = _convert_tools(tools)
+        # off keeps the wire body byte-identical to pre-effort behavior. When
+        # enabled, budget_tokens must stay below max_tokens, so bump max_tokens
+        # internally (vendor detail never leaks past this provider).
+        if self._thinking_effort != "off":
+            budget = _THINKING_BUDGET_TOKENS[self._thinking_effort]
+            body["thinking"] = {"type": "enabled", "budget_tokens": budget}
+            body["max_tokens"] = max(self._max_tokens, budget + 4096)
         if self._stream:
             body["stream"] = True
         if on_wire_request is not None:

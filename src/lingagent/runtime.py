@@ -114,6 +114,7 @@ _ALLOWED_TOP_LEVEL_KEYS: frozenset[str] = frozenset(
         "stream",
         "context_strategy",
         "redact_env_keys",
+        "thinking_effort",
     }
 )
 _STRING_CONFIG_KEYS: tuple[str, ...] = (
@@ -124,7 +125,9 @@ _STRING_CONFIG_KEYS: tuple[str, ...] = (
     "api_key_env",
     "vendor",
     "context_strategy",
+    "thinking_effort",
 )
+_THINKING_EFFORT_LEVELS: tuple[str, ...] = ("off", "low", "medium", "high")
 _DEFAULT_BASH_TIMEOUT_S = 120
 _DEFAULT_BTW_MAX_TURNS = 6
 
@@ -156,6 +159,7 @@ class RuntimeConfig:
     stream: bool = True
     context_strategy: str | None = None
     redact_env_keys: tuple[str, ...] = ()
+    thinking_effort: str = "off"
 
 
 class BtwSession:
@@ -396,6 +400,32 @@ class AgentRuntime:
             note=note,
         )
 
+    @property
+    def thinking_effort(self) -> str:
+        """Current thinking effort of the shared provider.
+
+        Third-party providers that do not expose the property report 'off'
+        (they receive no thinking parameter at assembly time).
+        """
+        if self._provider is None:
+            raise RuntimeError("AgentRuntime does not hold a provider to read thinking effort.")
+        return str(getattr(self._provider, "thinking_effort", "off"))
+
+    def set_thinking_effort(self, effort: str) -> None:
+        """Switch the shared provider's thinking effort; effective from the next request.
+
+        /btw sessions share the same provider instance, so the switch applies
+        to them as well. Providers without the setter raise RuntimeError.
+        """
+        if self._provider is None:
+            raise RuntimeError("AgentRuntime does not hold a provider to switch thinking effort.")
+        setter = getattr(self._provider, "set_thinking_effort", None)
+        if not callable(setter):
+            raise RuntimeError(
+                f"Provider '{self._provider.name}' does not support thinking effort switching."
+            )
+        setter(effort)
+
     def open_btw(
         self,
         *,
@@ -611,6 +641,7 @@ def _extract_env_overrides(env: Mapping[str, str]) -> dict[str, Any]:
         "LINGAGENT_BASE_URL": "base_url",
         "LINGAGENT_API_KEY_ENV": "api_key_env",
         "LINGAGENT_VENDOR": "vendor",
+        "LINGAGENT_THINKING_EFFORT": "thinking_effort",
     }
     overrides: dict[str, Any] = {}
     for env_key, cfg_key in mapping.items():
@@ -704,6 +735,7 @@ def resolve_runtime_config(
         "tool_output_max_chars": 40_000,
         "allow_outside_workdir": False,
         "stream": True,
+        "thinking_effort": "off",
     }
 
     user_toml = _find_user_config_path(eff_home)
@@ -723,6 +755,13 @@ def resolve_runtime_config(
         supported = ", ".join(sorted(_SUPPORTED_PROFILES))
         raise ConfigError(f"Unsupported profile '{profile_name}'. Supported profiles: {supported}")
     preset = _PROFILE_PRESETS[profile_name]
+
+    thinking_effort = str(merged["thinking_effort"])
+    if thinking_effort not in _THINKING_EFFORT_LEVELS:
+        levels = ", ".join(_THINKING_EFFORT_LEVELS)
+        raise ConfigError(
+            f"Unsupported thinking_effort '{thinking_effort}'. Supported levels: {levels}"
+        )
 
     bash_max_timeout_s = (
         merged["bash_max_timeout_s"]
@@ -776,6 +815,7 @@ def resolve_runtime_config(
         stream=bool(merged["stream"]),
         context_strategy=context_strategy,
         redact_env_keys=tuple(merged.get("redact_env_keys", ())),
+        thinking_effort=thinking_effort,
     )
 
 
@@ -996,6 +1036,10 @@ def create_runtime(
         provider_kwargs["base_url"] = config.base_url
     if config.vendor is not None:
         provider_kwargs["vendor"] = config.vendor
+    # Only pass non-default effort so third-party providers without the kwarg
+    # keep assembling unchanged; explicit effort on them fails fast below.
+    if config.thinking_effort != "off":
+        provider_kwargs["thinking_effort"] = config.thinking_effort
 
     stack = contextlib.ExitStack()
     try:

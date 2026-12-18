@@ -52,6 +52,21 @@ _IDLE_EXIT_CONFIRM_WINDOW_S = 2.0
 # is the primary information); other tools mirror the TUI's 60-char summary.
 _TOOL_CMD_SUMMARY_LIMIT = 120
 _TOOL_ARGS_SUMMARY_LIMIT = 60
+_EFFORT_LEVELS: tuple[str, ...] = ("off", "low", "medium", "high")
+
+
+def _current_effort(runtime: AgentRuntime | None, config: CLIConfig) -> str:
+    """Live thinking effort from the shared provider, falling back to config.
+
+    The fallback covers runtimes assembled without a provider (e.g. tests);
+    a live runtime is the single source of truth after /effort switches.
+    """
+    if runtime is not None:
+        try:
+            return runtime.thinking_effort
+        except RuntimeError:
+            pass
+    return config.thinking_effort
 
 
 def _eof_key_hint() -> str:
@@ -115,6 +130,12 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument("--vendor", default=None, help="Vendor tag for raw_extra isolation.")
+    parser.add_argument(
+        "--effort",
+        dest="thinking_effort",
+        default=None,
+        help="Thinking effort level: off, low, medium, high (default: off).",
+    )
     parser.add_argument(
         "--timeout", dest="timeout_s", type=float, default=None, help="HTTP timeout in seconds."
     )
@@ -202,6 +223,8 @@ def _extract_cli_overrides(ns: argparse.Namespace) -> dict[str, Any]:
         val = getattr(ns, key)
         if val is not None:
             overrides[key] = _require_cli_nonempty_str(val, f"--{key.replace('_', '-')}")
+    if ns.thinking_effort is not None:
+        overrides["thinking_effort"] = _require_cli_nonempty_str(ns.thinking_effort, "--effort")
 
     try:
         if ns.timeout_s is not None:
@@ -608,6 +631,7 @@ def _handle_slash_command(
             "  /clone [target_dir]        Clone current session into a new session dir\n"
             "  /fork [idx] [target_dir]   List safe fork points or fork at cut_index\n"
             "  /status                    Show session status and cumulative usage\n"
+            "  /effort [level]            Show or set thinking effort (off|low|medium|high)\n"
             "  /help                      Show this help\n"
             f"  /exit                      Exit lingagent (or {_eof_key_hint()}, "
             "or Ctrl+C twice within 2s)\n"
@@ -616,8 +640,9 @@ def _handle_slash_command(
         return False
     if cmd == "/status":
         win = f"/{config.context_window}" if config.context_window is not None else ""
+        head = f"profile={config.profile} | provider={config.provider} | model={config.model}"
         lines = [
-            f"profile={config.profile} | provider={config.provider} | model={config.model}",
+            f"{head} | effort={_current_effort(runtime, config)}",
             f"workdir={config.workdir}",
         ]
         if session_dir is not None:
@@ -629,6 +654,32 @@ def _handle_slash_command(
             f"{_format_usage_line(agent.total_usage)}"
         )
         out.write("\n".join(lines) + "\n")
+        out.flush()
+        return False
+    if cmd == "/effort":
+        if not arg:
+            out.write(
+                f"effort={_current_effort(runtime, config)} "
+                "(levels: off, low, medium, high; set with /effort <level>)\n"
+            )
+            out.flush()
+            return False
+        level = arg.lower()
+        if level not in _EFFORT_LEVELS:
+            err.write(f"[effort error] Unknown level '{arg}'. Use off, low, medium, or high.\n")
+            err.flush()
+            return False
+        if runtime is None:
+            err.write("[effort error] runtime is not available.\n")
+            err.flush()
+            return False
+        try:
+            runtime.set_thinking_effort(level)
+        except (RuntimeError, ValueError) as exc:
+            err.write(f"[effort error] {exc}\n")
+            err.flush()
+            return False
+        out.write(f"Thinking effort set to: {level}\n")
         out.flush()
         return False
     if cmd == "/compact":
@@ -856,7 +907,8 @@ def _run_repl(
     runtime: AgentRuntime | None = None,
 ) -> int:
     out.write(
-        f"lingagent ({config.profile} | {config.provider}:{config.model}) in {config.workdir}\n"
+        f"lingagent ({config.profile} | {config.provider}:{config.model} | "
+        f"effort={_current_effort(runtime, config)}) in {config.workdir}\n"
         f"Type /help for commands, {_eof_key_hint()} to exit.\n"
     )
     out.flush()

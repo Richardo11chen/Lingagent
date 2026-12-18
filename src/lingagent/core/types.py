@@ -12,6 +12,7 @@ from typing import Any, Literal, cast
 Role = Literal["system", "user", "assistant", "tool"]
 RunStatus = Literal["completed", "max_turns", "cancelled", "error"]
 StreamDeltaKind = Literal["text", "thinking", "tool_call_start", "tool_call_args"]
+ThinkingEffort = Literal["off", "low", "medium", "high"]
 MIN_TOOL_OUTPUT_MAX_CHARS: int = 1_000
 
 _VALID_ROLES: frozenset[str] = frozenset({"system", "user", "assistant", "tool"})

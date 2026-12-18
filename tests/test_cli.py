@@ -2949,3 +2949,116 @@ def test_repl_rewind_auto_checkpoint_modes_one_shot_and_corrupt_skip(tmp_path: P
     assert code2 == 0
     assert "[checkpoint warning] Skipped auto-checkpoint:" in err2.getvalue()
     assert "ok" in out2.getvalue()
+
+
+# --- thinking effort (issue #54) ---
+
+
+def test_effort_flag_forwarding_and_invalid_value_exit_code(tmp_path: Path) -> None:
+    home, workdir = _make_home_and_work(tmp_path)
+    cfg = load_config(
+        ["--workdir", str(workdir), "--model", "gpt-test", "--effort", "high"],
+        env={"OPENAI_API_KEY": "sk-test"},
+        home=home,
+        cwd=workdir,
+    )
+    assert cfg.thinking_effort == "high"
+
+    out, err = io.StringIO(), io.StringIO()
+    code = main(
+        ["--cli", "--workdir", str(workdir), "--model", "gpt-test", "--effort", "bogus"],
+        env={"OPENAI_API_KEY": "sk-test"},
+        home=home,
+        out=out,
+        err=err,
+        input_fn=lambda _: "/exit",
+        provider_registry=_mock_registry(
+            lambda req: _ok_response({"role": "assistant", "content": "ok"})
+        ),
+        shell_backend_factory=FakeShellBackend,
+    )
+    assert code == 2
+    assert "Unsupported thinking_effort 'bogus'" in err.getvalue()
+
+
+def test_effort_flag_reaches_request_body(tmp_path: Path) -> None:
+    home, workdir = _make_home_and_work(tmp_path)
+    seen: list[dict[str, Any]] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        seen.append(json.loads(req.content))
+        return _ok_response({"role": "assistant", "content": "done"})
+
+    out, err = io.StringIO(), io.StringIO()
+    code = main(
+        ["--cli", "--workdir", str(workdir), "--model", "gpt-test", "--effort", "high", "-p", "hi"],
+        env={"OPENAI_API_KEY": "sk-test"},
+        home=home,
+        out=out,
+        err=err,
+        provider_registry=_mock_registry(handler),
+        shell_backend_factory=FakeShellBackend,
+    )
+    assert code == 0
+    assert seen[0]["reasoning_effort"] == "high"
+
+
+def test_effort_repl_query_set_status_and_invalid_level(tmp_path: Path) -> None:
+    home, workdir = _make_home_and_work(tmp_path)
+    inputs = iter(
+        [
+            "/help",
+            "/effort",
+            "/effort high",
+            "/effort",
+            "/status",
+            "/effort bogus",
+            "/effort",
+            "/exit",
+        ]
+    )
+    out, err = io.StringIO(), io.StringIO()
+    code = main(
+        ["--cli", "--workdir", str(workdir), "--model", "gpt-test"],
+        env={"OPENAI_API_KEY": "sk-test"},
+        home=home,
+        out=out,
+        err=err,
+        input_fn=lambda _: next(inputs),
+        provider_registry=_mock_registry(
+            lambda req: _ok_response({"role": "assistant", "content": "ok"})
+        ),
+        shell_backend_factory=FakeShellBackend,
+    )
+    assert code == 0
+    text = out.getvalue()
+    assert "/effort [level]" in text
+    assert "effort=off)" in text  # banner
+    assert "effort=off (levels: off, low, medium, high" in text
+    assert "Thinking effort set to: high" in text
+    assert "| effort=high" in text  # /status reflects the live switch
+    assert text.count("effort=high (levels:") == 2  # query before & after invalid switch
+    assert "[effort error] Unknown level 'bogus'" in err.getvalue()
+
+
+def test_effort_set_without_runtime_reports_error(tmp_path: Path) -> None:
+    from lingagent.cli.main import _handle_slash_command
+
+    home, workdir = _make_home_and_work(tmp_path)
+    cfg = load_config(
+        ["--workdir", str(workdir), "--model", "gpt-test"],
+        env={"OPENAI_API_KEY": "sk-test"},
+        home=home,
+        cwd=workdir,
+    )
+    err = io.StringIO()
+    res = _handle_slash_command(
+        "/effort low",
+        agent=None,  # type: ignore[arg-type]
+        config=cfg,
+        out=io.StringIO(),
+        err=err,
+        runtime=None,
+    )
+    assert res is False
+    assert "[effort error] runtime is not available." in err.getvalue()
