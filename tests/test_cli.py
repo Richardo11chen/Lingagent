@@ -1909,6 +1909,7 @@ def test_enabled_tools_wiring_and_invalid_store_or_trace_dirs(
             context_strategy="batch_threshold",
             expose_transcript_path=False,
             default_bash_max_timeout_s=None,
+            enable_status_line=False,
         ),
     )
     monkeypatch.setattr(runtime_mod, "_SUPPORTED_PROFILES", frozenset(runtime_mod._PROFILE_PRESETS))
@@ -1963,6 +1964,7 @@ def test_enabled_tools_wiring_and_invalid_store_or_trace_dirs(
             context_strategy="batch_threshold",
             expose_transcript_path=False,
             default_bash_max_timeout_s=None,
+            enable_status_line=False,
         ),
     )
     monkeypatch.setattr(runtime_mod, "_SUPPORTED_PROFILES", frozenset(runtime_mod._PROFILE_PRESETS))
