@@ -952,3 +952,56 @@ def test_streaming_error_chunks_bad_json_empty_stream_and_transport_drop() -> No
     assert res_clean.message.content == "hi"
     assert res_clean.message.raw_extra == {}
     assert "raw_extra" not in res_clean.message.to_dict()
+
+
+# --- thinking effort (issue #54) ---
+
+
+def _capturing_provider(seen: list[dict[str, Any]], **kwargs: Any) -> OpenAIChatProvider:
+    def handler(req: httpx.Request) -> httpx.Response:
+        seen.append(json.loads(req.content))
+        return _ok_response({"role": "assistant", "content": "ok"})
+
+    return _provider(handler, **kwargs)
+
+
+@pytest.mark.parametrize("level", ["off", "low", "medium", "high"])
+def test_thinking_effort_request_body_mapping(level: str) -> None:
+    seen: list[dict[str, Any]] = []
+    provider = _capturing_provider(seen, thinking_effort=level)
+    assert provider.thinking_effort == level
+    _chat(provider)
+    if level == "off":
+        assert "reasoning_effort" not in seen[0]
+    else:
+        assert seen[0]["reasoning_effort"] == level
+
+
+def test_thinking_effort_default_off_keeps_body_minimal() -> None:
+    seen: list[dict[str, Any]] = []
+    provider = _capturing_provider(seen)
+    assert provider.thinking_effort == "off"
+    _chat(provider)
+    # Non-streaming, no tools: exactly the pre-effort wire shape.
+    assert set(seen[0]) == {"model", "messages"}
+
+
+def test_thinking_effort_constructor_rejects_invalid_level() -> None:
+    with pytest.raises(ValueError, match="thinking_effort"):
+        _capturing_provider([], thinking_effort="bogus")
+
+
+def test_set_thinking_effort_applies_to_next_request_only() -> None:
+    seen: list[dict[str, Any]] = []
+    provider = _capturing_provider(seen)
+    _chat(provider)
+    provider.set_thinking_effort("high")
+    _chat(provider)
+    assert "reasoning_effort" not in seen[0]
+    assert seen[1]["reasoning_effort"] == "high"
+    # Invalid switch raises and never mutates state.
+    with pytest.raises(ValueError, match="thinking_effort"):
+        provider.set_thinking_effort("bogus")
+    assert provider.thinking_effort == "high"
+    _chat(provider)
+    assert seen[2]["reasoning_effort"] == "high"

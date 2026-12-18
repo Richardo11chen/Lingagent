@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 import json
 from pathlib import Path
 import threading
@@ -17,7 +18,10 @@ from lingagent.core.types import (
     AgentEvent,
     CompactionResult,
     HookDecision,
+    LLMResponse,
+    Message,
     ShellRunResult,
+    StreamDelta,
     ToolResult,
 )
 from lingagent.providers import AnthropicProvider, OpenAIChatProvider, ProviderRegistry
@@ -902,3 +906,181 @@ def test_seam_create_runtime_anthropic_stream_batch_compaction_and_trace(tmp_pat
         assert isinstance(rt_default.agent._strategy, BatchThresholdStrategy)
         assert not rt_default.agent._provider._client.is_closed
     assert rt_default.agent._provider._client.is_closed
+
+
+# --- thinking effort (issue #54) ---
+
+
+def test_thinking_effort_public_type_export() -> None:
+    assert "ThinkingEffort" in lingagent.__all__
+    assert hasattr(lingagent, "ThinkingEffort")
+
+
+class _BareProvider:
+    """Third-party provider without the thinking-effort surface."""
+
+    name = "bare"
+
+    def chat(
+        self,
+        system: str,
+        messages: list[Message],
+        tools: list[dict[str, Any]],
+        *,
+        cancel: threading.Event | None = None,
+        on_wire_request: Callable[[dict[str, Any], str], None] | None = None,
+        on_delta: Callable[[StreamDelta], None] | None = None,
+    ) -> LLMResponse:
+        raise AssertionError("no requests expected in this test")
+
+
+def test_thinking_effort_config_chain_priority_and_validation(tmp_path: Path) -> None:
+    home, workdir = _make_home_work(tmp_path)
+
+    cfg_default = resolve_runtime_config(
+        workdir=workdir, env={}, home=home, cwd=workdir, overrides={"model": "gpt-test"}
+    )
+    assert cfg_default.thinking_effort == "off"
+
+    toml_path = workdir / "lingagent.toml"
+    toml_path.write_text('model = "gpt-test"\nthinking_effort = "high"\n', encoding="utf-8")
+    cfg_toml = resolve_runtime_config(workdir=workdir, env={}, home=home, cwd=workdir)
+    assert cfg_toml.thinking_effort == "high"
+
+    cfg_env = resolve_runtime_config(
+        workdir=workdir,
+        env={"LINGAGENT_THINKING_EFFORT": "low"},
+        home=home,
+        cwd=workdir,
+    )
+    assert cfg_env.thinking_effort == "low"
+
+    cfg_override = resolve_runtime_config(
+        workdir=workdir,
+        env={"LINGAGENT_THINKING_EFFORT": "low"},
+        home=home,
+        cwd=workdir,
+        overrides={"thinking_effort": "medium"},
+    )
+    assert cfg_override.thinking_effort == "medium"
+
+    # Blank env values are ignored; the TOML layer stays in effect.
+    cfg_blank = resolve_runtime_config(
+        workdir=workdir,
+        env={"LINGAGENT_THINKING_EFFORT": "   "},
+        home=home,
+        cwd=workdir,
+    )
+    assert cfg_blank.thinking_effort == "high"
+
+    with pytest.raises(ConfigError, match="Unsupported thinking_effort 'bogus'"):
+        resolve_runtime_config(
+            workdir=workdir,
+            env={},
+            home=home,
+            cwd=workdir,
+            overrides={"thinking_effort": "bogus"},
+        )
+
+    toml_path.write_text('model = "gpt-test"\nthinking_effort = "bogus"\n', encoding="utf-8")
+    with pytest.raises(ConfigError, match="Unsupported thinking_effort"):
+        resolve_runtime_config(workdir=workdir, env={}, home=home, cwd=workdir)
+
+    toml_path.write_text('model = "gpt-test"\nthinking_effort = 3\n', encoding="utf-8")
+    with pytest.raises(ConfigError, match="'thinking_effort' must be a non-empty string"):
+        resolve_runtime_config(workdir=workdir, env={}, home=home, cwd=workdir)
+
+
+def test_create_runtime_passes_thinking_effort_only_when_non_default(tmp_path: Path) -> None:
+    home, workdir = _make_home_work(tmp_path)
+    captured: list[dict[str, Any]] = []
+    registry = ProviderRegistry()
+
+    def factory(**kwargs: Any) -> OpenAIChatProvider:
+        captured.append(dict(kwargs))
+        return OpenAIChatProvider(**kwargs)
+
+    registry.register("openai", factory)
+    for effort, should_pass in (("off", False), ("high", True)):
+        cfg = resolve_runtime_config(
+            workdir=workdir,
+            env={},
+            home=home,
+            cwd=workdir,
+            overrides={"model": "gpt-test", "thinking_effort": effort},
+        )
+        runtime = create_runtime(
+            cfg,
+            env={"OPENAI_API_KEY": "sk-test"},
+            home=home,
+            shell_backend_factory=lambda: _FakeShellBackend(),
+            provider_registry=registry,
+        )
+        try:
+            assert ("thinking_effort" in captured[-1]) is should_pass
+            assert runtime.thinking_effort == effort
+            if should_pass:
+                assert captured[-1]["thinking_effort"] == "high"
+        finally:
+            runtime.close()
+
+
+def test_runtime_thinking_effort_delegation_and_provider_guard(tmp_path: Path) -> None:
+    home, workdir = _make_home_work(tmp_path)
+    cfg = resolve_runtime_config(
+        workdir=workdir,
+        env={},
+        home=home,
+        cwd=workdir,
+        overrides={"model": "gpt-test", "thinking_effort": "high"},
+    )
+    runtime = create_runtime(
+        cfg,
+        env={"OPENAI_API_KEY": "sk-test"},
+        home=home,
+        shell_backend_factory=lambda: _FakeShellBackend(),
+    )
+    try:
+        assert runtime.thinking_effort == "high"
+        runtime.set_thinking_effort("low")
+        assert runtime.thinking_effort == "low"
+        with pytest.raises(ValueError, match="thinking_effort"):
+            runtime.set_thinking_effort("bogus")
+        assert runtime.thinking_effort == "low"
+        # Provider-less runtime fails loudly on both read and switch.
+        provider = runtime._provider
+        runtime._provider = None
+        with pytest.raises(RuntimeError):
+            runtime.set_thinking_effort("low")
+        with pytest.raises(RuntimeError):
+            _ = runtime.thinking_effort
+        runtime._provider = provider
+    finally:
+        runtime.close()
+
+
+def test_runtime_thinking_effort_unsupported_third_party_provider(tmp_path: Path) -> None:
+    home, workdir = _make_home_work(tmp_path)
+    registry = ProviderRegistry()
+    registry.register("bare", lambda **kwargs: _BareProvider())
+    cfg = resolve_runtime_config(
+        workdir=workdir,
+        env={},
+        home=home,
+        cwd=workdir,
+        overrides={"model": "m", "provider": "bare"},
+    )
+    runtime = create_runtime(
+        cfg,
+        env={"OPENAI_API_KEY": "sk-test"},
+        home=home,
+        shell_backend_factory=lambda: _FakeShellBackend(),
+        provider_registry=registry,
+    )
+    try:
+        # Default off assembles without the kwarg; reads report off.
+        assert runtime.thinking_effort == "off"
+        with pytest.raises(RuntimeError, match="does not support thinking effort"):
+            runtime.set_thinking_effort("low")
+    finally:
+        runtime.close()

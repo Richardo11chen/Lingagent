@@ -1273,3 +1273,101 @@ def test_empty_system_omitted_from_body() -> None:
     provider.chat("", [Message(role="user", content="hi")], [])
     body = json.loads(seen[0].content)
     assert "system" not in body
+
+
+# --- thinking effort (issue #54) ---
+
+
+def _capturing_provider(seen: list[dict[str, Any]], **kwargs: Any) -> AnthropicProvider:
+    def handler(req: httpx.Request) -> httpx.Response:
+        seen.append(json.loads(req.content))
+        return _text_response("ok")
+
+    return _provider(handler, **kwargs)
+
+
+@pytest.mark.parametrize(
+    ("level", "budget", "expected_max_tokens"),
+    [
+        ("off", None, 8192),
+        ("low", 4096, 8192),
+        ("medium", 10240, 14336),
+        ("high", 24576, 28672),
+    ],
+)
+def test_thinking_effort_budget_and_max_tokens(
+    level: str, budget: int | None, expected_max_tokens: int
+) -> None:
+    seen: list[dict[str, Any]] = []
+    provider = _capturing_provider(seen, thinking_effort=level)
+    assert provider.thinking_effort == level
+    _chat(provider)
+    assert seen[0]["max_tokens"] == expected_max_tokens
+    if budget is None:
+        assert "thinking" not in seen[0]
+    else:
+        assert seen[0]["thinking"] == {"type": "enabled", "budget_tokens": budget}
+
+
+def test_thinking_effort_bumps_small_max_tokens_but_off_keeps_it() -> None:
+    seen: list[dict[str, Any]] = []
+    provider = _capturing_provider(seen, thinking_effort="low", max_tokens=2000)
+    _chat(provider)
+    assert seen[0]["max_tokens"] == 8192  # max(2000, 4096 + 4096)
+
+    seen_off: list[dict[str, Any]] = []
+    provider_off = _capturing_provider(seen_off, max_tokens=2000)
+    _chat(provider_off)
+    assert seen_off[0]["max_tokens"] == 2000
+    assert "thinking" not in seen_off[0]
+
+
+def test_thinking_effort_constructor_rejects_invalid_level() -> None:
+    with pytest.raises(ValueError, match="thinking_effort"):
+        _capturing_provider([], thinking_effort="bogus")
+
+
+def test_set_thinking_effort_applies_to_next_request_only() -> None:
+    seen: list[dict[str, Any]] = []
+    provider = _capturing_provider(seen)
+    _chat(provider)
+    provider.set_thinking_effort("medium")
+    _chat(provider)
+    assert "thinking" not in seen[0]
+    assert seen[1]["thinking"] == {"type": "enabled", "budget_tokens": 10240}
+    with pytest.raises(ValueError, match="thinking_effort"):
+        provider.set_thinking_effort("bogus")
+    assert provider.thinking_effort == "medium"
+
+
+def test_thinking_enabled_multi_turn_round_trip_with_tool_calls() -> None:
+    thinking = {"type": "thinking", "thinking": "plan", "signature": "sig"}
+    tool_block = {"type": "tool_use", "id": "t1", "name": "bash", "input": {"command": "ls"}}
+    seen: list[dict[str, Any]] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        seen.append(json.loads(req.content))
+        return _ok_response([thinking, tool_block])
+
+    provider = _provider(handler, thinking_effort="low")
+    parsed = _chat(provider)
+    assert parsed.message.raw_extra["_vendor"] == "anthropic"
+    assert parsed.message.tool_calls is not None
+
+    follow_up = Message(
+        role="assistant",
+        content=parsed.message.content,
+        tool_calls=parsed.message.tool_calls,
+        raw_extra=parsed.message.raw_extra,
+    )
+    messages = [
+        Message(role="user", content="go"),
+        follow_up,
+        Message(role="user", content="next"),
+    ]
+    _chat(provider, messages)
+    body = seen[1]
+    assert body["thinking"] == {"type": "enabled", "budget_tokens": 4096}
+    # Thinking blocks survive the round trip ahead of tool_use, signature intact.
+    assert body["messages"][1]["content"][0] == thinking
+    assert body["messages"][1]["content"][-1]["type"] == "tool_use"

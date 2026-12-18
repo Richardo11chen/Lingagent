@@ -305,6 +305,7 @@ class TraceSink(Protocol):
 
 - **5 种异常翻译**：`OpenAIChatProvider` 负责把所有 HTTP 状态码与厂商错误体翻译为 `RateLimitError` / `ContextOverflowError` / `AuthError` / `InvalidTranscriptError` / `ProviderRequestError`，`core/agent.py` 绝不碰原始 HTTP 错误码。
 - **`raw_extra` 的 `_vendor` 隔离铁律**：序列化 HTTP 请求时，每个 Provider **仅解包与自己 `_vendor` 匹配的 `raw_extra` 字段**（如 DeepSeek 的 `reasoning_content`），不认识的字段发包时自动忽略但磁盘原样保留，避免跨厂商切换模型报 400。
+- **思考强度档位（issue #54）**：`OpenAIChatProvider` / `AnthropicProvider` 接受构造参数 `thinking_effort: str = "off"`，暴露 `set_thinking_effort()` setter（下一次请求生效，非法值 `ValueError` 且不变更状态）与只读 `thinking_effort` 属性；`Provider.chat` 协议与 `core/agent.py` 零改动。off 不发送任何思考参数（请求体与旧版逐字节一致）；OpenAI 映射 `reasoning_effort`，Anthropic 映射 `thinking.budget_tokens`（low/medium/high = 4096/10240/24576）并在 provider 内部抬 `max_tokens` 保证高于 budget。配置键 `thinking_effort`（TOML / `LINGAGENT_THINKING_EFFORT` / `--effort`，默认 off），装配仅在非 off 时透传该 kwarg（第三方 provider 不受影响）；`AgentRuntime` 暴露同名只读属性与委托 setter，CLI `/effort` 查询或显式设定档位。
 - **无环字节级追踪回调**：拼好真实 HTTP JSON 后调用 `on_wire_request(body, "messages")`，`providers/` 完全不导入 `trace/`。
 - **同步 `httpx.Client.post()` 与 `CancelToken` 诚实边界**：Stage 2～3 采用同步 `httpx.Client.post()`，`CancelToken` 负责立即中断重试等待（`cancel.wait(backoff_s)`）与正在执行的 `bash` 进程树；等待远端回包的同步 HTTP 调用暂不毫秒级打断（留待 Stage 4 切流式时自然解决）。
 
@@ -316,7 +317,7 @@ class TraceSink(Protocol):
   - 单 ReAct 循环：单点 `dict <-> Message` 转换 → 调 `provider.chat()`（含指数退避重试，仅捕获 5 种统一异常）→ token 统计与 `status_line` → 经 `tools.dispatch()` 逐个执行工具调用 → 全程发射 `on_event(event)`；
   - **`status_line`（freehand-only，服务模型资源自检）**：开关由装配层 `_ProfilePreset.enable_status_line` 驱动（freehand=True、assisted=False、btw=False；`Profile` 默认值 True 不改，保持公共签名向后兼容）。字段：`turn=<本次 run 内 ReAct 步数>/<max_turns>`（每条 prompt 从 1 起、随工具往返递增，**不是会话累计轮数**）、`tokens=<last_prompt>/<window>`（活跃上下文，无 window 时仅报 last_prompt）、`cum=<in>/<out>/<cached>`（`_total_usage` 会话累计 token，含压缩开销，全零时省略）、`elapsed=<run 级耗时>s`（`time.monotonic` 测量）；**不含 cost 字段**（维持 issue #31 裁决）。wire-only：仅临时附加在请求视图末条 `user`/`tool` 克隆消息末尾，绝不拼入 `system`、不落盘；
   - 暴露 `agent.compact(focus: str | None = None)` 公共方法供 CLI / 未来 UI 触发手动压缩。
-- **`cli/main.py`**：唯一的 Composition Root，读取命令行与配置、按 `--profile` 组装具体插件注入 `AgentLoop`、打印人类可读事件流并支持 `/compact [focus]`。
+- **`cli/main.py`**：唯一的 Composition Root，读取命令行与配置、按 `--profile` 组装具体插件注入 `AgentLoop`、打印人类可读事件流并支持 `/compact [focus]` 与 `/effort [level]`（思考强度查询/显式设定，横幅与 `/status` 显示当前档位）。
 
 ### Stage 2 验收测试清单
 

@@ -46,6 +46,17 @@ _TRANSCRIPT_RE = re.compile(
     re.IGNORECASE,
 )
 _VALID_ROLES: frozenset[str] = frozenset({"system", "user", "assistant", "tool"})
+_THINKING_EFFORT_LEVELS: frozenset[str] = frozenset({"off", "low", "medium", "high"})
+
+
+def _validate_thinking_effort(effort: str) -> str:
+    """Validate a neutral thinking effort level; shared by both built-in providers."""
+    if effort not in _THINKING_EFFORT_LEVELS:
+        allowed = ", ".join(sorted(_THINKING_EFFORT_LEVELS))
+        raise ValueError(f"thinking_effort must be one of {{{allowed}}}, got {effort!r}")
+    return effort
+
+
 _IGNORED_DELTA_KEYS: frozenset[str] = frozenset(
     {
         "role",
@@ -86,6 +97,7 @@ class OpenAIChatProvider:
         vendor: str | None = None,
         timeout_s: float = 120.0,
         stream: bool = False,
+        thinking_effort: str = "off",
         transport: httpx.BaseTransport | None = None,
     ) -> None:
         if not api_key:
@@ -103,6 +115,7 @@ class OpenAIChatProvider:
         self._vendor = vendor if vendor is not None else name
         self._model = model
         self._stream = stream
+        self._thinking_effort = _validate_thinking_effort(thinking_effort)
         self._client = httpx.Client(base_url=base_url, timeout=timeout, transport=transport)
         self._api_key = api_key
 
@@ -110,6 +123,22 @@ class OpenAIChatProvider:
     def stream(self) -> bool:
         """Whether this provider executes requests via SSE streaming."""
         return self._stream
+
+    @property
+    def thinking_effort(self) -> str:
+        """Current thinking effort level; 'off' sends no reasoning parameter."""
+        return self._thinking_effort
+
+    def set_thinking_effort(self, effort: str) -> None:
+        """Switch thinking effort; takes effect on the next chat() request.
+
+        Thread contract: a plain attribute assignment (atomic under the GIL),
+        so a UI thread may call this while a worker thread is inside chat();
+        the in-flight request keeps its original body. Invalid levels raise
+        ValueError without changing the current state.
+        """
+        validated = _validate_thinking_effort(effort)
+        self._thinking_effort = validated
 
     def close(self) -> None:
         """Release the underlying HTTP connection pool."""
@@ -140,6 +169,10 @@ class OpenAIChatProvider:
         }
         if tools:
             body["tools"] = tools
+        # off keeps the wire body byte-identical to pre-effort behavior; unsupported
+        # models surface the vendor 400 through the normal ProviderError chain.
+        if self._thinking_effort != "off":
+            body["reasoning_effort"] = self._thinking_effort
         if self._stream:
             body["stream"] = True
             body["stream_options"] = {"include_usage": True}
