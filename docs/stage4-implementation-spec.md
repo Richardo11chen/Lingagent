@@ -266,14 +266,17 @@ Wave 1 聚焦“薄组装工厂 + 流式输出与毫秒级取消 + `ContextStrat
    - 将 `resolve_session_target()` 与 `summarize_fork_boundary()` 从 `cli/main.py` 下沉至 `src/lingagent/runtime.py`，导出在 `lingagent.runtime.__all__`，**不进入**顶层 `lingagent.__all__`（保持顶层门面仅面向 SDK）。`resolve_session_target()` 依赖时间戳目录名生成逻辑，因此 `_new_session_dir()` 作为私有 helper 一并搬入 `runtime.py`（不进 `__all__`，对外仍只导出前述两个函数）。
 
 3. **依赖与 CI 配置**：
-   - `pyproject.toml` 保持 `dependencies = ["httpx>=0.28"]` 不变，新增：
+   - `pyproject.toml` 保持 `dependencies = ["httpx>=0.28"]` 不变，新增可选 extra，并让 dev 组经自引用带入（textual 约束单一来源）：
 
      ```toml
      [project.optional-dependencies]
      tui = ["textual>=8.0,<9.0"]
+
+     [dependency-groups]
+     dev = ["pytest>=8.0", "pyright>=1.1", "ruff>=0.8", "rumdl>=0.4", "lingagent[tui]"]
      ```
 
-   - `.github/workflows/ci.yml` 更新为 `uv sync --frozen --extra tui --python ${{ matrix.python-version }}`，保障 `pyright` 与 `tests/test_tui.py` 在 Windows / Linux CI 全量通过；无头异步测试直接用标准库 `asyncio.run(...)` 驱动 `app.run_test()`，**不新增 `pytest-asyncio` 依赖**。
+   - `.github/workflows/ci.yml` 用 `uv sync --frozen --python ${{ matrix.python-version }}`（dev 组经 `lingagent[tui]` 带入 textual，无需 `--extra`），保障 `pyright` 与 `tests/test_tui.py` 在 Windows / Linux CI 全量通过；无头异步测试直接用标准库 `asyncio.run(...)` 驱动 `app.run_test()`，**不新增 `pytest-asyncio` 依赖**。（0.3.0 曾 CLI-only 发布把 textual 仅留 dev 组并 hatch exclude `tui/`；TUI 恢复后 `tui/` 重新入 wheel、textual 移回 `[tui]` extra。）
 
 4. **“零 `textual` 冷启动”双护栏**：
    - `tests/test_architecture_boundaries.py` 新增两项 AST 规则：① 除 `src/lingagent/tui/` 内部实现模块（**明确排除 `src/lingagent/tui/__init__.py` 顶层**）外，全仓禁止出现 `textual` 导入；② `src/lingagent/tui/` 严禁导入 `lingagent.cli`。
@@ -354,8 +357,8 @@ Wave 1 聚焦“薄组装工厂 + 流式输出与毫秒级取消 + `ContextStrat
 
 - [x] **PR 1 — 依赖、路由与防回归**：`pyproject.toml` 核心依赖仍仅 `httpx>=0.28`；AST 边界覆盖 `tui/` 零导入 `cli/` 与仓内零越界导入 `textual`；干净子进程阻断 `textual` 后 `import lingagent`、`--cli`、`-p` 正常且默认启动返回 `2`；非 TTY 守卫在 `create_runtime()` 之前拦截（零空会话/轨迹目录残留）；`importlib.resources.files("lingagent.tui").joinpath("app.tcss").is_file()` 通过；`CLIConfig` 透传 `redact_env_keys` 回归测试（PR #50 已合入）与全部存量 `tests/test_cli.py`（补 `--cli`）全绿。
 - [x] **PR 1 — 无头核心流式与状态机**：`asyncio.run(app.run_test(size=(120, 40)))` + `OpenAIChatProvider(stream=True, transport=MockTransport)` 测通流式 Markdown（含节流防重入）、Thinking 折叠块、`ToolCard`（含跨轮同 `tool_call_id` 不覆写历史卡）、多轮不吞字不重复、`compaction_superseded` 与状态条快照同步、`_main_busy` 互斥拒绝并发提交、`Esc` 中断、`Ctrl+C` 选区复制 vs 无选区中断/双按退出、`--resume` 配对回放与超长裁剪及坏盘放行、基础命令与退出时安全等待 worker 后关闭 `Provider`。
-- [ ] **PR 2 — 并发 `/btw` 与交互面板**：无头测试测通主任务运行中并发打开 `/btw` 抽屉完成多轮问答、独立 `Esc` 取消不干扰主任务、关闭后主会话零污染与坏盘拒入；交互式 `/rewind`（`both`/`chat`/`code` + 一次性不可回退 + 运行中拦截）与 `/fork` 模态框；`/` 命令补全；`80x24` 窄屏渲染不崩溃；`ARCHITECTURE.md` / `README.md` / `docs/stage4-implementation-spec.md` 同步完成。
-- [ ] **全量门禁**：`uv run rumdl check .`、`uv run ruff format --check .`、`uv run ruff check .`、`uv run pyright`、`uv run pytest -v`，全部新增/修改文件保持 UTF-8（无 BOM）+ 纯 LF + 末尾换行。
+- [x] **PR 2 — 并发 `/btw` 与交互面板**：无头测试测通主任务运行中并发打开 `/btw` 抽屉完成多轮问答、独立 `Esc` 取消不干扰主任务、关闭后主会话零污染与坏盘拒入；交互式 `/rewind`（`both`/`chat`/`code` + 一次性不可回退 + 运行中拦截）与 `/fork` 模态框；`/` 命令补全；`80x24` 窄屏渲染不崩溃；`ARCHITECTURE.md` / `README.md` / `docs/stage4-implementation-spec.md` 同步完成。
+- [x] **全量门禁**：`uv run rumdl check .`、`uv run ruff format --check .`、`uv run ruff check .`、`uv run pyright`、`uv run pytest -v`，全部新增/修改文件保持 UTF-8（无 BOM）+ 纯 LF + 末尾换行。
 
 ---
 

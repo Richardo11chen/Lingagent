@@ -9,8 +9,8 @@ Minimal, cross-platform Python 3.12+ Agent Harness with a stable core and orthog
 面向 Python 3.12+、原生兼容 Windows / Linux 的轻量级 Agent Harness：LLM 决策、harness 派发工具，
 带权限门禁、思考强度档位、会话回退与完整调用追踪。唯一运行依赖 `httpx>=0.28`。
 
-> **0.3.0 为 CLI-only 正式版**：发布产物只含命令行界面；实验性 TUI 仍在开发中，
-> 不随 wheel 分发（见下文「TUI 状态」）。
+> **TUI 为可选功能**：0.3.0 曾以 CLI-only 发布；Textual TUI 现已恢复为可选 `[tui]` extra，
+> 随后续版本分发（`pip install lingagent[tui]`，见下文「TUI 状态」）。核心运行依赖仍仅 `httpx`。
 
 ## 安装
 
@@ -23,6 +23,10 @@ uv tool install lingagent
 # 等价方式
 pip install lingagent
 pipx install lingagent
+
+# 附带可选 Textual TUI（额外安装 textual）
+pip install "lingagent[tui]"
+uv tool install "lingagent[tui]"
 
 # 升级
 uv tool upgrade lingagent
@@ -160,9 +164,11 @@ harness 把它们原样落盘并打上 `vendor` 标签，发包时只解包同�
 
 ## TUI 状态
 
-实验性 Textual TUI 在仓库源码中持续开发（`src/lingagent/tui/`），**不含在 0.3.0 发布产物内**。
-源码检出后可体验：`uv sync && uv run lingagent --tui`（`--tui` 与 `--cli` 互斥；
-发布版中 `--tui` 会干净报错退出）。TUI 正式版将随后续版本恢复 `[tui]` extra。
+实验性 Textual TUI（`src/lingagent/tui/`）以可选 `[tui]` extra 提供：`pip install "lingagent[tui]"`
+（或 `uv tool install "lingagent[tui]"`）会额外安装 textual，随后 `lingagent --tui` 启动
+（`--tui` 与 `--cli` 互斥）。不带 `[tui]` 的基础安装不含 textual：`import lingagent` 与 CLI 照常工作，
+`--tui` 在 `create_runtime` 之前干净退出 2 并提示安装 `[tui]`，不留 session/trace 残留。
+源码检出亦可 `uv sync && uv run lingagent --tui`（dev 组经 `lingagent[tui]` 带入 textual）。
 
 ## Roadmap & Status
 
@@ -170,14 +176,14 @@ harness 把它们原样落盘并打上 `vendor` 标签，发包时只解包同�
 - **Stage 2**（`providers/openai_chat.py`、`core/agent.py`、`cli/main.py`）：已完成
 - **Stage 3**（`context/`、`trace/`、assisted / freehand 双档 CLI）：已完成
 - **Stage 4**：CLI 侧已完成（SSE 流式、`/rewind`、`/btw`、思考强度、权限门禁，随 0.3.0 发布）；
-  TUI / web / 多模态进行中
+  TUI 以可选 `[tui]` extra 提供（`/btw` 抽屉、rewind/fork 模态、命令补全）；web / 多模态规划中
 
 ## Development
 
 需要 Python 3.12+ 与 [uv](https://docs.astral.sh/uv/)：
 
 ```bash
-uv sync                     # dev 组含 textual，可运行 --tui 与 TUI 测试
+uv sync                     # dev 组经 lingagent[tui] 带入 textual，可运行 --tui 与 TUI 测试
 uv run rumdl check .
 uv run ruff format --check .
 uv run ruff check .

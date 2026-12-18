@@ -19,7 +19,8 @@
 ```mermaid
 flowchart TB
     subgraph Entry["接入层 / Composition Root [Stage 2 · Stage 4]"]
-        CLI["cli/main.py [S2] · 未来平级 tui/ web/ [S4]"]
+        CLI["cli/main.py [S2] · 纯文本 REPL"]
+        TUI["tui/ [S4] · Textual TUI（可选 [tui] extra）· web/ 规划中"]
     end
 
     subgraph Core["稳定内核层 core/ (零具体实现依赖)"]
@@ -36,7 +37,7 @@ flowchart TB
         Trace["trace/ [S3] · calltrace / summary"]
     end
 
-    CLI --> Agent & Tools & Providers & Context & Trace
+    CLI & TUI --> Agent & Tools & Providers & Context & Trace
     Agent --> Proto & Types
     Proto --> Types
     Tools & Context --> Proto & Types & IO
@@ -80,8 +81,15 @@ lingagent/
 │   │   ├── freehand.md             # [S3] 前沿模型 ~200 词提示词
 │   │   └── btw.md                  # [S4] /btw 只读旁路提示词
 │   ├── runtime.py                  # [S4] 零 I/O 薄组装工厂（配置加载 + RuntimeConfig + create_runtime）
-│   └── cli/
-│       └── main.py                 # [S2] Composition Root（组装注入 + CLI 入口）
+│   ├── cli/
+│   │   └── main.py                 # [S2] Composition Root（组装注入 + CLI 入口）
+│   └── tui/                        # 【接入层 · 可选 [tui] extra】Textual TUI（全仓懒导入 textual）
+│       ├── __init__.py             # [S4] run_tui 惰性入口（textual 缺席时包仍可导入）
+│       ├── app.py                  # [S4] LingAgentTUIApp（布局 / thread worker / 键路由 / 斜杠命令）
+│       ├── panels.py               # [S4] BtwDrawer / RewindModal / ForkModal / SlashCompleter
+│       ├── widgets.py              # [S4] HeaderBar / FooterStatus / Composer / TranscriptView 等
+│       ├── messages.py             # [S4] 自定义消息（Submitted / Btw* 携带 open-cycle 代际）
+│       └── app.tcss                # [S4] Textual CSS 样式
 └── tests/                          # [S1~S4] 全离线单元测试（零 API 费用）
 ```
 
@@ -105,12 +113,16 @@ dependencies = [
     "httpx>=0.28",                  # 核心唯一运行依赖（Stage 2 起用，含 MockTransport）
 ]
 
-[dependency-groups]
-dev = ["pytest>=8.0", "pyright>=1.1", "ruff>=0.8", "rumdl>=0.4", "textual>=8.0,<9.0"]
+[project.optional-dependencies]
+tui = ["textual>=8.0,<9.0"]         # 可选 TUI：pip install lingagent[tui]；核心仍仅 httpx
 
-# 0.3.0 为 CLI-only 发布：wheel 经 hatch exclude 剔除 src/lingagent/tui，
-# 不设 [tui] extra；TUI 源码保留在仓库（开发中），textual 仅在 dev 组，
-# 供源码检出运行 --tui 与 tests/test_tui.py。[tui] extra 随 TUI 正式版恢复。
+[dependency-groups]
+dev = ["pytest>=8.0", "pyright>=1.1", "ruff>=0.8", "rumdl>=0.4", "lingagent[tui]"]
+
+# TUI 源码随 wheel 分发（tui/ 不再 exclude）；textual 约束单一来源于 [tui] extra，
+# dev 组经 lingagent[tui] 自引用带入，uv sync --frozen 即装 textual 供 --tui 与
+# tests/test_tui.py。base 安装（无 [tui]）缺 textual 时 import lingagent / CLI 正常，
+# --tui 在 create_runtime 之前 exit 2 并提示 pip install lingagent[tui]。
 # 下列可选运行时依赖按需再加回：
 # [project.optional-dependencies]
 # vertex = ["google-auth>=2,<3"]
@@ -319,7 +331,7 @@ class TraceSink(Protocol):
   - 单 ReAct 循环：单点 `dict <-> Message` 转换 → 调 `provider.chat()`（含指数退避重试，仅捕获 5 种统一异常）→ token 统计与 `status_line` → 经 `tools.dispatch()` 逐个执行工具调用 → 全程发射 `on_event(event)`；
   - **`status_line`（freehand-only，服务模型资源自检）**：开关由装配层 `_ProfilePreset.enable_status_line` 驱动（freehand=True、assisted=False、btw=False；`Profile` 默认值 True 不改，保持公共签名向后兼容）。字段：`turn=<本次 run 内 ReAct 步数>/<max_turns>`（每条 prompt 从 1 起、随工具往返递增，**不是会话累计轮数**）、`tokens=<last_prompt>/<window>`（活跃上下文，无 window 时仅报 last_prompt）、`cum=<in>/<out>/<cached>`（`_total_usage` 会话累计 token，含压缩开销，全零时省略）、`elapsed=<run 级耗时>s`（`time.monotonic` 测量）；**不含 cost 字段**（维持 issue #31 裁决）。wire-only：仅临时附加在请求视图末条 `user`/`tool` 克隆消息末尾，绝不拼入 `system`、不落盘；
   - 暴露 `agent.compact(focus: str | None = None)` 公共方法供 CLI / 未来 UI 触发手动压缩。
-- **`cli/main.py`**：唯一的 Composition Root，读取命令行与配置、按 `--profile` 组装具体插件注入 `AgentLoop`、打印人类可读事件流并支持 `/compact [focus]`、`/effort [level]`（思考强度查询/显式设定）与 `/mode [mode]`（权限模式查询/显式设定），横幅与 `/status` 显示当前思考强度与权限模式。默认入口为纯文本 REPL（`--cli` 保留为兼容旗标，与 `--tui` 互斥）；`--tui` 显式启动实验性 TUI，仅源码检出可用（0.3.0 CLI-only wheel 不含 `tui/`），缺 textual 或非 TTY 时在 `create_runtime` 之前 exit 2 并留零 session/trace 残留。
+- **`cli/main.py`**：唯一的 Composition Root，读取命令行与配置、按 `--profile` 组装具体插件注入 `AgentLoop`、打印人类可读事件流并支持 `/compact [focus]`、`/effort [level]`（思考强度查询/显式设定）与 `/mode [mode]`（权限模式查询/显式设定），横幅与 `/status` 显示当前思考强度与权限模式。默认入口为纯文本 REPL（`--cli` 保留为兼容旗标，与 `--tui` 互斥）；`--tui` 显式启动实验性 TUI（需可选依赖 `textual`，`pip install lingagent[tui]`），缺 textual 或非 TTY 时在 `create_runtime` 之前 exit 2（缺 textual 提示安装 `[tui]`）并留零 session/trace 残留。
 
 ### Stage 2 验收测试清单
 
