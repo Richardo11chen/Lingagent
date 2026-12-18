@@ -592,7 +592,9 @@ def test_rewind_listing_and_chat_rewind(tmp_path: Path) -> None:
                 await pilot.pause()
                 texts = _system_texts(view)
                 assert any(f"Rewound to {cp_id} (chat=yes, code=no" in t for t in texts)
-                assert any("Undo with: /rewind" in t and "--chat" in t for t in texts)
+                # One-shot runtime (#55): pre_rewind_checkpoint is always None, so
+                # the TUI prints no undo line even though its source is unchanged.
+                assert not any("Undo with" in t for t in texts)
                 # Chat reverted to the pre-run snapshot: the seeded turn is gone.
                 assert not any("before rewind" in t for t in texts)
                 # Footer refreshed from the agent snapshot after rewind.

@@ -451,9 +451,13 @@ def test_seam_runtime_rewind_modes_undo_split_brain_guard_and_corrupt_rescue(
         monkeypatch.undo()
 
         # Real rewind (mode="both") resets code, chat, file states, and last_prompt_tokens.
+        records_before = rt.list_checkpoints()
         rw = rt.rewind(cp1.id, mode="both")
         assert rw.code_reverted and rw.chat_reverted
-        assert rw.pre_rewind_checkpoint is not None
+        # One-shot: the deprecated undo field is always None (issue #55), and no
+        # new addressable checkpoint is created.
+        assert rw.pre_rewind_checkpoint is None
+        assert rt.list_checkpoints() == records_before
         assert code_file.read_text(encoding="utf-8") == "VERSION = 1\n"
         assert [m["content"] for m in rt.agent.store.load()] == ["Check initial", "Ack v1"]
         assert rt._tool_ctx.file_state_status(code_file) == "unseen"
@@ -469,11 +473,13 @@ def test_seam_runtime_rewind_modes_undo_split_brain_guard_and_corrupt_rescue(
         )
         assert blocked.is_error and "read_file" in blocked.content
 
-        # Undo rewind back to pre-rewind checkpoint!
-        undo_res = rt.rewind(rw.pre_rewind_checkpoint.id, mode="both")
-        assert undo_res.code_reverted and undo_res.chat_reverted
-        assert code_file.read_text(encoding="utf-8") == "VERSION = 2\n"
-        assert rt.agent.store.load()[-1]["content"] == "Updated to v2"
+        # One-shot: the rewind itself cannot be undone. No pre-rewind checkpoint
+        # was registered, so targeting a future/unknown id fails and state stays
+        # reverted (issue #55).
+        with pytest.raises(ValueError, match="Unknown checkpoint"):
+            rt.rewind("cp-9999", mode="both")
+        assert code_file.read_text(encoding="utf-8") == "VERSION = 1\n"
+        assert rt.agent.store.load()[-1]["content"] == "Ack v1"
 
         # Corrupt disk transcript.json is rescued by rewind and updates last_good.
         atomic_write_bytes(rt.session_dir / "transcript.json", b"{corrupt json")
@@ -516,3 +522,112 @@ def test_seam_runtime_rewind_modes_undo_split_brain_guard_and_corrupt_rescue(
         assert res_plain.note is not None and "not a Git repository" in res_plain.note
         with pytest.raises(GitCheckpointError, match="not a Git repository"):
             rt_plain.rewind(cp_plain.id, mode="code")
+
+
+def test_checkpoint_store_truncate_after_preserves_seq_and_legacy_compat(tmp_path: Path) -> None:
+    """Issue #55: truncate_after drops the future timeline, keeps next_seq monotonic,
+    and legacy is_pre_rewind records still parse/load without crashing."""
+    sess = tmp_path / "sess"
+    sess.mkdir()
+    store = CheckpointStore(sess)
+
+    def items(text: str) -> list[dict[str, Any]]:
+        return [{"role": "user", "content": text}]
+
+    cp1 = store.save(items("a"), label="a")
+    cp2 = store.save(items("b"), label="b")
+    cp3 = store.save(items("c"), label="c")
+    assert [cp1.id, cp2.id, cp3.id] == ["cp-0001", "cp-0002", "cp-0003"]
+
+    # Truncate everything strictly after cp1; payloads removed, index rewritten.
+    assert store.truncate_after(cp1.id) == 2
+    assert [r.id for r in store.list_records()] == ["cp-0001"]
+    assert not (store.checkpoint_dir / "cp-0002.json").exists()
+    assert not (store.checkpoint_dir / "cp-0003.json").exists()
+    assert (store.checkpoint_dir / "cp-0001.json").is_file()
+
+    # next_seq preserved: the next save is cp-0004, never reusing cp-0002/0003.
+    cp4 = store.save(items("d"), label="d")
+    assert cp4.id == "cp-0004"
+    assert store.truncate_after(cp4.id) == 0  # nothing after the latest
+    with pytest.raises(ValueError, match="Unknown checkpoint"):
+        store.truncate_after("cp-9999")
+
+    # Legacy index containing a pre-rewind record must still read cleanly.
+    legacy = {
+        "version": 1,
+        "next_seq": 5,
+        "records": [
+            cp4.to_dict(),
+            {
+                "id": "cp-0005",
+                "created_at": "2026-12-17T00:00:00Z",
+                "label": "pre-rewind (before cp-0001)",
+                "message_count": 1,
+                "workspace_tree": None,
+                "workspace_commit": None,
+                "is_pre_rewind": True,
+            },
+        ],
+    }
+    atomic_write_bytes(
+        store.checkpoint_dir / "index.json",
+        (json.dumps(legacy) + "\n").encode("utf-8"),
+    )
+    atomic_write_bytes(
+        store.checkpoint_dir / "cp-0005.json",
+        (json.dumps({"items": items("legacy")}) + "\n").encode("utf-8"),
+    )
+    records = store.list_records()
+    assert records[-1].is_pre_rewind is True
+    assert store.get_record("cp-0005").is_pre_rewind is True
+    assert store.load_items("cp-0005") == items("legacy")
+
+
+def test_rewind_one_shot_truncates_future_checkpoints(tmp_path: Path) -> None:
+    """Issue #55: a successful rewind invalidates checkpoints created after the
+    target so the rewind cannot be undone by jumping back to a 'future' record."""
+    home = tmp_path / "home"
+    home.mkdir()
+    workdir = tmp_path / "repo"
+    _init_git_repo(workdir)
+    code_file = workdir / "module.py"
+    code_file.write_text("VERSION = 1\n", encoding="utf-8")
+    _git(workdir, "add", "module.py")
+    _git(workdir, "commit", "-m", "v1")
+
+    sess = tmp_path / "sess"
+    trace = tmp_path / "trace"
+    cfg = _make_runtime_cfg(home, workdir, sess, trace)
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        return _sse_response(content="ok")
+
+    with create_runtime(
+        cfg,
+        env={"OPENAI_API_KEY": "sk-test"},
+        home=home,
+        provider_registry=_mock_registry(handler),
+        shell_backend_factory=_FakeShellBackend,
+    ) as rt:
+        rt.agent.run("seed")
+        cp1 = rt.create_checkpoint(label="v1")
+        code_file.write_text("VERSION = 2\n", encoding="utf-8")
+        _git(workdir, "add", "module.py")
+        _git(workdir, "commit", "-m", "v2")
+        rt.agent.run("upgrade")
+        cp2 = rt.create_checkpoint(label="v2")
+        assert [r.id for r in rt.list_checkpoints()] == [cp1.id, cp2.id]
+
+        rw = rt.rewind(cp1.id, mode="both")
+        assert rw.chat_reverted and rw.code_reverted
+        # The future checkpoint cp2 is gone; only the target survives.
+        assert [r.id for r in rt.list_checkpoints()] == [cp1.id]
+        assert not (rt.session_dir / ".state" / "checkpoints" / f"{cp2.id}.json").exists()
+        assert code_file.read_text(encoding="utf-8") == "VERSION = 1\n"
+        # Undoing the rewind by targeting the removed future record fails.
+        with pytest.raises(ValueError, match="Unknown checkpoint"):
+            rt.rewind(cp2.id, mode="both")
+        # next_seq preserved: a fresh checkpoint is cp-0003, not a reused cp-0002.
+        cp3 = rt.create_checkpoint(label="after rewind")
+        assert cp3.id == "cp-0003"

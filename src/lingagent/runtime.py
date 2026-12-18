@@ -31,7 +31,6 @@ from lingagent.core.types import (
     MIN_TOOL_OUTPUT_MAX_CHARS,
     AgentEvent,
     AgentRunResult,
-    InvalidTranscriptError,
     LingAgentError,
     Profile,
     Usage,
@@ -249,16 +248,23 @@ class BtwSession:
 
 @dataclass(frozen=True)
 class RewindResult:
-    """Outcome summary returned by AgentRuntime.rewind()."""
+    """Outcome summary returned by AgentRuntime.rewind().
+
+    ``pre_rewind_checkpoint`` is deprecated (issue #55): rewind is one-shot and no
+    longer produces an addressable undo checkpoint, so it is always ``None``. The
+    field is retained solely for backward compatibility with existing接入层 (e.g.
+    the TUI, which still reads it) and will be removed by the TUI panels PR.
+    """
 
     checkpoint: CheckpointRecord
     mode: Literal["both", "chat", "code"]
     chat_reverted: bool
     code_reverted: bool
-    pre_rewind_checkpoint: CheckpointRecord | None
     restored_paths: tuple[str, ...]
     deleted_paths: tuple[str, ...]
     skipped_gitlinks: tuple[str, ...]
+    # Deprecated: always None under one-shot semantics; kept for TUI compat (#55).
+    pre_rewind_checkpoint: CheckpointRecord | None = None
     note: str | None = None
 
 
@@ -344,31 +350,16 @@ class AgentRuntime:
                     else "Workspace is not a Git repository; reverted conversation history only."
                 )
 
-        current_items_for_backup: list[dict[str, Any]] | None
-        try:
-            current_items_for_backup = read_transcript_items(self.session_dir)
-        except (InvalidTranscriptError, FileNotFoundError):
-            current_items_for_backup = None
-
         ws_res: WorkspaceRestoreResult | None = None
         if do_code:
             assert self._git_shadow is not None
             assert target.workspace_tree is not None
+            # restore() still takes an internal pre-rewind shadow-Git snapshot as a
+            # safety net on the private ref, but it is NOT registered as an
+            # addressable checkpoint: rewind is one-shot (issue #55).
             ws_res = self._git_shadow.restore(
                 target.workspace_tree,
                 pre_rewind_message=f"lingagent pre-rewind before {target.id}",
-            )
-
-        pre_rewind_cp: CheckpointRecord | None = None
-        if current_items_for_backup is not None:
-            pre_rewind_cp = cp_store.save(
-                current_items_for_backup,
-                label=f"pre-rewind (before {target.id})",
-                workspace_tree=ws_res.pre_rewind_snapshot.tree_sha if ws_res is not None else None,
-                workspace_commit=(
-                    ws_res.pre_rewind_snapshot.commit_sha if ws_res is not None else None
-                ),
-                is_pre_rewind=True,
             )
 
         if do_code and self._tool_ctx is not None:
@@ -387,12 +378,18 @@ class AgentRuntime:
                 },
             )
 
+        # One-shot semantics: invalidate the abandoned "future" timeline so the
+        # rewind itself cannot be undone by targeting a later checkpoint (#55).
+        cp_store.truncate_after(target.id)
+
         return RewindResult(
             checkpoint=target,
             mode=mode,
             chat_reverted=chat_reverted,
             code_reverted=do_code,
-            pre_rewind_checkpoint=pre_rewind_cp,
+            # One-shot: no undo checkpoint is ever produced (#55). Field kept None
+            # for backward compatibility with existing接入层 (e.g. the TUI).
+            pre_rewind_checkpoint=None,
             restored_paths=ws_res.restored_paths if ws_res is not None else (),
             deleted_paths=ws_res.deleted_paths if ws_res is not None else (),
             skipped_gitlinks=ws_res.skipped_gitlinks if ws_res is not None else (),
