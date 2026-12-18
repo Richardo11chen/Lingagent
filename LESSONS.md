@@ -351,3 +351,10 @@
 - **原因**：`Static.__init__` 与 `App.notify` 默认 `markup=True`。文本中出现的 `[red]`/`[bold]` 等会被当作 Rich 标记静默吞掉并错色；一旦出现不匹配的闭合方括号（如 `[/]`、`a[/b]`，在代码、正则、报错串中极常见）会触发 `MarkupError`，使整个 TUI 崩溃退出。
 - **准则**：凡展示原始文本的 `Static` 子类、`add_user`/`add_system` 工厂与 `notify()` 一律显式 `markup=False`；只有刻意渲染 Markdown 的 `Markdown` widget 保留解析。配含 `[/]` 与 `[red]raw[/]` 的 prompt/thinking/tool-args 回归测试，断言文本逐字保留且应用不退出。
 - **参考**：`src/lingagent/tui/widgets.py`、`src/lingagent/tui/app.py`、`tests/test_tui.py` / Stage 4 Wave 2 TUI PR 1
+
+### [Stage 4 · Wave 2 · runtime.py & tui/app.py] 跨接入层语义变更须 runtime 强制 + deprecated 字段过渡，UI 分歧立 issue 跟踪
+
+- **场景**：rewind 改为一次性不可回退（issue #55）时，同事正并行开发 TUI 面板（`feat/s4-tui-panels`）；直接删除 `RewindResult.pre_rewind_checkpoint` 公共字段会击穿未适配的 TUI（AttributeError），而顺手改 TUI 源码又会制造合并冲突。
+- **原因**：接入层（cli/tui）直接引用公共 dataclass 字段并以断言固化旧行为；语义变更若只落在单一接入层，两端行为分叉；删除公共字段对并行分支属破坏性变更。
+- **准则**：新语义在 runtime 层强制（对所有接入层等效生效，如 `truncate_after` 截断未来记录）；公共字段保留为 deprecated 恒 `None` 过渡，UI 源码零改动，UX 对齐留给对应面板 PR 并在 spec 注记；还原 UI 测试时区分「源码还原」与「断言过期」——走真实 runtime 的旧断言仍会因新语义失效，须最小修正并注释原因；残留 UX 分歧必须立 issue 提醒并行开发者（如 TUI 无参仍列表、`/rewind list` 误报 Unknown checkpoint），不能只留在口头汇报。
+- **参考**：`src/lingagent/runtime.py`、`src/lingagent/tui/app.py`、`tests/test_tui.py` / PR #64、issue #55、issue #65
