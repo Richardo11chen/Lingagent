@@ -1068,8 +1068,8 @@ def main(
                 importlib.import_module("textual")
             except ImportError:
                 eff_err.write(
-                    "Error: TUI is not available in this build (CLI-only release). "
-                    "Run without --tui for the plain terminal REPL.\n"
+                    "Error: TUI requires the 'textual' package. "
+                    "Install it with: pip install lingagent[tui]\n"
                 )
                 eff_err.flush()
                 return 2

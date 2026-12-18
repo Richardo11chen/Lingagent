@@ -437,8 +437,7 @@ def test_tui_guards_fire_before_runtime_assembly(
     )
     assert code == 2
     assert err2.getvalue() == (
-        "Error: TUI is not available in this build (CLI-only release). "
-        "Run without --tui for the plain terminal REPL.\n"
+        "Error: TUI requires the 'textual' package. Install it with: pip install lingagent[tui]\n"
     )
     assert not (home / ".lingagent").exists()
     assert runner_calls == []
